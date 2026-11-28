@@ -25,6 +25,9 @@ pub const BAD: u32 = 0xe5767b;
 
 pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const PANEL_WIDTH: f32 = 340.0;
+pub const PANEL_MIN_WIDTH: f32 = 260.0;
+/// The narrowest the workspace gets when the panel is widened.
+pub const MAIN_MIN_WIDTH: f32 = 360.0;
 pub const HEADER_HEIGHT: f32 = 40.0;
 pub const TABS_HEIGHT: f32 = 36.0;
 

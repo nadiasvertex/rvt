@@ -62,11 +62,43 @@ struct DropAt {
     above: bool,
 }
 
+/// What the panel's left edge carries while it is dragged to resize the panel.
+#[derive(Clone)]
+struct PanelResize;
+
+impl Render for PanelResize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// The panel's width, kept in the `panel-width` file in the ctx home between runs.
+fn panel_width_path() -> std::path::PathBuf {
+    ctx_core::store::home().join("panel-width")
+}
+
+fn load_panel_width() -> f32 {
+    std::fs::read_to_string(panel_width_path())
+        .ok()
+        .and_then(|t| t.trim().parse::<f32>().ok())
+        .filter(|w| w.is_finite())
+        .map_or(PANEL_WIDTH, |w| w.max(PANEL_MIN_WIDTH))
+}
+
+/// The widest the panel gets in this window, leaving the sidebar and `MAIN_MIN_WIDTH` for the
+/// workspace.
+fn most_panel_width(window: &Window) -> f32 {
+    let viewport = f32::from(window.viewport_size().width);
+    (viewport - SIDEBAR_WIDTH - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
+}
+
 pub struct Root {
     snapshot: Snapshot,
     /// The selected project, or `None` for the home view.
     selected: Option<String>,
     panel_open: bool,
+    /// The panel's width in pixels, set by dragging its left edge.
+    panel_width: f32,
     journal_open: bool,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
@@ -195,6 +227,7 @@ impl Root {
             snapshot: Snapshot::default(),
             selected,
             panel_open: true,
+            panel_width: load_panel_width(),
             journal_open,
             drop_at: None,
             workspaces: HashMap::new(),
@@ -1159,6 +1192,25 @@ impl Root {
             )
     }
 
+    /// Sets the panel's width so its left edge sits at `x`.
+    fn resize_panel(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let viewport = f32::from(window.viewport_size().width);
+        let width = (viewport - f32::from(x))
+            .clamp(PANEL_MIN_WIDTH, most_panel_width(window))
+            .round();
+        if width != self.panel_width {
+            self.panel_width = width;
+            cx.notify();
+        }
+    }
+
+    fn save_panel_width(&self) {
+        let text = format!("{}\n", self.panel_width);
+        if let Err(e) = ctx_core::store::write_atomic(&panel_width_path(), text.as_bytes()) {
+            eprintln!("ctx: could not save the panel width: {e:#}");
+        }
+    }
+
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_open = !self.panel_open;
         let open = self.panel_open;
@@ -1171,7 +1223,13 @@ impl Root {
         cx.notify();
     }
 
-    fn panel(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn panel(
+        &self,
+        p: &Project,
+        width: f32,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let group = Group::of(p);
         let colors = match group {
             Group::Live => chip(Tone::Good),
@@ -1202,14 +1260,26 @@ impl Root {
         } else {
             self.panel_body(p, now, cx).into_any_element()
         };
+        // A strip over the left border that resizes the panel when dragged.
+        let edge = div()
+            .id("panel-edge")
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-3.0))
+            .w(px(6.0))
+            .cursor_col_resize()
+            .on_drag(PanelResize, |r, _, _, cx| cx.new(|_| r.clone()));
         div()
-            .w(px(PANEL_WIDTH))
+            .w(px(width))
             .flex_none()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(SURFACE))
             .border_l_1()
             .border_color(rgb(BORDER))
+            .child(edge)
             .child(header)
             .child(self.actions(p, cx))
             .child(body)
@@ -1585,7 +1655,10 @@ impl Render for Root {
         let panel = self
             .selected_project()
             .filter(|_| self.panel_open)
-            .map(|p| self.panel(p, now, cx).into_any_element());
+            .map(|p| {
+                let width = self.panel_width.min(most_panel_width(window));
+                self.panel(p, width, now, cx).into_any_element()
+            });
         div()
             .size_full()
             .flex()
@@ -1615,6 +1688,12 @@ impl Render for Root {
                 }),
             )
             .capture_key_down(cx.listener(|root, _: &KeyDownEvent, _, _| root.double_shift.key()))
+            .on_drag_move(
+                cx.listener(|root, event: &DragMoveEvent<PanelResize>, window, cx| {
+                    root.resize_panel(event.event.position.x, window, cx)
+                }),
+            )
+            .on_drop(cx.listener(|root, _: &PanelResize, _, _| root.save_panel_width()))
             .on_drop(cx.listener(|root, _: &Dragged, _, cx| {
                 // A drop outside the project rows leaves the order as it was.
                 root.drop_at = None;
