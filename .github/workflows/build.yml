@@ -33,10 +33,10 @@ jobs:
             target: x86_64-apple-darwin
             packages: --workspace
             test: false
-          # ctx uses Unix-only process APIs, so Windows builds rvt only.
+          # ctx and ctx-core use Unix-only process APIs, so Windows builds rvt only.
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            packages: --workspace --exclude ctx
+            packages: --workspace --exclude ctx --exclude ctx-core
             test: true
     steps:
       - uses: actions/checkout@v5
