@@ -8,7 +8,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use forge::claude::{self, READ_ONLY_TOOLS, Request};
 use forge::git::{Remote, Worktree};
-use forge::model::{Comment, Discussion, Item, comments_of};
+use forge::model::comments_of;
+pub use forge::model::{Comment, Discussion, DiscussionNote, Item, Status, ThreadStatus};
 use forge::{ado, git, gitlab};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -643,6 +644,107 @@ pub fn record_posts(evaluation: &mut Evaluation, outcome: &Outcome) -> PostSumma
     summary
 }
 
+/// A PR or MR as its tab shows it: the forge's view of it and every comment thread on it.
+#[derive(Debug, Clone)]
+pub struct PrView {
+    pub pr: Item,
+    pub threads: Vec<Discussion>,
+}
+
+/// Loads `item` and its comment threads from the forge. Threads with no comments from people,
+/// such as ADO's vote and status threads, are left out.
+pub fn fetch(cfg: &Config, item: &ItemRef) -> Result<PrView> {
+    let pr = forge_item(cfg, item)?;
+    let threads = match item {
+        ItemRef::GitlabMr { .. } => cfg.gitlab().and_then(|gl| gitlab::discussions(gl, &pr)),
+        _ => cfg.ado().and_then(|ado| ado::discussions(ado, &pr)),
+    }
+    .context("could not load the threads")?
+    .into_iter()
+    .filter(|d| !d.notes.is_empty())
+    .collect();
+    Ok(PrView { pr, threads })
+}
+
+/// Posts `body` as a reply on one thread, and resolves the thread when `resolve` is set.
+pub fn reply_to(
+    cfg: &Config,
+    item: &ItemRef,
+    pr: &Item,
+    thread_id: &str,
+    body: &str,
+    resolve: bool,
+) -> Result<()> {
+    let gitlab = matches!(item, ItemRef::GitlabMr { .. });
+    if !body.trim().is_empty() {
+        if gitlab {
+            gitlab::reply(cfg.gitlab()?, pr, thread_id, body)?;
+        } else {
+            ado::reply(cfg.ado()?, pr, thread_id, body)?;
+        }
+    }
+    if resolve {
+        if gitlab {
+            gitlab::resolve(cfg.gitlab()?, pr, thread_id)?;
+        } else {
+            ado::resolve(cfg.ado()?, pr, thread_id, "fixed")?;
+        }
+    }
+    Ok(())
+}
+
+/// Starts a new comment thread on the PR as a whole.
+pub fn comment(cfg: &Config, item: &ItemRef, pr: &Item, body: &str) -> Result<()> {
+    match item {
+        ItemRef::GitlabMr { .. } => {
+            gitlab::create_discussion(cfg.gitlab()?, pr, &json!({ "body": body }))
+        }
+        _ => ado::create_thread(cfg.ado()?, pr, &comment_thread(body)),
+    }
+}
+
+/// The body of a new ADO thread that holds one comment and sits on no file.
+fn comment_thread(body: &str) -> serde_json::Value {
+    json!({
+        "status": "active",
+        "comments": [{ "parentCommentId": 0, "commentType": "text", "content": body }],
+    })
+}
+
+/// Posts the checked replies of the project's saved responses for `item` that are not posted
+/// yet, resolves the threads that should be, records what posted, and saves the responses.
+pub fn post_checked(
+    cfg: &Config,
+    slug: &str,
+    item: &ItemRef,
+    progress: &dyn Fn(String),
+) -> Result<PostSummary> {
+    let mut evaluation = load(slug, item)
+        .with_context(|| format!("{slug} has no saved responses for {}", item.label()))?;
+    let picks = evaluation.picked(Response::needs_post);
+    if picks.is_empty() {
+        return Ok(PostSummary::default());
+    }
+    let outcome = post(cfg, &evaluation, &picks, progress);
+    let summary = record_posts(&mut evaluation, &outcome);
+    save(slug, &evaluation)?;
+    Ok(summary)
+}
+
+/// Where the project's saved responses for `item` live.
+pub fn responses_path(slug: &str, item: &ItemRef) -> PathBuf {
+    path(slug, item)
+}
+
+/// How `ctx` commands name `item`.
+pub fn cli_ref(item: &ItemRef) -> String {
+    match item {
+        ItemRef::AdoPr { id } => format!("pr:{id}"),
+        ItemRef::GitlabMr { project, iid } => format!("{project}!{iid}"),
+        other => other.label(),
+    }
+}
+
 /// A note that lists the plans at `picks`, for a Claude session to work from.
 pub fn fix_note(evaluation: &Evaluation, picks: &[usize]) -> String {
     let mut text = format!(
@@ -682,14 +784,24 @@ pub fn fix_note(evaluation: &Evaluation, picks: &[usize]) -> String {
     text
 }
 
-/// What a new Claude session is asked to do with the note at `note`.
-pub fn fix_prompt(note: &Path) -> String {
+/// What a new Claude session is asked to do with the note at `note`: make the fixes, push them,
+/// and post the checked replies with `ctx respond post`.
+pub fn fix_and_reply_prompt(note: &Path, slug: &str, item: &ItemRef) -> String {
     format!(
-        "Read the fix plan in {} and make the changes it lists in this repository, one section \
-         at a time. Check each plan against the code before you change anything, and tell me \
-         where you disagree. Run the build and the tests when you are done. Do not post anything \
-         to the PR.",
-        note.display()
+        "Read the fix plan in {note} and make the changes it lists in this repository, one \
+         section at a time. Check each plan against the code before you change anything, and \
+         tell me where you disagree. Run the build and the tests. When they pass, commit the \
+         changes and push the branch.\n\n\
+         Then post the replies. The checked replies to the review threads are saved in \
+         {responses}, in each response's `reply` field. Where what you changed differs from a \
+         plan, or a reply should name the commit, edit that `reply` there first and leave the \
+         other fields alone. Then run `ctx respond post {item_ref} --project {slug}`, which posts \
+         the checked replies, resolves the threads marked to resolve, and records what it \
+         posted. Do not post to the PR any other way. If the build or the tests fail and you \
+         cannot fix them, stop and tell me instead of pushing or posting.",
+        note = note.display(),
+        responses = responses_path(slug, item).display(),
+        item_ref = cli_ref(item),
     )
 }
 
@@ -990,5 +1102,49 @@ mod tests {
         save("p", &e).unwrap();
         assert_eq!(load("p", &e.item), Some(e.clone()));
         assert_eq!(load("p", &ItemRef::AdoPr { id: 8 }), None);
+    }
+
+    #[test]
+    fn cli_refs_parse_back_to_the_item() {
+        let ctx = crate::item::ParseContext {
+            cwd: Path::new("/"),
+            gitlab_host: Some("gitlab.example.com"),
+            gitlab_group: Some("group"),
+        };
+        for item in [
+            ItemRef::AdoPr { id: 4711 },
+            ItemRef::GitlabMr {
+                project: "group/svc".into(),
+                iid: 78,
+            },
+        ] {
+            assert_eq!(crate::item::parse(&cli_ref(&item), &ctx).unwrap(), item);
+        }
+    }
+
+    #[test]
+    fn a_comment_on_the_pr_is_an_active_thread_on_no_file() {
+        let t = comment_thread("Looks good.");
+        assert_eq!(t["status"], "active");
+        assert_eq!(t["comments"][0]["content"], "Looks good.");
+        assert_eq!(t["comments"][0]["parentCommentId"], 0);
+        assert!(t.get("threadContext").is_none(), "{t}");
+    }
+
+    #[test]
+    fn the_fix_and_reply_prompt_names_the_responses_and_the_post_command() {
+        let _home = store::testing::TempHome::new("respond-prompt");
+        let item = ItemRef::AdoPr { id: 7 };
+        let text = fix_and_reply_prompt(Path::new("/notes/plan.md"), "p", &item);
+        assert!(text.contains("/notes/plan.md"), "{text}");
+        assert!(
+            text.contains(&responses_path("p", &item).display().to_string()),
+            "{text}"
+        );
+        assert!(
+            text.contains("`ctx respond post pr:7 --project p`"),
+            "{text}"
+        );
+        assert!(text.contains("push the branch"), "{text}");
     }
 }
