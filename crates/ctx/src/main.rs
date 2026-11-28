@@ -9,7 +9,9 @@ use std::process::Command as Process;
 use anyhow::{Context, Result, bail};
 use ctx_core::store::{Project, Window};
 use ctx_core::terminals::Terminals;
-use ctx_core::{brief, cache, config, inbox, item, ops, refresh, search, store, wait, watch};
+use ctx_core::{
+    brief, cache, config, inbox, item, ops, refresh, respond, search, store, wait, watch,
+};
 
 use config::Config;
 use item::{ItemRef, ParseContext};
@@ -32,6 +34,8 @@ usage:
   ctx update <item>...    add a summary of finished work to the journal of each project that
         [--add <item>]... holds the items; --add puts new items in those projects too
         [--message T | --message -] [--project NAME]
+  ctx respond post <item> post the checked replies to a PR's or MR's review threads, saved
+                          in the project's responses for it, and resolve the threads marked
   ctx import <link|words> summarize a Teams thread or email into a note, through Claude
   ctx search <words>      search notes, handoffs and items [--all]
   ctx run -- <command>    run a command and wait on it [--no-wait]
@@ -42,7 +46,7 @@ usage:
   ctx summarize <project> ask Claude for a summary of the project's last handoff
   ctx brief <project>     ask Claude for a brief on picking the project back up
 
-The ctx app, which ctx with no arguments will open, is not built yet.
+ctx with no arguments opens the ctx app.
 Most commands take --project <name>; in a terminal of the ctx app they default to its project.";
 
 /// The front end for commands run from a shell. It has no workspaces of its own and refuses
@@ -184,6 +188,7 @@ fn run(mut args: Vec<String>) -> Result<i32> {
         Some("link") => cmd_link(&cfg, args),
         Some("update") => cmd_update(&cfg, args),
         Some("skill") => cmd_skill(&cfg, args),
+        Some("respond") => cmd_respond(&cfg, args),
         Some("import") => {
             let slug = flag_project(&mut args)?;
             let query = args.join(" ");
@@ -601,6 +606,41 @@ fn cmd_update(cfg: &Config, args: Vec<String>) -> Result<i32> {
         refresh::fetch(cfg, &fetch, &|_| {});
     }
     Ok(0)
+}
+
+/// Posts the checked replies saved in the project's responses for a PR or MR. Claude runs this
+/// after it pushes the fixes the ctx app handed it.
+fn cmd_respond(cfg: &Config, mut args: Vec<String>) -> Result<i32> {
+    let usage = "usage: ctx respond post <item> [--project NAME]";
+    let slug = flag_project(&mut args)?;
+    let (Some("post"), Some(input), None) =
+        (args.first().map(String::as_str), args.get(1), args.get(2))
+    else {
+        bail!(usage);
+    };
+    let cwd = std::env::current_dir()?;
+    let item = item::parse(input, &parse_context(cfg, &cwd))?;
+    let summary = respond::post_checked(cfg, &slug, &item, &|step| eprintln!("{step}…"))?;
+    println!(
+        "posted {} {} and resolved {} {} on {}",
+        summary.replied,
+        if summary.replied == 1 {
+            "reply"
+        } else {
+            "replies"
+        },
+        summary.resolved,
+        if summary.resolved == 1 {
+            "thread"
+        } else {
+            "threads"
+        },
+        item.label(),
+    );
+    match summary.error {
+        Some(e) => bail!("{e}"),
+        None => Ok(0),
+    }
 }
 
 fn cmd_skill(cfg: &Config, mut args: Vec<String>) -> Result<i32> {

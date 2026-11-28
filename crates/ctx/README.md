@@ -36,11 +36,19 @@ Claude hooks and the commands below know which project and terminal they run in.
 
 The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. A note opens in a tab
-as rendered Markdown and reloads when the file changes. A PR or MR opens its review replies in a
-tab: Ask Claude reads the open threads that wait on you, judges each comment against the code in a
-checkout of the branch, plans a fix and drafts a reply. You edit the replies, check the ones to
-send, and post them, resolving the threads you chose. Checked plans can go to a new Claude tab,
-which works from a note that lists them. Nothing reaches the PR until you post it.
+as rendered Markdown and reloads when the file changes.
+
+Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
+description and comment threads. Resolved threads are folded away, and Open on the web shows the
+PR in the browser. You can reply to any open thread, resolve it, or add a comment on the PR.
+
+Ask Claude reads the open threads that wait on you, judges each comment against the code in a
+checkout of the branch, plans a fix and drafts a reply. You edit the drafts and check the ones to
+act on. Post checked replies sends them now, resolving the threads you chose. Have Claude fix and
+reply saves the checked plans as a note and starts a Claude tab that makes the fixes, runs the
+build and tests, commits and pushes, and then posts the checked replies with `ctx respond post`.
+The tab shows the replies as posted once Claude has sent them. Nothing reaches the PR until you
+post it or hand it to Claude.
 
 Freezing opens a dialog where Claude drafts Doing, Next and what the project waits on, from the
 journal, the items and the project's running Claude sessions. You can change all three, write them
@@ -92,6 +100,8 @@ default to that terminal's project, which the app names in `CTX_PROJECT`.
   project, or in all projects with `--all`.
 - `ctx refresh` fetches the items of every project, or of one, and clears the waits that are met.
 - `ctx run -- <command>` runs a command and makes the project wait until it exits.
+- `ctx respond post <item>` posts the checked replies saved for a PR or MR in the project and
+  resolves the threads marked to resolve. Claude runs it after it pushes fixes the app handed it.
 - `ctx summarize <project>` and `ctx brief <project>` ask Claude for a summary of the last
   handoff or a brief on picking the project back up.
 
