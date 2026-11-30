@@ -41,9 +41,10 @@ The panel has the handoff, what changed since you left, items, Claude sessions, 
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. A note opens in a tab
 as rendered Markdown and reloads when the file changes.
 
-What's next? in the panel, or in the palette, asks Claude where the project stands. It fetches the
-project's items first, then reads them with the handoff, the recent journal, the newest notes and
-the running Claude sessions. The panel shows where the work stands, what it waits on, the next
+What's next? in the panel, or in the palette, asks Claude where the project stands. ctx first
+refetches the project's items that it has not fetched in the last two minutes, then hands Claude
+those states with the handoff, the recent journal, the newest notes and the running Claude
+sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel shows where the work stands, what it waits on, the next
 step, and whether the handoff you wrote still matches. You can use the answer as the next step,
 wait on what Claude suggests, or clear a wait that no longer applies. The answer is kept until
 you check again. It uses the `next_model` setting, Sonnet unless you change it.

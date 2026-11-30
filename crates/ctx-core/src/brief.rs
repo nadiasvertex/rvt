@@ -466,7 +466,7 @@ pub enum Check {
 impl Check {
     pub fn label(self) -> &'static str {
         match self {
-            Check::Refreshing => "Fetching the items",
+            Check::Refreshing => "Updating the items from the forge",
             Check::ReadingClaude => "Reading the Claude sessions",
             Check::ReadingProject => "Reading the journal and notes",
             Check::Thinking => "Working out what's next",
@@ -501,17 +501,32 @@ pub fn load_assessment(slug: &str) -> Option<Assessment> {
     serde_json::from_slice(&std::fs::read(assessment_path(slug)).ok()?).ok()
 }
 
-/// Works out where the project stands and what to do next. It fetches the project's items
-/// first, so their states are current, then gives Claude the items, the handoff, the recent
-/// journal, the newest notes and the running Claude sessions, and asks it to check the written
-/// next step and wait against them. The result is saved for the panel. `check` hears each
-/// stage as it starts.
+/// How recently an item must have been fetched for `assess` to use the cached state as is.
+const FRESH_SECS: i64 = 120;
+
+/// Works out where the project stands and what to do next. ctx itself refetches the project's
+/// items that were not fetched in the last two minutes, so their states are current, then gives
+/// Claude the items, the handoff, the recent journal, the newest notes and the running Claude
+/// sessions as text, and asks it to check the written next step and wait against them. Claude
+/// runs with no tools, so it fetches and reads nothing itself. The result is saved for the
+/// panel. `check` hears each stage as it starts.
 pub fn assess(cfg: &Config, slug: &str, check: &dyn Fn(Check)) -> Result<Assessment> {
     let project = store::load(slug)?;
     check(Check::Refreshing);
-    let remote: Vec<ItemRef> = project.refs().filter(|i| i.is_remote()).cloned().collect();
-    if !remote.is_empty() {
-        crate::refresh::fetch(cfg, &remote, &|_| {});
+    let cached = cache::load();
+    let stale: Vec<ItemRef> = project
+        .refs()
+        .filter(|i| i.is_remote())
+        .filter(|i| {
+            cached
+                .items
+                .get(&i.key())
+                .is_none_or(|s| (Utc::now() - s.fetched).num_seconds() > FRESH_SECS)
+        })
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        crate::refresh::fetch(cfg, &stale, &|_| {});
     }
     check(Check::ReadingClaude);
     let sessions = claude_text(cfg, &project);
