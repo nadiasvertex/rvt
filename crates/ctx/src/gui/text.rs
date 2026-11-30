@@ -61,10 +61,18 @@ pub fn item_detail(state: Option<&ItemState>, now: DateTime<Utc>) -> String {
     let Some(s) = state else {
         return "not fetched yet".into();
     };
-    match &s.last_comment {
-        Some(c) => format!("{} · {} commented {}", s.status, c.author, ago(c.date, now)),
+    match last_comment(s, now) {
+        Some(c) => format!("{} · {c}", s.status),
         None => s.status.clone(),
     }
+}
+
+/// Who last commented on an item and when, such as `jdoe commented 2d ago`.
+pub fn last_comment(state: &ItemState, now: DateTime<Utc>) -> Option<String> {
+    state
+        .last_comment
+        .as_ref()
+        .map(|c| format!("{} commented {}", c.author, ago(c.date, now)))
 }
 
 pub fn change(c: &Change) -> String {

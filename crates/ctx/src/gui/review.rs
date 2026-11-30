@@ -19,7 +19,6 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::dialogs::primary;
 use super::text;
 use super::theme::*;
 
@@ -559,7 +558,8 @@ impl ReviewView {
         response: Option<(usize, &respond::Response)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let notes = d.notes.iter().map(|n| {
+        let thread_id = d.id.clone();
+        let notes = d.notes.iter().enumerate().map(|(i, n)| {
             div()
                 .flex()
                 .flex_col()
@@ -573,7 +573,13 @@ impl ReviewView {
                         .text_color(rgb(SECONDARY))
                         .child(format!("{} · {}", n.author, text::ago(n.date, Utc::now()))),
                 )
-                .child(div().child(text::plain(&n.body)))
+                .child(
+                    TextView::markdown(
+                        SharedString::from(format!("note-{thread_id}-{i}")),
+                        n.body.clone(),
+                    )
+                    .selectable(true),
+                )
         });
         let resolved = d.status.is_resolved();
         let place = d
@@ -654,7 +660,13 @@ impl ReviewView {
                         .flex_col()
                         .gap(px(4.0))
                         .child(heading("Claude's plan"))
-                        .child(div().text_color(rgb(SECONDARY)).child(text::plain(&r.plan))),
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("plan-{}", r.thread_id)),
+                                r.plan.clone(),
+                            )
+                            .selectable(true),
+                        ),
                 )
             })
             .child(

@@ -89,7 +89,7 @@ impl Action {
             Action::TogglePanel => "Show or hide the panel",
             Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
-            Action::WhatsNext => "Work out what's next",
+            Action::WhatsNext => "What's next?",
             Action::AddItem => "Add an unfiled item to the project",
         }
     }

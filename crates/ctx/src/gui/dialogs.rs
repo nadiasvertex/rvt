@@ -90,45 +90,6 @@ fn label(text: &str) -> Div {
         .child(text.to_string())
 }
 
-/// A filled button for the main action. GPUI allows one hover style, so it does not build on
-/// `button`.
-pub fn primary(id: impl Into<ElementId>, text: &'static str) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(0x3d6bb0))
-        .bg(rgb(0x2b4f86))
-        .text_color(rgb(TEXT))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x335d9c)))
-        .child(text)
-}
-
-/// A red button for an action that ends or removes something.
-fn danger(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .h(px(26.0))
-        .px(px(10.0))
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(0x8a3a40))
-        .bg(rgb(0x5c262b))
-        .text_color(rgb(TEXT))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x6e2d33)))
-        .child(text)
-}
-
 /// Asks before an action that is hard to undo, saying what it will do.
 pub struct ConfirmDialog {
     title: String,
@@ -164,7 +125,8 @@ impl Render for ConfirmDialog {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
             )
             .child(
-                danger("confirm-ok", format!("{} ⌘↩", self.action))
+                danger("confirm-ok", self.action.clone())
+                    .child(keys("⌘↩"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Confirmed))),
             );
         frame(&self.title, body, None, buttons, 460.0)
@@ -533,6 +495,7 @@ impl Render for WaitDialog {
             )
             .child(
                 primary("wait-save", if self.busy { "Saving…" } else { "Wait" })
+                    .child(keys("⌘↩"))
                     .on_click(cx.listener(|d, _, _, cx| d.save(cx))),
             );
         frame(
@@ -637,7 +600,9 @@ impl Render for PickDialog {
             )
             .when(has_options, |d| {
                 d.child(
-                    primary("pick-ok", self.action).on_click(cx.listener(|d, _, _, cx| d.pick(cx))),
+                    primary("pick-ok", self.action)
+                        .child(keys("⌘↩"))
+                        .on_click(cx.listener(|d, _, _, cx| d.pick(cx))),
                 )
             });
         frame(&self.title, body, self.error.as_deref(), buttons, 520.0)
@@ -732,6 +697,7 @@ impl Render for NewProjectDialog {
             )
             .child(
                 primary("new-create", if self.busy { "Creating…" } else { "Create" })
+                    .child(keys("⌘↩"))
                     .on_click(cx.listener(|d, _, _, cx| d.create(cx))),
             );
         frame("New project", body, self.error.as_deref(), buttons, 520.0)
@@ -763,9 +729,9 @@ pub struct FreezeDialog {
     doing: Entity<TextareaState>,
     next: Entity<TextareaState>,
     wait: Entity<InputState>,
-    /// What the project can wait on, for the list under Waits on.
+    /// What the project can wait on, for the list under Waiting on.
     choices: Vec<Choice>,
-    /// Whether the list under Waits on is open.
+    /// Whether the list under Waiting on is open.
     choosing: bool,
     /// The wait picked from the list and the text it put in the field, kept while the text is.
     chosen: Option<(String, Condition)>,
@@ -845,7 +811,7 @@ impl FreezeDialog {
         }
     }
 
-    /// Puts a wait from the list in the Waits on field.
+    /// Puts a wait from the list in the Waiting on field.
     fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(choice) = self.choices.get(i) else {
             return;
@@ -970,7 +936,7 @@ impl FreezeDialog {
         let condition = match self.wait_condition(&waiting) {
             Ok(c) => c,
             Err(e) => {
-                self.error = Some(format!("Wait: {e}"));
+                self.error = Some(format!("Waiting on: {e}"));
                 cx.notify();
                 return;
             }
@@ -1005,7 +971,7 @@ impl FreezeDialog {
         cx.notify();
     }
 
-    /// The waits the project can have, under the Waits on field. Picking one fills the field.
+    /// The waits the project can have, under the Waiting on field. Picking one fills the field.
     fn choice_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let text = self.wait.read(cx).value().trim().to_string();
         let mut list = div()
@@ -1059,15 +1025,9 @@ impl FreezeDialog {
                         .justify_between()
                         .child(div().child(format!("Claude is drafting · {}", stage.label())))
                         .child(
-                            div()
-                                .id("draft-skip")
-                                .text_size(px(12.0))
-                                .text_color(rgb(ACCENT))
-                                .cursor_pointer()
-                                .on_click(
-                                    cx.listener(|d, _, window, cx| d.write_myself(window, cx)),
-                                )
-                                .child("Write it myself"),
+                            link("draft-skip", "Write it myself").on_click(
+                                cx.listener(|d, _, window, cx| d.write_myself(window, cx)),
+                            ),
                         ),
                 )
                 .child(
@@ -1099,7 +1059,7 @@ impl Render for FreezeDialog {
                 lines.push(format!("Next: {}", text::plain(&h.next)));
             }
             if !h.waiting.trim().is_empty() {
-                lines.push(format!("Waiting: {}", h.waiting.trim()));
+                lines.push(format!("Waiting on: {}", h.waiting.trim()));
             }
             div()
                 .flex()
@@ -1136,24 +1096,21 @@ impl Render for FreezeDialog {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(label("Waits on"))
+                    .child(label("Waiting on"))
                     .when(!self.choices.is_empty(), |d| {
                         d.child(
-                            div()
-                                .id("wait-choose")
-                                .text_size(px(12.0))
-                                .text_color(rgb(ACCENT))
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(rgb(0xa9cbff)))
-                                .on_click(cx.listener(|d, _, _, cx| {
-                                    d.choosing = !d.choosing;
-                                    cx.notify();
-                                }))
-                                .child(if self.choosing {
+                            link(
+                                "wait-choose",
+                                if self.choosing {
                                     "Hide the list"
                                 } else {
                                     "Choose from a list"
-                                }),
+                                },
+                            )
+                            .on_click(cx.listener(|d, _, _, cx| {
+                                d.choosing = !d.choosing;
+                                cx.notify();
+                            })),
                         )
                     }),
             )
@@ -1190,6 +1147,7 @@ impl Render for FreezeDialog {
             })
             .child(
                 primary("freeze", if freezing { "Freezing…" } else { "Freeze" })
+                    .child(keys("⌘↩"))
                     .on_click(cx.listener(|d, _, _, cx| d.freeze(cx))),
             );
         frame(

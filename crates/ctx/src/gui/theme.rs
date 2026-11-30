@@ -20,6 +20,7 @@ pub const MUTED: u32 = 0x858c96;
 pub const FAINT: u32 = 0x4a5059;
 
 pub const ACCENT: u32 = 0x79aeff;
+pub const LINK_HOVER: u32 = 0xa9cbff;
 pub const LIVE: u32 = 0x7fd6c2;
 pub const WAIT: u32 = 0xe3a857;
 pub const BAD: u32 = 0xe5767b;
@@ -38,7 +39,7 @@ pub fn chip(tone: Tone) -> (u32, u32) {
     match tone {
         Tone::Good => (0x183b35, LIVE),
         Tone::Bad => (0x3b1c20, BAD),
-        Tone::Busy => (0x1f2b40, 0xa9cbff),
+        Tone::Busy => (0x1f2b40, LINK_HOVER),
         Tone::Warn => (0x3a2e1a, WAIT),
         Tone::Neutral => (CONTROL_BORDER, 0xc9cdd3),
         Tone::Muted => (RAISED, MUTED),
@@ -77,8 +78,9 @@ pub fn dot(color: u32) -> Div {
         .bg(rgb(color))
 }
 
-/// An outlined button with a label.
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+/// What every full-size button starts from. GPUI allows one hover style, so each kind of button
+/// adds its own colors and hover on top.
+fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id.into())
         .flex_none()
@@ -86,13 +88,71 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> State
         .px(px(10.0))
         .flex()
         .items_center()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .border_1()
+        .text_color(rgb(TEXT))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+/// An outlined button with a label, for most actions.
+pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    button_base(id, label)
+        .border_color(rgb(CONTROL_BORDER))
+        .hover(|s| s.bg(rgb(RAISED)))
+}
+
+/// A filled button for the main action of a view or dialog.
+pub fn primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    button_base(id, label)
+        .border_color(rgb(0x3d6bb0))
+        .bg(rgb(0x2b4f86))
+        .hover(|s| s.bg(rgb(0x335d9c)))
+}
+
+/// A red button for an action that ends or removes something.
+pub fn danger(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    button_base(id, label)
+        .border_color(rgb(0x8a3a40))
+        .bg(rgb(0x5c262b))
+        .hover(|s| s.bg(rgb(0x6e2d33)))
+}
+
+/// A small, quiet button for the title bar and the tab strip.
+pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .px(px(10.0))
+        .py(px(3.0))
+        .flex()
+        .items_center()
         .rounded(px(6.0))
         .border_1()
         .border_color(rgb(CONTROL_BORDER))
-        .text_color(rgb(TEXT))
+        .text_size(px(12.0))
+        .text_color(rgb(SECONDARY))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)))
+        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
         .child(label.into())
+}
+
+/// A text link for a secondary action beside other content, such as Show all.
+pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .text_size(px(12.0))
+        .text_color(rgb(ACCENT))
+        .cursor_pointer()
+        .hover(|s| s.text_color(rgb(LINK_HOVER)))
+        .child(label.into())
+}
+
+/// The keys that run a button's action, shown quietly inside the button, such as `⌘↩`.
+pub fn keys(text: &'static str) -> Div {
+    div().text_size(px(11.0)).text_color(rgb(MUTED)).child(text)
 }
 
 /// A check box, with a check mark when it is on.

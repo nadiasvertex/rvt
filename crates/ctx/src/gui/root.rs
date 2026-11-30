@@ -30,6 +30,9 @@ use super::workspace::{ClaudeLaunch, Workspace};
 
 actions!(ctx, [TogglePanel, ToggleSidebar, NewProject, OpenPalette]);
 
+/// The width of the labels beside values in the panel, such as Next and Waiting on.
+const LABEL_WIDTH: f32 = 84.0;
+
 /// How long a message stays on screen.
 const TOAST_FOR: Duration = Duration::from_secs(6);
 
@@ -206,6 +209,7 @@ impl Root {
                     let updated = this.update_in(cx, |root, window, cx| {
                         root.snapshot = snapshot;
                         root.restore_thawed(window, cx);
+                        root.mark_working(cx);
                         root.sync(cx);
                         // A project selected before the store was read gets its workspace now.
                         if root.workspace_entity().is_none() {
@@ -738,6 +742,22 @@ impl Root {
         self.sync(cx);
     }
 
+    /// Tells each workspace which of its terminals have Claude working in them.
+    fn mark_working(&mut self, cx: &mut Context<Self>) {
+        for (slug, ws) in &self.workspaces {
+            let working = self
+                .snapshot
+                .claude
+                .get(slug)
+                .into_iter()
+                .flatten()
+                .filter(|(_, live)| live.status != Status::Idle)
+                .filter_map(|(session, live)| session.terminal.clone().or(live.terminal.clone()))
+                .collect();
+            ws.update(cx, |ws, cx| ws.set_working(working, cx));
+        }
+    }
+
     /// Opens the held tabs of projects that are no longer frozen, such as one thawed with
     /// `ctx thaw`.
     fn restore_thawed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -913,7 +933,7 @@ impl Root {
             .border_color(rgb(BORDER))
             .text_size(px(12.0))
             .child(if frozen {
-                dialogs::primary("act-thaw", "Thaw")
+                primary("act-thaw", "Thaw")
                     .on_click(cx.listener(move |root, _, window, cx| root.thaw(&a, window, cx)))
             } else {
                 button("act-freeze", "Freeze…")
@@ -924,7 +944,7 @@ impl Root {
                     .on_click(cx.listener(move |root, _, window, cx| root.wait(&b, window, cx))),
             )
             .child(
-                button("act-done", "Done")
+                button("act-done", "Mark done…")
                     .on_click(cx.listener(move |root, _, window, cx| root.done(&c, window, cx))),
             )
             .child(
@@ -1034,19 +1054,9 @@ impl Root {
                     }),
             )
             .child(
-                div()
-                    .id("palette-button")
+                small_button("palette-button", "Search  ⌘K")
                     .absolute()
                     .right(px(12.0))
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(CONTROL_BORDER))
-                    .text_size(px(12.0))
-                    .text_color(rgb(SECONDARY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
                     // A mouse down here must not start moving the window.
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1054,8 +1064,7 @@ impl Root {
                             cx.stop_propagation();
                             root.open_palette(window, cx);
                         }),
-                    )
-                    .child("Search  ⌘K"),
+                    ),
             )
     }
 
@@ -1254,6 +1263,7 @@ impl Root {
         let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
         // An item with a web page opens it; the sidebar has nothing else to show for it.
         let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
+        let (status, tone) = self.item_status(item);
         let filed = item.clone();
         div()
             .id(("unfiled", i))
@@ -1313,14 +1323,7 @@ impl Root {
                         )
                     }),
             )
-            .child(
-                div()
-                    .pl(px(16.0))
-                    .text_size(px(12.0))
-                    .text_color(rgb(SECONDARY))
-                    .truncate()
-                    .child(state.map(|s| s.status.clone()).unwrap_or_default()),
-            )
+            .child(div().pl(px(16.0)).flex().child(pill(status, chip(tone))))
     }
 
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1535,13 +1538,21 @@ impl Root {
             );
         }
         if !unfiled.is_empty() {
-            let mut rows = div().flex().flex_col().gap(px(8.0));
-            for item in unfiled {
+            // One bordered list, as Waiting and Recent activity are.
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .overflow_hidden();
+            for (i, item) in unfiled.iter().enumerate() {
                 let state = self.snapshot.state(item);
                 let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
-                let detail = text::item_detail(state, now);
+                let (status, tone) = self.item_status(item);
+                let commented = state.and_then(|s| text::last_comment(s, now));
                 let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
-                let filed = item.clone();
+                let filed = (*item).clone();
                 rows = rows.child(
                     div()
                         .id(SharedString::from(format!("home-unfiled-{}", item.key())))
@@ -1550,10 +1561,8 @@ impl Root {
                         .gap(px(12.0))
                         .px(px(16.0))
                         .py(px(12.0))
-                        .rounded(px(10.0))
                         .bg(rgb(CARD))
-                        .border_1()
-                        .border_color(rgb(BORDER))
+                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
                         .when_some(url, |d, url| {
                             d.cursor_pointer().hover(|s| s.bg(rgb(RAISED))).on_click(
                                 cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)),
@@ -1567,13 +1576,14 @@ impl Root {
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                                .child(
+                                .children(commented.map(|c| {
                                     div()
                                         .text_size(px(12.0))
                                         .text_color(rgb(SECONDARY))
-                                        .child(detail),
-                                ),
+                                        .child(c)
+                                })),
                         )
+                        .child(pill(status, chip(tone)))
                         .child(
                             button(
                                 SharedString::from(format!("home-file-{}", item.key())),
@@ -1676,11 +1686,9 @@ impl Root {
                         handoff
                             .map(|h| h.doing.clone())
                             .filter(|d| !d.trim().is_empty())
-                            .map(|d| field("Doing", &d, 52.0)),
+                            .map(|d| field("Doing", &d)),
                     )
-                    .when(!next.trim().is_empty(), |d| {
-                        d.child(field("Next", &next, 52.0))
-                    }),
+                    .when(!next.trim().is_empty(), |d| d.child(field("Next", &next))),
             )
             .when(!since.is_empty(), |d| {
                 d.child(
@@ -1697,12 +1705,9 @@ impl Root {
                     .flex()
                     .gap(px(8.0))
                     .child(
-                        dialogs::primary(SharedString::from(format!("thaw-{}", p.slug)), "Thaw")
-                            .on_click(
-                                cx.listener(move |root, _, window, cx| {
-                                    root.thaw(&thaw, window, cx)
-                                }),
-                            ),
+                        primary(SharedString::from(format!("thaw-{}", p.slug)), "Thaw").on_click(
+                            cx.listener(move |root, _, window, cx| root.thaw(&thaw, window, cx)),
+                        ),
                     )
                     .child(
                         button(SharedString::from(format!("look-{}", p.slug)), "Look first")
@@ -1890,12 +1895,12 @@ impl Root {
             .unwrap_or_default();
         if a.handoff_current {
             if !a.waiting_on.is_empty() {
-                fields = fields.child(field("Waiting", &a.waiting_on, 72.0));
+                fields = fields.child(field("Waiting on", &a.waiting_on));
             }
             if same(&a.next, &written_next) {
                 fields = fields.child(muted_field("Next", "Same as your handoff, below."));
             } else if !a.next.is_empty() {
-                fields = fields.child(field("Next", &a.next, 72.0));
+                fields = fields.child(field("Next", &a.next));
             }
         } else {
             // What the user wrote beside what Claude finds, for the rows that differ.
@@ -1905,7 +1910,7 @@ impl Root {
                     .child("Your handoff no longer matches."),
             );
             let mut rows = vec![("Next", written_next.clone(), a.next.clone())];
-            rows.push(("Waiting", written_wait.clone(), a.waiting_on.clone()));
+            rows.push(("Waiting on", written_wait.clone(), a.waiting_on.clone()));
             let rows: Vec<_> = rows
                 .into_iter()
                 .filter(|(_, wrote, says)| !same(wrote, says))
@@ -1957,7 +1962,7 @@ impl Root {
         }
         let s = p.slug.clone();
         let again = if behind {
-            dialogs::primary("next-again", "Check again")
+            primary("next-again", "Check again")
         } else {
             button("next-again", "Check again")
         };
@@ -2044,12 +2049,7 @@ impl Root {
         let item = &entry.item;
         let state = self.snapshot.state(item);
         let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
-        let (status, tone) = match (state, self.snapshot.cache.errors.get(&item.key())) {
-            (Some(s), _) => (s.status.clone(), s.tone),
-            (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
-            (None, None) if item.is_remote() => ("not fetched".to_string(), Tone::Muted),
-            (None, None) => (item.kind_label().to_string(), Tone::Neutral),
-        };
+        let (status, tone) = self.item_status(item);
         let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
         // A file's name is its title, so the folder tells two files apart.
         if let ItemRef::File { path } = item
@@ -2089,6 +2089,19 @@ impl Root {
                     .text_color(rgb(SECONDARY))
                     .child(meta.join(" · ")),
             )
+    }
+
+    /// An item's state and its tone, for its chip wherever the item is listed.
+    fn item_status(&self, item: &ItemRef) -> (String, Tone) {
+        match (
+            self.snapshot.state(item),
+            self.snapshot.cache.errors.get(&item.key()),
+        ) {
+            (Some(s), _) => (s.status.clone(), s.tone),
+            (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
+            (None, None) if item.is_remote() => ("not fetched".to_string(), Tone::Muted),
+            (None, None) => (item.kind_label().to_string(), Tone::Neutral),
+        }
     }
 
     /// A merged or closed item on one line, dimmed: its label, title and state.
@@ -2169,21 +2182,25 @@ impl Root {
         let mut fields = div().flex().flex_col().gap(px(6.0));
         let doing = handoff.map(|h| h.doing.clone()).unwrap_or_default();
         if !doing.trim().is_empty() {
-            fields = fields.child(field("Doing", &doing, 72.0));
+            fields = fields.child(field("Doing", &doing));
         }
         if !next.trim().is_empty() {
-            fields = fields.child(field("Next", &next, 72.0));
+            fields = fields.child(field("Next", &next));
         }
         match &p.wait {
             Some(w) if w.is_waiting() => {
-                fields = fields.child(field("Waiting", &w.condition.describe(), 72.0))
+                fields = fields.child(field("Waiting on", &w.condition.describe()))
             }
             Some(w) => {
                 let text = match &w.cleared {
-                    Some(c) => format!("Cleared {}: {}", text::ago(c.at, now), c.reason),
-                    None => "Cleared".to_string(),
+                    Some(c) => format!(
+                        "Nothing now. Cleared {}: {}",
+                        text::ago(c.at, now),
+                        c.reason
+                    ),
+                    None => "Nothing now.".to_string(),
                 };
-                fields = fields.child(muted_field("Wait", &text))
+                fields = fields.child(muted_field("Waiting on", &text))
             }
             None => {}
         }
@@ -2438,19 +2455,12 @@ impl Root {
                             .justify_between()
                             .items_center()
                             .child(heading("Journal"))
-                            .child(
-                                div()
-                                    .id("show-journal")
-                                    .text_size(px(12.0))
-                                    .text_color(rgb(ACCENT))
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(rgb(0xa9cbff)))
-                                    .on_click(cx.listener(|root, _, _, cx| {
-                                        root.journal_open = true;
-                                        cx.notify();
-                                    }))
-                                    .child("Show all"),
-                            ),
+                            .child(link("show-journal", "Show all").on_click(cx.listener(
+                                |root, _, _, cx| {
+                                    root.journal_open = true;
+                                    cx.notify();
+                                },
+                            ))),
                     )
                     .child(latest),
             );
@@ -2684,19 +2694,7 @@ fn reviewable(item: &ctx_core::item::ItemRef) -> bool {
 /// A button in the title bar that shows or hides part of the window, highlighted while it shows.
 /// Its mouse down must stop there, so it does not start moving the window.
 fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(CONTROL_BORDER))
-        .text_size(px(12.0))
-        .text_color(rgb(SECONDARY))
-        .when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-        .child(label)
+    small_button(id, label).when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
 }
 
 fn group_heading(label: &str, count: usize) -> impl IntoElement + use<> {
@@ -2717,13 +2715,13 @@ fn section(title: &str) -> Div {
         .child(heading(title.to_string()))
 }
 
-fn field(label: &str, value: &str, width: f32) -> impl IntoElement + use<> {
+fn field(label: &str, value: &str) -> impl IntoElement + use<> {
     div()
         .flex()
         .gap(px(10.0))
         .child(
             div()
-                .w(px(width))
+                .w(px(LABEL_WIDTH))
                 .flex_none()
                 .text_color(rgb(SECONDARY))
                 .child(label.to_string()),
@@ -2761,7 +2759,12 @@ fn compare(rows: Vec<(&str, String, String)>) -> impl IntoElement + use<> {
         div()
             .flex()
             .gap(px(10.0))
-            .child(label.w(px(72.0)).flex_none().text_color(rgb(SECONDARY)))
+            .child(
+                label
+                    .w(px(LABEL_WIDTH))
+                    .flex_none()
+                    .text_color(rgb(SECONDARY)),
+            )
             .child(wrote.flex_1().min_w(px(0.0)))
             .child(says.flex_1().min_w(px(0.0)))
     };
@@ -2785,7 +2788,7 @@ fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use
         .gap(px(10.0))
         .child(
             div()
-                .w(px(72.0))
+                .w(px(LABEL_WIDTH))
                 .flex_none()
                 .text_color(rgb(SECONDARY))
                 .child(label.to_string()),
@@ -2807,6 +2810,7 @@ fn session_row(
     color: u32,
     action: Option<&'static str>,
 ) -> Stateful<Div> {
+    let action_id = SharedString::from(format!("{id}-action"));
     div()
         .id(SharedString::from(id))
         .flex()
@@ -2833,13 +2837,8 @@ fn session_row(
                         .child(detail),
                 ),
         )
-        .children(action.map(|a| {
-            div()
-                .flex_none()
-                .text_size(px(12.0))
-                .text_color(rgb(ACCENT))
-                .child(a)
-        }))
+        // The whole row runs the action; the link names it.
+        .children(action.map(|a| link(action_id.clone(), a)))
 }
 
 /// A journal entry's meta line and text. An entry with a body shows its heading in the meta

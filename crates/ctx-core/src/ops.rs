@@ -173,14 +173,7 @@ pub fn freeze(
         .clone()
         .filter(|w| condition.as_ref() == Some(&w.condition) && w.is_waiting());
     let wait = keep.or_else(|| condition.map(Wait::new));
-    let mut body = store::handoff_body(&handoff);
-    let manual_repeat = matches!(
-        wait.as_ref().map(|w| &w.condition),
-        Some(Condition::Manual { text }) if text.trim() == handoff.waiting.trim()
-    );
-    if let Some(w) = wait.as_ref().filter(|_| !manual_repeat) {
-        body.push_str(&format!("**Wait:** {}\n", w.condition.describe()));
-    }
+    let body = freeze_body(&handoff, wait.as_ref().map(|w| &w.condition));
     store::append_journal(slug, "frozen", &body)?;
     let project = store::update(slug, |p| {
         p.state = State::Frozen;
@@ -201,6 +194,25 @@ pub fn freeze(
         terminals.close(&project)?;
     }
     Ok(())
+}
+
+/// The journal entry for a freeze. A wait ctx watches is written as Waiting on, in place of the
+/// text the user typed for it, so the entry names one wait.
+fn freeze_body(handoff: &Handoff, wait: Option<&Condition>) -> String {
+    match wait {
+        Some(condition) => {
+            let shown = Handoff {
+                waiting: String::new(),
+                ..handoff.clone()
+            };
+            format!(
+                "{}**Waiting on:** {}\n",
+                store::handoff_body(&shown),
+                condition.describe()
+            )
+        }
+        None => store::handoff_body(handoff),
+    }
 }
 
 /// The Claude config directories whose session registries ctx reads.
@@ -750,6 +762,27 @@ mod tests {
     use super::*;
     use crate::item::Tone;
     use crate::store::testing::TempHome;
+
+    #[test]
+    fn a_freeze_entry_names_one_wait() {
+        let handoff = Handoff {
+            time: Utc::now(),
+            doing: "a meeting".into(),
+            next: String::new(),
+            waiting: "jdoe to approve".into(),
+        };
+        assert_eq!(
+            freeze_body(&handoff, None),
+            "**Doing:** a meeting\n**Waiting on:** jdoe to approve\n"
+        );
+        let watched = Condition::Manual {
+            text: "an answer from jdoe".into(),
+        };
+        assert_eq!(
+            freeze_body(&handoff, Some(&watched)),
+            "**Doing:** a meeting\n**Waiting on:** an answer from jdoe\n"
+        );
+    }
 
     fn project(slug: &str, state: State, items: &[ItemRef]) -> Project {
         Project {

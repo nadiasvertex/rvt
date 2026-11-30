@@ -41,7 +41,8 @@ them without thawing. Notes and PRs still open in tabs, and the saved layout sta
 | ⌘I | Show or hide the panel |
 | ⌘B | Show or hide the project list |
 
-A tab is named after its program and directory, such as `zsh · rvt`. Double-click a tab to rename
+A tab is named after its program and directory, such as `zsh · rvt`. A Claude tab's dot turns
+teal while Claude works, as the panel's Claude sessions do. Double-click a tab to rename
 it, and clear the name to go back. Every terminal has `CTX_PROJECT` and `CTX_TERMINAL` set, so the
 Claude hooks and the commands below know which project and terminal they run in.
 
@@ -60,8 +61,8 @@ suggestion from What's next? comes first when there is one. The last row takes a
 form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
 be set, and you remove the wait yourself.
 
-Done asks first, since it closes the project's tabs and ends what runs in them. In any dialog,
-Escape cancels and ⌘↩ runs the main button.
+Mark done… asks first, since it closes the project's tabs and ends what runs in them. In any
+dialog, Escape cancels and ⌘↩ runs the main button, which shows ⌘↩.
 
 What's next? in the panel, or in the palette, asks Claude where the project stands. ctx first
 refetches the project's items that it has not fetched in the last two minutes, then hands Claude

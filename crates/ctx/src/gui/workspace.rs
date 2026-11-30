@@ -2,10 +2,12 @@
 //! Each project keeps its own workspace while the app runs, so switching projects leaves the
 //! other projects' programs running.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ctx_core::config::Config;
 use ctx_core::store::{Project, Window as SavedWindow};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -80,6 +82,8 @@ pub struct Workspace {
     /// The saved layout, kept closed while the project is frozen, so looking at a frozen project
     /// starts nothing. `None` once the layout is open.
     held: Option<Vec<SavedWindow>>,
+    /// The terminals where Claude is working now, from the app's last read of Claude's sessions.
+    working: HashSet<String>,
 }
 
 impl Workspace {
@@ -110,6 +114,15 @@ impl Workspace {
             error: None,
             changed: false,
             held: Some(project.layout.clone()),
+            working: HashSet::new(),
+        }
+    }
+
+    /// Sets the terminals where Claude is working, whose tabs say so.
+    pub fn set_working(&mut self, working: HashSet<String>, cx: &mut Context<Self>) {
+        if working != self.working {
+            self.working = working;
+            cx.notify();
         }
     }
 
@@ -574,11 +587,10 @@ impl Workspace {
             .as_ref()
             .filter(|(id, _)| *id == tab.id)
             .map(|(_, text)| text.clone());
+        // Teal means Claude is working, as it does in the panel; every other tab is quiet.
         let color = match &tab.content {
-            Content::Terminal(Kind::Claude, _) => LIVE,
-            Content::Terminal(Kind::Shell, _) => FAINT,
-            Content::Note(_) => ACCENT,
-            Content::Review(_) => WAIT,
+            Content::Terminal(Kind::Claude, _) if self.working.contains(&tab.id) => LIVE,
+            _ => FAINT,
         };
         let id = tab.id.clone();
         let label = match renaming {
@@ -683,10 +695,14 @@ impl Workspace {
             .border_color(rgb(BORDER))
             .child(
                 small_button("new-terminal", "+ Terminal")
+                    .my(px(6.0))
+                    .tooltip(|window, cx| Tooltip::new("New terminal  ⌘T").build(window, cx))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_shell(window, cx))),
             )
             .child(
                 small_button("new-claude", "+ Claude")
+                    .my(px(6.0))
+                    .tooltip(|window, cx| Tooltip::new("New Claude tab  ⌘⇧T").build(window, cx))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
             );
         div()
@@ -746,7 +762,7 @@ impl Workspace {
                             .on_click(cx.listener(|ws, _, window, cx| ws.new_shell(window, cx))),
                     )
                     .child(
-                        button("empty-claude", "New Claude tab")
+                        button("empty-claude", "New Claude tab ⌘⇧T")
                             .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
                     ),
             )
@@ -795,24 +811,6 @@ fn shell_command(script: &str, args: &[String]) -> Vec<String> {
     let mut command = vec![shell, "-l".into(), "-c".into(), script.into(), "ctx".into()];
     command.extend(args.iter().cloned());
     command
-}
-
-fn small_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .my(px(6.0))
-        .px(px(8.0))
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(rgb(CONTROL_BORDER))
-        .text_size(px(12.0))
-        .text_color(rgb(SECONDARY))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-        .child(label)
 }
 
 #[cfg(test)]
