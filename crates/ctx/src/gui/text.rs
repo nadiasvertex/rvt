@@ -28,7 +28,10 @@ pub fn change(c: &Change) -> String {
 
 /// The line under a project's name in the sidebar.
 pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> String {
-    if let Some(cleared) = project.wait.as_ref().and_then(|w| w.cleared.as_ref()) {
+    let live = Group::of(project) == Group::Live;
+    if let Some(cleared) = project.wait.as_ref().and_then(|w| w.cleared.as_ref())
+        && !live
+    {
         return cleared.reason.clone();
     }
     if let Some(wait) = project.wait.as_ref().filter(|w| w.is_waiting()) {
@@ -55,6 +58,21 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
             Some(h) => format!("frozen {}", ago(h.time, now)),
             None => "frozen".into(),
         }),
+    }
+}
+
+/// A project's group and status on one line, such as `Ready · date reached`, or the status
+/// alone when it already starts with the group, so `waiting on PR 4711` reads `Waiting on PR 4711`
+/// rather than `Waiting · waiting on PR 4711`.
+pub fn group_status(group: &str, status: &str) -> String {
+    if status.to_lowercase().starts_with(&group.to_lowercase()) {
+        let mut chars = status.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    } else {
+        format!("{group} · {status}")
     }
 }
 
@@ -140,6 +158,19 @@ pub fn home_summary(ready: usize, waiting: usize, unfiled: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_status_that_starts_with_its_group_is_not_repeated() {
+        use super::group_status;
+        assert_eq!(
+            group_status("Waiting", "waiting on PR 4711"),
+            "Waiting on PR 4711"
+        );
+        assert_eq!(
+            group_status("Ready", "date reached"),
+            "Ready · date reached"
+        );
+    }
+
     use super::*;
     use chrono::TimeZone;
 

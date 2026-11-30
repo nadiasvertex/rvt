@@ -440,10 +440,9 @@ impl Root {
                 projects.push(Listed {
                     slug: p.slug.clone(),
                     name: p.name.clone(),
-                    detail: format!(
-                        "{} · {}",
+                    detail: text::group_status(
                         group.label(),
-                        text::status(&self.snapshot, p, now)
+                        &text::status(&self.snapshot, p, now),
                     ),
                 });
             }
@@ -735,7 +734,7 @@ impl Root {
                 dialogs::primary("act-thaw", "Thaw")
                     .on_click(cx.listener(move |root, _, window, cx| root.thaw(&a, window, cx)))
             } else {
-                dialogs::primary("act-freeze", "Freeze…")
+                button("act-freeze", "Freeze…")
                     .on_click(cx.listener(move |root, _, window, cx| root.freeze(&a, window, cx)))
             })
             .child(
@@ -1162,48 +1161,46 @@ impl Root {
             for (i, p) in waiting.iter().enumerate() {
                 let slug = p.slug.clone();
                 let wait = p.wait.as_ref();
-                rows = rows.child(
-                    div()
-                        .id(SharedString::from(format!("waiting-{}", p.slug)))
-                        .flex()
-                        .items_center()
-                        .gap(px(14.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .bg(rgb(CARD))
-                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(RAISED)))
-                        .on_click(cx.listener(move |root, _, window, cx| {
-                            root.select(Some(slug.clone()), window, cx)
-                        }))
-                        .child(
-                            div()
-                                .w(px(180.0))
-                                .flex_none()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(p.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_color(rgb(WAIT))
-                                .child(wait.map(|w| w.condition.describe()).unwrap_or_default()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(12.0))
-                                .text_color(rgb(SECONDARY))
-                                .child(
-                                    wait.map(|w| format!("set {}", text::ago(w.set, now)))
-                                        .unwrap_or_default(),
+                rows =
+                    rows.child(
+                        div()
+                            .id(SharedString::from(format!("waiting-{}", p.slug)))
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .bg(rgb(CARD))
+                            .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(RAISED)))
+                            .on_click(cx.listener(move |root, _, window, cx| {
+                                root.select(Some(slug.clone()), window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .w(px(180.0))
+                                    .flex_none()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(p.name.clone()),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.0)).truncate().child(
+                                    wait.map(|w| w.condition.describe()).unwrap_or_default(),
                                 ),
-                        ),
-                );
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(SECONDARY))
+                                    .child(
+                                        wait.map(|w| format!("set {}", text::ago(w.set, now)))
+                                            .unwrap_or_default(),
+                                    ),
+                            ),
+                    );
             }
             page = page.child(
                 div()
@@ -1528,21 +1525,49 @@ impl Root {
             .flex_col()
             .gap(px(6.0))
             .when(behind, |d| d.opacity(0.6));
-        if !a.waiting_on.is_empty() {
-            fields = fields.child(colored_field("Waiting", &a.waiting_on, WAIT));
-        }
-        if !a.next.is_empty() {
-            fields = fields.child(field("Next", &a.next, 72.0));
+        let written_next = written_next(p);
+        let written_wait = p
+            .wait
+            .as_ref()
+            .filter(|w| w.is_waiting())
+            .map(|w| w.condition.describe())
+            .unwrap_or_default();
+        if a.handoff_current {
+            if !a.waiting_on.is_empty() {
+                fields = fields.child(field("Waiting", &a.waiting_on, 72.0));
+            }
+            if same(&a.next, &written_next) {
+                fields = fields.child(muted_field("Next", "Same as your handoff, below."));
+            } else if !a.next.is_empty() {
+                fields = fields.child(field("Next", &a.next, 72.0));
+            }
+        } else {
+            // What the user wrote beside what Claude finds, for the rows that differ.
+            fields = fields.child(
+                div()
+                    .text_color(rgb(WAIT))
+                    .child("Your handoff no longer matches."),
+            );
+            let mut rows = vec![("Next", written_next.clone(), a.next.clone())];
+            rows.push(("Waiting", written_wait.clone(), a.waiting_on.clone()));
+            fields = fields.child(compare(
+                rows.into_iter()
+                    .filter(|(_, wrote, says)| !same(wrote, says))
+                    .collect(),
+            ));
+            if same(&a.next, &written_next) && !a.next.is_empty() {
+                fields = fields.child(muted_field("Next", "Same as your handoff, below."));
+            }
+            if !a.handoff_note.is_empty() {
+                fields = fields.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(SECONDARY))
+                        .child(a.handoff_note.clone()),
+                );
+            }
         }
         card = card.child(fields);
-        if !a.handoff_current {
-            let note = if a.handoff_note.is_empty() {
-                "Your handoff no longer matches.".to_string()
-            } else {
-                format!("Your handoff no longer matches: {}", a.handoff_note)
-            };
-            card = card.child(div().text_color(rgb(WAIT)).child(note));
-        }
         let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(12.0));
         if !a.next.is_empty() && a.next != p.next {
             let (s, next) = (p.slug.clone(), a.next.clone());
@@ -1679,11 +1704,7 @@ impl Root {
 
         // Handoff.
         let handoff = p.handoff.as_ref();
-        let next = if p.next.trim().is_empty() {
-            handoff.map(|h| h.next.clone()).unwrap_or_default()
-        } else {
-            p.next.clone()
-        };
+        let next = written_next(p);
         let mut fields = div().flex().flex_col().gap(px(6.0));
         let doing = handoff.map(|h| h.doing.clone()).unwrap_or_default();
         if !doing.trim().is_empty() {
@@ -1694,15 +1715,14 @@ impl Root {
         }
         match &p.wait {
             Some(w) if w.is_waiting() => {
-                fields = fields.child(colored_field("Waiting", &w.condition.describe(), WAIT))
+                fields = fields.child(field("Waiting", &w.condition.describe(), 72.0))
             }
             Some(w) => {
-                let reason = w
-                    .cleared
-                    .as_ref()
-                    .map(|c| c.reason.clone())
-                    .unwrap_or_default();
-                fields = fields.child(colored_field("Cleared", &reason, LIVE))
+                let text = match &w.cleared {
+                    Some(c) => format!("Cleared {}: {}", text::ago(c.at, now), c.reason),
+                    None => "Cleared".to_string(),
+                };
+                fields = fields.child(muted_field("Wait", &text))
             }
             None => {}
         }
@@ -2157,6 +2177,66 @@ fn field(label: &str, value: &str, width: f32) -> impl IntoElement + use<> {
                 .child(label.to_string()),
         )
         .child(div().flex_1().min_w(px(0.0)).child(text::plain(value)))
+}
+
+/// The next step the user wrote: the project's own, or the handoff's when it has none.
+fn written_next(p: &Project) -> String {
+    if p.next.trim().is_empty() {
+        p.handoff
+            .as_ref()
+            .map(|h| h.next.clone())
+            .unwrap_or_default()
+    } else {
+        p.next.clone()
+    }
+}
+
+/// Whether two texts say the same, ignoring case, spacing and a final full stop.
+fn same(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches('.')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// A field whose value is a remark rather than content, in a quieter color.
+fn muted_field(label: &str, value: &str) -> impl IntoElement + use<> {
+    colored_field(label, value, SECONDARY)
+}
+
+/// Rows of what the user wrote beside what Claude says, under two headings.
+fn compare(rows: Vec<(&str, String, String)>) -> impl IntoElement + use<> {
+    let or_nothing = |s: String| {
+        if s.trim().is_empty() {
+            "Nothing".to_string()
+        } else {
+            text::plain(&s)
+        }
+    };
+    let row = |label: Div, wrote: Div, says: Div| {
+        div()
+            .flex()
+            .gap(px(10.0))
+            .child(label.w(px(72.0)).flex_none().text_color(rgb(SECONDARY)))
+            .child(wrote.flex_1().min_w(px(0.0)))
+            .child(says.flex_1().min_w(px(0.0)))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(row(div(), heading("You wrote"), heading("Claude says")))
+        .children(rows.into_iter().map(|(label, wrote, says)| {
+            row(
+                div().child(label.to_string()),
+                div().text_color(rgb(SECONDARY)).child(or_nothing(wrote)),
+                div().child(or_nothing(says)),
+            )
+        }))
 }
 
 fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use<> {
