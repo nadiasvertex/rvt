@@ -480,8 +480,20 @@ impl Root {
                     .snapshot
                     .project(&slug)
                     .and_then(|p| p.refs().find(|r| r.key() == key).cloned());
-                if let Some(item) = item.filter(reviewable) {
-                    self.open_review(item, window, cx);
+                match item {
+                    Some(item) if reviewable(&item) => self.open_review(item, window, cx),
+                    // Other items open their web page, such as a work item's.
+                    Some(item) => {
+                        let url = self
+                            .snapshot
+                            .state(&item)
+                            .and_then(|s| s.url.clone())
+                            .filter(|u| !u.is_empty());
+                        if let Some(url) = url {
+                            self.open_on_web(&url, cx);
+                        }
+                    }
+                    None => {}
                 }
             }
             Choice::Journal { slug } => {
@@ -1929,20 +1941,31 @@ impl Root {
             )
     }
 
-    /// What an item row starts from, clickable when the item has a review tab.
+    /// What an item row starts from. A PR or MR opens its review tab, and another item with a
+    /// web page, such as a work item, opens that page.
     fn item_base(&self, item: &ItemRef, cx: &mut Context<Self>) -> Stateful<Div> {
         let review = reviewable(item).then(|| item.clone());
+        let url = self
+            .snapshot
+            .state(item)
+            .and_then(|s| s.url.clone())
+            .filter(|u| !u.is_empty() && review.is_none());
+        let clickable = review.is_some() || url.is_some();
         div()
             .id(SharedString::from(format!("item-{}", item.key())))
             .flex()
             .px(px(10.0))
             .rounded(px(6.0))
+            .when(clickable, |d| {
+                d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
+            })
             .when_some(review, |d, item| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .on_click(cx.listener(move |root, _, window, cx| {
-                        root.open_review(item.clone(), window, cx)
-                    }))
+                d.on_click(cx.listener(move |root, _, window, cx| {
+                    root.open_review(item.clone(), window, cx)
+                }))
+            })
+            .when_some(url, |d, url| {
+                d.on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
             })
     }
 
@@ -2051,7 +2074,22 @@ impl Root {
                         .child(match finished.len() {
                             1 => "1 merged or closed item".to_string(),
                             n => format!("{n} merged or closed items"),
-                        }),
+                        })
+                        // Naming them says where a merged PR went.
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(rgb(MUTED))
+                                .child(
+                                    finished
+                                        .iter()
+                                        .map(|e| e.item.label())
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                ),
+                        ),
                 );
             }
             if !fold || self.closed_items_open {
@@ -2074,7 +2112,18 @@ impl Root {
             .iter()
             .filter(|s| s.frozen.is_some() && !running.iter().any(|(r, _)| r.id == s.id))
             .collect();
-        if !running.is_empty() || !frozen.is_empty() {
+        // Sessions that ended without being frozen, such as when the app quit, newest first and
+        // only from the last week, so they can still be resumed.
+        let mut ended: Vec<_> = p
+            .claude_sessions
+            .iter()
+            .filter(|s| s.frozen.is_none() && !running.iter().any(|(r, _)| r.id == s.id))
+            .filter(|s| now.signed_duration_since(s.started).num_days() < 7)
+            .filter(|s| has_transcript(s, self.claude.config_dir.as_deref()))
+            .collect();
+        ended.sort_by(|a, b| b.started.cmp(&a.started));
+        ended.truncate(3);
+        if !running.is_empty() || !frozen.is_empty() || !ended.is_empty() {
             let mut sessions = section("Claude sessions").gap(px(2.0));
             let workspace = self.workspaces.get(&p.slug).cloned();
             for (session, live) in &running {
@@ -2118,6 +2167,19 @@ impl Root {
                     session.label(),
                     format!("frozen {}", text::ago(at, now)),
                     SECONDARY,
+                    Some("Resume"),
+                );
+                let session = session.clone();
+                sessions = sessions.child(row.on_click(cx.listener(move |root, _, window, cx| {
+                    root.resume_session(&session, window, cx)
+                })));
+            }
+            for session in ended {
+                let row = session_row(
+                    format!("session-{}", session.id),
+                    session.label(),
+                    format!("ended · started {}", text::ago(session.started, now)),
+                    MUTED,
                     Some("Resume"),
                 );
                 let session = session.clone();
@@ -2603,6 +2665,37 @@ fn session_row(
 
 /// A journal entry's meta line and text. An entry with a body shows its heading in the meta
 /// line, such as `16:05 · frozen`, and an entry without one shows its heading as the text.
+/// Whether Claude saved the session's conversation, so `claude --resume` can open it. A session
+/// that ended before its first message has none. Claude keeps it under its config directory, in
+/// a folder named for the working directory with every character but letters and digits
+/// replaced by `-`.
+fn has_transcript(
+    session: &ctx_core::store::ClaudeSession,
+    default_config: Option<&std::path::Path>,
+) -> bool {
+    let Some(cwd) = session.cwd.as_ref() else {
+        return false;
+    };
+    let Some(config) = session
+        .config_dir
+        .clone()
+        .or_else(|| default_config.map(|p| p.to_path_buf()))
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude")))
+    else {
+        return false;
+    };
+    let folder: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    config
+        .join("projects")
+        .join(folder)
+        .join(format!("{}.jsonl", session.id))
+        .is_file()
+}
+
 /// An item's name in the panel. A file's chip already says it is a file.
 fn panel_name(item: &ItemRef) -> String {
     match item {

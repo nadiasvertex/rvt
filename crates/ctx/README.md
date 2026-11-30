@@ -43,9 +43,11 @@ Claude hooks and the commands below know which project and terminal they run in.
 
 The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. Merged and closed
-items fold into one line under the open ones. Each note shows who wrote it, Claude or you, and
+items fold into one line under the open ones, which names them. Clicking a PR or MR opens it in a
+tab, and clicking another item with a web page, such as a work item, opens it in the browser. Each note shows who wrote it, Claude or you, and
 when. A note opens in a tab as rendered Markdown and reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
-frozen one resumes it in a new Claude tab.
+frozen one resumes it in a new Claude tab. The three newest sessions of the last week that ended
+without being frozen, such as when the app quit, are listed too and resume the same way.
 
 The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment
 on or the end of each open work item, a Claude session stopping, and a few times. Claude's
