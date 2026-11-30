@@ -23,7 +23,7 @@ use super::text;
 use super::theme::*;
 use super::workspace::{ClaudeLaunch, Workspace, WorkspaceEvent};
 
-actions!(ctx, [TogglePanel, NewProject]);
+actions!(ctx, [TogglePanel, ToggleSidebar, NewProject]);
 
 /// How long a message stays on screen.
 const TOAST_FOR: Duration = Duration::from_secs(6);
@@ -62,7 +62,7 @@ struct DropAt {
     above: bool,
 }
 
-/// What the panel's left edge carries while it is dragged to resize the panel.
+/// What the panel's right edge carries while it is dragged to resize the panel.
 #[derive(Clone)]
 struct PanelResize;
 
@@ -85,19 +85,26 @@ fn load_panel_width() -> f32 {
         .map_or(PANEL_WIDTH, |w| w.max(PANEL_MIN_WIDTH))
 }
 
-/// The widest the panel gets in this window, leaving the sidebar and `MAIN_MIN_WIDTH` for the
-/// workspace.
-fn most_panel_width(window: &Window) -> f32 {
+/// How much of the window's left side the sidebar takes.
+fn sidebar_width(sidebar_open: bool) -> f32 {
+    if sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
+}
+
+/// The widest the panel gets in this window, leaving the sidebar, when it shows, and
+/// `MAIN_MIN_WIDTH` for the workspace.
+fn most_panel_width(window: &Window, sidebar_open: bool) -> f32 {
     let viewport = f32::from(window.viewport_size().width);
-    (viewport - SIDEBAR_WIDTH - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
+    (viewport - sidebar_width(sidebar_open) - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
 }
 
 pub struct Root {
     snapshot: Snapshot,
     /// The selected project, or `None` for the home view.
     selected: Option<String>,
+    /// Whether the project list shows on the left.
+    sidebar_open: bool,
     panel_open: bool,
-    /// The panel's width in pixels, set by dragging its left edge.
+    /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
     journal_open: bool,
     drop_at: Option<DropAt>,
@@ -226,6 +233,7 @@ impl Root {
         Root {
             snapshot: Snapshot::default(),
             selected,
+            sidebar_open: true,
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
@@ -429,6 +437,7 @@ impl Root {
             (Action::Home, _) => self.select(None, window, cx),
             (Action::NewProject, _) => self.new_project(window, cx),
             (Action::TogglePanel, _) => self.toggle_panel(cx),
+            (Action::ToggleSidebar, _) => self.toggle_sidebar(cx),
             (Action::Freeze, Some(s)) => self.freeze(&s, window, cx),
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
@@ -680,6 +689,34 @@ impl Root {
                     .text_color(rgb(SECONDARY))
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.to_string()),
+            )
+            .child(
+                div()
+                    .id("sidebar-button")
+                    .absolute()
+                    // Clear of the window's traffic lights.
+                    .left(px(84.0))
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(CONTROL_BORDER))
+                    .text_size(px(12.0))
+                    .text_color(rgb(SECONDARY))
+                    .when(self.sidebar_open, |d| {
+                        d.bg(rgb(SELECTED)).text_color(rgb(TEXT))
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    // A mouse down here must not start moving the window.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|root, _, _, cx| {
+                            cx.stop_propagation();
+                            root.toggle_sidebar(cx);
+                        }),
+                    )
+                    .child("Projects  ⌘B"),
             )
             .child(
                 div()
@@ -1192,11 +1229,10 @@ impl Root {
             )
     }
 
-    /// Sets the panel's width so its left edge sits at `x`.
+    /// Sets the panel's width so its right edge sits at `x`.
     fn resize_panel(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let viewport = f32::from(window.viewport_size().width);
-        let width = (viewport - f32::from(x))
-            .clamp(PANEL_MIN_WIDTH, most_panel_width(window))
+        let width = (f32::from(x) - sidebar_width(self.sidebar_open))
+            .clamp(PANEL_MIN_WIDTH, most_panel_width(window, self.sidebar_open))
             .round();
         if width != self.panel_width {
             self.panel_width = width;
@@ -1209,6 +1245,11 @@ impl Root {
         if let Err(e) = ctx_core::store::write_atomic(&panel_width_path(), text.as_bytes()) {
             eprintln!("ctx: could not save the panel width: {e:#}");
         }
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
     }
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
@@ -1260,13 +1301,13 @@ impl Root {
         } else {
             self.panel_body(p, now, cx).into_any_element()
         };
-        // A strip over the left border that resizes the panel when dragged.
+        // A strip over the right border that resizes the panel when dragged.
         let edge = div()
             .id("panel-edge")
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(-3.0))
+            .right(px(-3.0))
             .w(px(6.0))
             .cursor_col_resize()
             .on_drag(PanelResize, |r, _, _, cx| cx.new(|_| r.clone()));
@@ -1277,7 +1318,7 @@ impl Root {
             .flex()
             .flex_col()
             .bg(rgb(SURFACE))
-            .border_l_1()
+            .border_r_1()
             .border_color(rgb(BORDER))
             .child(edge)
             .child(header)
@@ -1656,7 +1697,9 @@ impl Render for Root {
             .selected_project()
             .filter(|_| self.panel_open)
             .map(|p| {
-                let width = self.panel_width.min(most_panel_width(window));
+                let width = self
+                    .panel_width
+                    .min(most_panel_width(window, self.sidebar_open));
                 self.panel(p, width, now, cx).into_any_element()
             });
         div()
@@ -1671,6 +1714,7 @@ impl Render for Root {
             .track_focus(&self.focus)
             .relative()
             .on_action(cx.listener(|root, _: &TogglePanel, _, cx| root.toggle_panel(cx)))
+            .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
             .on_action(cx.listener(|root, _: &NewProject, window, cx| root.new_project(window, cx)))
             .on_modifiers_changed(
                 cx.listener(|root, event: &ModifiersChangedEvent, window, cx| {
@@ -1705,9 +1749,9 @@ impl Render for Root {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .child(self.sidebar(now, cx))
-                    .child(main)
-                    .children(panel),
+                    .when(self.sidebar_open, |d| d.child(self.sidebar(now, cx)))
+                    .children(panel)
+                    .child(main),
             )
             .child(self.toasts())
             .children(self.dialog.as_ref().map(|(view, _)| {

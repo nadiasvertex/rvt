@@ -611,7 +611,6 @@ impl Workspace {
             .bg(rgb(SURFACE))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(tabs)
             .child(
                 small_button(
                     "panel-toggle",
@@ -625,6 +624,7 @@ impl Workspace {
                 .when(panel_open, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::TogglePanel))),
             )
+            .child(tabs)
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

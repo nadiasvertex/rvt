@@ -16,7 +16,9 @@ within its group; it keeps its place when it moves to another group. With no pro
 the app shows the home view: the ready projects with their handoffs, the waiting projects with
 what they wait on, and your PRs, MRs and work items that no project holds.
 
-A selected project shows its workspace and the project panel, which ⌘I hides. The workspace is a
+The sidebar is the project list on the left, which ⌘B hides. A selected project shows the project
+panel next to it, which ⌘I hides, and its workspace to the right. Drag the panel's right edge to
+resize it. The workspace is a
 set of tabs that keep running when you switch projects. It opens with one tab per window of the
 project's saved layout, or one shell in the project directory.
 
@@ -29,6 +31,7 @@ project's saved layout, or one shell in the project directory.
 | ⌘W | Close the tab |
 | ⌘⇧[ and ⌘⇧] | Move between tabs |
 | ⌘I | Show or hide the panel |
+| ⌘B | Show or hide the project list |
 
 A tab is named after its program and directory, such as `zsh · rvt`. Double-click a tab to rename
 it, and clear the name to go back. Every terminal has `CTX_PROJECT` and `CTX_TERMINAL` set, so the

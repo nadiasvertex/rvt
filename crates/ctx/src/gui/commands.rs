@@ -67,6 +67,7 @@ pub enum Action {
     RenameTab,
     CloseTab,
     TogglePanel,
+    ToggleSidebar,
     ShowJournal,
 }
 
@@ -84,6 +85,7 @@ impl Action {
             Action::RenameTab => "Rename the tab",
             Action::CloseTab => "Close the tab",
             Action::TogglePanel => "Show or hide the panel",
+            Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
         }
     }
@@ -95,6 +97,7 @@ impl Action {
             Action::NewClaude => "⌘⇧T",
             Action::CloseTab => "⌘W",
             Action::TogglePanel => "⌘I",
+            Action::ToggleSidebar => "⌘B",
             _ => "",
         }
     }
@@ -102,7 +105,7 @@ impl Action {
 
 /// The actions that apply with the selected project in `state`, whose label has `query`.
 pub fn actions(query: &str, state: Option<State>) -> Vec<Action> {
-    let mut all = vec![Action::NewProject];
+    let mut all = vec![Action::NewProject, Action::ToggleSidebar];
     if let Some(state) = state {
         all.push(Action::Home);
         match state {
@@ -436,7 +439,10 @@ mod tests {
 
     #[test]
     fn actions_follow_the_selected_project() {
-        assert_eq!(actions("", None), [Action::NewProject]);
+        assert_eq!(
+            actions("", None),
+            [Action::NewProject, Action::ToggleSidebar]
+        );
         let live = actions("", Some(State::Live));
         assert!(live.contains(&Action::Freeze) && !live.contains(&Action::Thaw));
         let frozen = actions("", Some(State::Frozen));
