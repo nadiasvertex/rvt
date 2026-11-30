@@ -17,5 +17,6 @@ pub mod respond;
 pub mod search;
 pub mod store;
 pub mod terminals;
+pub mod transcript;
 pub mod wait;
 pub mod watch;

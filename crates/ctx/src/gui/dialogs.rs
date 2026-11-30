@@ -1,4 +1,5 @@
-//! The dialogs for actions that need input: setting a wait, making a project and freezing one.
+//! The dialogs for actions that need input: setting a wait, making a project, freezing one and
+//! picking from a list.
 //! Each runs its ctx operation on a background thread and closes when it succeeds.
 
 use std::collections::BTreeMap;
@@ -31,6 +32,8 @@ pub enum DialogEvent {
     Created(String),
     /// The user confirmed the action a `ConfirmDialog` asked about.
     Confirmed,
+    /// The user picked the option at this index in a `PickDialog`.
+    Picked(usize),
 }
 
 /// The wait condition the user typed, in the form `ctx wait` takes.
@@ -287,6 +290,37 @@ fn mark(on: bool) -> Div {
         })
 }
 
+/// A row of a list to pick from: a round mark, the title, and a second line.
+fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .flex()
+        .gap(px(10.0))
+        .cursor_pointer()
+        .when(on, |d| d.bg(rgb(SELECTED)))
+        .when(!on, |d| d.hover(|s| s.bg(rgb(RAISED))))
+        .child(mark(on).mt(px(3.0)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(title)
+                .when(!detail.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(SECONDARY))
+                            .truncate()
+                            .child(detail.to_string()),
+                    )
+                }),
+        )
+}
+
 /// What the wait dialog has selected.
 #[derive(Clone, Copy, PartialEq)]
 enum Picked {
@@ -398,37 +432,6 @@ impl WaitDialog {
         }
         cx.notify();
     }
-
-    /// A row of the list: a round mark, the title, and a second line.
-    fn row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<Div> {
-        div()
-            .id(id)
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .flex()
-            .gap(px(10.0))
-            .cursor_pointer()
-            .when(on, |d| d.bg(rgb(SELECTED)))
-            .when(!on, |d| d.hover(|s| s.bg(rgb(RAISED))))
-            .child(mark(on).mt(px(3.0)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(title)
-                    .when(!detail.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(SECONDARY))
-                                .truncate()
-                                .child(detail.to_string()),
-                        )
-                    }),
-            )
-    }
 }
 
 impl Render for WaitDialog {
@@ -444,7 +447,7 @@ impl Render for WaitDialog {
         for (i, choice) in self.choices.iter().enumerate() {
             let on = self.picked == Picked::Choice(i);
             list = list.child(
-                Self::row(
+                choice_row(
                     ElementId::NamedInteger("wait-choice".into(), i as u64),
                     on,
                     choice_title(&choice.condition),
@@ -540,6 +543,105 @@ impl Render for WaitDialog {
             520.0,
         )
         .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
+    }
+}
+
+/// An option in a `PickDialog`.
+pub struct Pick {
+    pub title: String,
+    pub detail: String,
+}
+
+/// Picks one option from a list, such as the project to add an item to. The window runs what
+/// the pick means.
+pub struct PickDialog {
+    title: String,
+    action: &'static str,
+    empty: &'static str,
+    options: Vec<Pick>,
+    picked: Option<usize>,
+    error: Option<String>,
+}
+
+impl EventEmitter<DialogEvent> for PickDialog {}
+
+impl PickDialog {
+    /// `empty` is what the dialog says when there is nothing to pick.
+    pub fn new(
+        title: String,
+        action: &'static str,
+        empty: &'static str,
+        options: Vec<Pick>,
+    ) -> Self {
+        PickDialog {
+            title,
+            action,
+            empty,
+            picked: (options.len() == 1).then_some(0),
+            options,
+            error: None,
+        }
+    }
+
+    fn pick(&mut self, cx: &mut Context<Self>) {
+        match self.picked {
+            Some(i) => cx.emit(DialogEvent::Picked(i)),
+            None => {
+                self.error = Some("Pick one from the list.".into());
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for PickDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div()
+            .id("pick-options")
+            .max_h(px(440.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for (i, option) in self.options.iter().enumerate() {
+            list = list.child(
+                choice_row(
+                    ElementId::NamedInteger("pick".into(), i as u64),
+                    self.picked == Some(i),
+                    option.title.clone(),
+                    &option.detail,
+                )
+                .on_click(cx.listener(move |d, event: &ClickEvent, _, cx| {
+                    d.picked = Some(i);
+                    d.error = None;
+                    // A double click picks at once.
+                    if event.click_count() == 2 {
+                        d.pick(cx);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        let body = if self.options.is_empty() {
+            div().text_color(rgb(SECONDARY)).child(self.empty)
+        } else {
+            div().child(list)
+        };
+        let has_options = !self.options.is_empty();
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("pick-cancel", "Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            )
+            .when(has_options, |d| {
+                d.child(
+                    primary("pick-ok", self.action).on_click(cx.listener(|d, _, _, cx| d.pick(cx))),
+                )
+            });
+        frame(&self.title, body, self.error.as_deref(), buttons, 520.0)
+            .on_action(cx.listener(|d, _: &Confirm, _, cx| d.pick(cx)))
     }
 }
 
@@ -924,7 +1026,7 @@ impl FreezeDialog {
                 .as_ref()
                 .is_some_and(|(t, c)| *t == text && *c == choice.condition);
             list = list.child(
-                WaitDialog::row(
+                choice_row(
                     ElementId::NamedInteger("freeze-wait-choice".into(), i as u64),
                     on,
                     title,
@@ -1023,6 +1125,8 @@ impl Render for FreezeDialog {
             .flex_col()
             .gap(px(8.0))
             .children(self.progress_view(cx))
+            // The last handoff comes first, as the context for writing the new one.
+            .children(last)
             .child(label("Doing"))
             .child(Textarea::new(&self.doing))
             .child(label("Next"))
@@ -1069,8 +1173,7 @@ impl Render for FreezeDialog {
                     }))
                     .child(checkbox(close_tabs))
                     .child("Close the project's tabs and end what runs in them"),
-            )
-            .children(last);
+            );
         let freezing = self.busy;
         let buttons = div()
             .flex()

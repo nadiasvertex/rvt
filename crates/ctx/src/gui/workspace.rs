@@ -77,6 +77,9 @@ pub struct Workspace {
     error: Option<String>,
     /// Whether the user opened, closed or renamed a tab since the workspace was restored.
     changed: bool,
+    /// The saved layout, kept closed while the project is frozen, so looking at a frozen project
+    /// starts nothing. `None` once the layout is open.
+    held: Option<Vec<SavedWindow>>,
 }
 
 impl Workspace {
@@ -87,10 +90,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let dir = tabs::start_dir(project);
-        let mut workspace = Workspace {
+        let mut workspace = Self::held(project, claude, cx);
+        workspace.restore(window, cx);
+        workspace.changed = false;
+        workspace
+    }
+
+    /// The project's workspace with no tabs open and its saved layout held until `restore`.
+    pub fn held(project: &Project, claude: ClaudeLaunch, cx: &mut Context<Self>) -> Self {
+        Workspace {
             slug: project.slug.clone(),
-            dir: dir.clone(),
+            dir: tabs::start_dir(project),
             claude,
             tabs: Vec::new(),
             active: 0,
@@ -99,13 +109,29 @@ impl Workspace {
             focus: cx.focus_handle(),
             error: None,
             changed: false,
-        };
-        for Restored { dir, name } in tabs::restore(&project.layout, &dir) {
-            workspace.open_terminal(Kind::Shell, Launch::default(), dir, name, window, cx);
+            held: Some(project.layout.clone()),
         }
-        workspace.active = 0;
-        workspace.changed = false;
-        workspace
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Opens the held layout's tabs after any already open, and shows the first of them.
+    pub fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.held.take() else {
+            return;
+        };
+        let first = self.tabs.len();
+        let changed = self.changed;
+        for Restored { dir, name } in tabs::restore(&layout, &self.dir) {
+            self.open_terminal(Kind::Shell, Launch::default(), dir, name, window, cx);
+        }
+        self.changed = changed;
+        if first < self.tabs.len() {
+            self.activate(first, window, cx);
+        }
+        cx.notify();
     }
 
     /// What takes the keyboard in the workspace: the active terminal, or the workspace itself.
@@ -454,7 +480,8 @@ impl Workspace {
             .collect();
         let open = OpenWorkspace {
             name: name.to_string(),
-            layout: self.changed.then(|| self.layout(cx)),
+            // A held layout is still the saved one, so it is not replaced.
+            layout: (self.changed && self.held.is_none()).then(|| self.layout(cx)),
             terminals: writers.iter().map(|(id, _)| id.clone()).collect(),
         };
         (open, writers)
@@ -675,6 +702,23 @@ impl Workspace {
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let held = self
+            .held
+            .as_ref()
+            .map(|layout| tabs::restore(layout, &self.dir).len());
+        let (message, hint, open) = match held {
+            Some(1) => (
+                "The project is frozen, so its terminal is not running.".to_string(),
+                "Thaw it to start the terminal, or open it without thawing.",
+                "Open its terminal",
+            ),
+            Some(n) => (
+                format!("The project is frozen, so its {n} terminals are not running."),
+                "Thaw it to start them, or open them without thawing.",
+                "Open its terminals",
+            ),
+            None => ("No tabs are open.".to_string(), "", ""),
+        };
         div()
             .size_full()
             .flex()
@@ -683,11 +727,20 @@ impl Workspace {
             .justify_center()
             .gap(px(12.0))
             .text_color(rgb(SECONDARY))
-            .child("No tabs are open.")
+            .child(message)
+            .when(held.is_some(), |d| {
+                d.child(div().text_size(px(12.0)).child(hint))
+            })
             .child(
                 div()
                     .flex()
                     .gap(px(8.0))
+                    .when(held.is_some(), |d| {
+                        d.child(
+                            button("empty-restore", open)
+                                .on_click(cx.listener(|ws, _, window, cx| ws.restore(window, cx))),
+                        )
+                    })
                     .child(
                         button("empty-terminal", "New terminal ⌘T")
                             .on_click(cx.listener(|ws, _, window, cx| ws.new_shell(window, cx))),

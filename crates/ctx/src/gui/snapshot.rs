@@ -17,6 +17,7 @@ use ctx_core::live::{self, LiveSession};
 use ctx_core::ops::{self, Since};
 use ctx_core::order::{self, Group};
 use ctx_core::store::{self, ClaudeSession, Note, Project, State};
+use ctx_core::transcript;
 
 pub struct JournalEntry {
     pub time: Option<NaiveDateTime>,
@@ -40,10 +41,15 @@ pub struct Snapshot {
     pub notes: HashMap<String, Vec<Note>>,
     /// Each project's last "What's next?" answer.
     pub assessments: HashMap<String, Assessment>,
+    /// Titles read from the transcripts of Claude sessions with no name, by session ID. `None`
+    /// for a session with no transcript or nothing to call it by.
+    pub session_titles: HashMap<String, Option<String>>,
 }
 
 impl Snapshot {
-    pub fn load(cfg: Option<&Config>) -> Snapshot {
+    /// Reads the store. A session title in `known` is kept rather than read again, since
+    /// reading transcripts is the slow part and the app reloads every few seconds.
+    pub fn load(cfg: Option<&Config>, known: &HashMap<String, Option<String>>) -> Snapshot {
         let projects = store::list();
         let cache = cache::load();
         let unfiled = inbox::unfiled(&inbox::load(), &projects, &cache.items);
@@ -56,7 +62,16 @@ impl Snapshot {
         let mut claude = HashMap::new();
         let mut all_notes = HashMap::new();
         let mut assessments = HashMap::new();
+        let mut session_titles = HashMap::new();
         for p in projects.iter().filter(|p| p.state != State::Done) {
+            for session in p.claude_sessions.iter().filter(|s| s.name.is_none()) {
+                let title = known.get(&session.id).cloned().unwrap_or_else(|| {
+                    session
+                        .transcript()
+                        .and_then(|path| transcript::read_title(&path))
+                });
+                session_titles.insert(session.id.clone(), title);
+            }
             let notes = store::notes(&p.slug);
             since.insert(p.slug.clone(), ops::since(p, &cache.items, &notes));
             all_notes.insert(p.slug.clone(), notes);
@@ -81,6 +96,7 @@ impl Snapshot {
             claude,
             notes: all_notes,
             assessments,
+            session_titles,
         }
     }
 

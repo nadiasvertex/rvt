@@ -17,14 +17,18 @@ with a count, and clicking it lists the items. With no project selected, the app
 view: the ready projects with their handoffs, the waiting projects with what they wait on, the
 newest journal entries across projects, and your PRs, MRs and work items that no project holds.
 Clicking a journal entry opens that project's journal, and clicking an item opens it in the
-browser.
+browser. Add to project… on an unfiled item, or + beside it in the sidebar, adds it to a project
+you pick and shows that project. In a project, "Add an unfiled item to the project" in the
+palette does the same from the other side.
 
 The sidebar is the project list on the left, which ⌘B or Projects in the title bar hides. A
 selected project shows the project panel next to it, which ⌘I or Panel in the title bar hides,
 and its workspace to the right. Drag the panel's right edge to resize it. The title bar names the
 active tab, and the project too while the panel is hidden. The workspace is a
 set of tabs that keep running when you switch projects. It opens with one tab per window of the
-project's saved layout, or one shell in the project directory.
+project's saved layout, or one shell in the project directory. A frozen project opens with none
+of them running, so looking at it starts nothing: Thaw starts them, and Open its terminals starts
+them without thawing. Notes and PRs still open in tabs, and the saved layout stays as it was.
 
 | Keys | What they do |
 | ---- | ------------ |
@@ -46,7 +50,8 @@ journal, with buttons to freeze, thaw, set a wait on, or finish the project. Mer
 items fold into one line under the open ones, which names them. Clicking a PR or MR opens it in a
 tab, and clicking another item with a web page, such as a work item, opens it in the browser. Each note shows who wrote it, Claude or you, and
 when. A note opens in a tab as rendered Markdown and reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
-frozen one resumes it in a new Claude tab. The three newest sessions of the last week that ended
+frozen one resumes it in a new Claude tab. A session is listed by the name you gave it, the title
+Claude gave it, or its first prompt. The three newest sessions of the last week that ended
 without being frozen, such as when the app quit, are listed too and resume the same way.
 
 The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment

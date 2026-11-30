@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ctx_core::changes::Change;
-use ctx_core::item::ItemRef;
+use ctx_core::item::{ItemRef, ItemState};
 use ctx_core::live::Status;
 use ctx_core::order::Group;
 use ctx_core::store::Project;
@@ -55,6 +55,18 @@ pub fn ago(time: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// An item's state on one line for a list of items: its status, and who last commented and
+/// when, if anyone has.
+pub fn item_detail(state: Option<&ItemState>, now: DateTime<Utc>) -> String {
+    let Some(s) = state else {
+        return "not fetched yet".into();
+    };
+    match &s.last_comment {
+        Some(c) => format!("{} · {} commented {}", s.status, c.author, ago(c.date, now)),
+        None => s.status.clone(),
+    }
+}
+
 pub fn change(c: &Change) -> String {
     format!("{} {}", c.label, c.text)
 }
@@ -84,13 +96,47 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
             } else if claude.is_some_and(|c| !c.is_empty()) {
                 "Claude waiting for you".into()
             } else {
-                first_change.unwrap_or_else(|| "open".into())
+                let open_items = project
+                    .items
+                    .iter()
+                    .filter(|e| snapshot.state(&e.item).is_none_or(|s| s.open))
+                    .count();
+                first_change.unwrap_or_else(|| quiet_status(&written_next(project), open_items))
             }
         }
         _ => first_change.unwrap_or_else(|| match &project.handoff {
             Some(h) => format!("frozen {}", ago(h.time, now)),
             None => "frozen".into(),
         }),
+    }
+}
+
+/// What a live project with no changes and no Claude session shows: its next step, or how many
+/// items are open.
+fn quiet_status(next: &str, open_items: usize) -> String {
+    match plain(next)
+        .lines()
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        Some(line) => format!("next: {line}"),
+        None => match open_items {
+            0 => "no open items".into(),
+            n => count(n, "open item", "open items"),
+        },
+    }
+}
+
+/// The next step the user wrote: the project's own, or the handoff's when it has none.
+pub fn written_next(p: &Project) -> String {
+    if p.next.trim().is_empty() {
+        p.handoff
+            .as_ref()
+            .map(|h| h.next.clone())
+            .unwrap_or_default()
+    } else {
+        p.next.clone()
     }
 }
 
@@ -206,6 +252,41 @@ mod tests {
 
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn a_quiet_live_project_shows_its_next_step_or_its_open_items() {
+        assert_eq!(
+            quiet_status("Fix the parser\nthen test", 3),
+            "next: Fix the parser"
+        );
+        assert_eq!(quiet_status("  ", 1), "1 open item");
+        assert_eq!(quiet_status("", 4), "4 open items");
+        assert_eq!(quiet_status("", 0), "no open items");
+    }
+
+    #[test]
+    fn an_item_detail_names_the_last_comment_rather_than_the_fetch() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let state = |last: serde_json::Value| -> ItemState {
+            serde_json::from_value(serde_json::json!({
+                "title": "t", "status": "Active", "open": true,
+                "fetched": "2026-11-30T11:59:00Z", "last_comment": last,
+            }))
+            .unwrap()
+        };
+        assert_eq!(item_detail(None, now), "not fetched yet");
+        assert_eq!(
+            item_detail(Some(&state(serde_json::Value::Null)), now),
+            "Active"
+        );
+        let commented = state(serde_json::json!({
+            "author": "jdoe", "date": "2026-11-28T12:00:00Z", "snippet": "",
+        }));
+        assert_eq!(
+            item_detail(Some(&commented), now),
+            "Active · jdoe commented 2d ago"
+        );
+    }
 
     #[test]
     fn ages_read_naturally() {

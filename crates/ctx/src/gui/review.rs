@@ -853,9 +853,11 @@ impl Render for ReviewView {
             ),
             (None, None) => "Claude has not read the threads yet.".into(),
         };
+        // In a narrow tab the buttons wrap below the status rather than squeezing it away.
         let mut toolbar = div()
             .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(8.0))
             .px(px(20.0))
@@ -865,7 +867,7 @@ impl Render for ReviewView {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(px(220.0))
                     .truncate()
                     .text_color(rgb(SECONDARY))
                     .child(status),

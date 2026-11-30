@@ -14,13 +14,14 @@ use ctx_core::ops;
 use ctx_core::order::{self, Group};
 use ctx_core::store::{Project, State};
 use ctx_core::wait;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
-    self, ConfirmDialog, DialogEvent, FreezeDialog, NewProjectDialog, WaitDialog,
+    self, ConfirmDialog, DialogEvent, FreezeDialog, NewProjectDialog, Pick, PickDialog, WaitDialog,
 };
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
@@ -37,6 +38,9 @@ const CLAUDE_EVERY: Duration = Duration::from_secs(5);
 
 /// What a confirmation dialog runs once the user confirms.
 type OnConfirm = Box<dyn FnOnce(&mut Root, &mut Window, &mut Context<Root>)>;
+
+/// What a pick dialog runs with the index of the option the user picked.
+type OnPick = Box<dyn FnOnce(&mut Root, usize, &mut Window, &mut Context<Root>)>;
 
 /// A project being dragged in the sidebar.
 #[derive(Clone)]
@@ -147,6 +151,8 @@ pub struct Root {
     dialog_focus: FocusHandle,
     /// What the open confirmation dialog runs when confirmed.
     on_confirm: Option<OnConfirm>,
+    /// What the open pick dialog runs with the pick.
+    on_pick: Option<OnPick>,
     double_shift: DoubleShift,
     focus: FocusHandle,
     shown_title: String,
@@ -184,17 +190,22 @@ impl Root {
             let config = reload_config;
             let mut last = None;
             let mut loaded = Instant::now();
+            let mut titles = HashMap::new();
             loop {
                 let now = cx.background_spawn(async { fingerprint() }).await;
                 if last != Some(now) || loaded.elapsed() >= CLAUDE_EVERY {
                     let config = config.clone();
                     let snapshot = cx
-                        .background_spawn(async move { Snapshot::load(config.as_ref().as_ref()) })
+                        .background_spawn(async move {
+                            Snapshot::load(config.as_ref().as_ref(), &titles)
+                        })
                         .await;
+                    titles = snapshot.session_titles.clone();
                     last = Some(now);
                     loaded = Instant::now();
                     let updated = this.update_in(cx, |root, window, cx| {
                         root.snapshot = snapshot;
+                        root.restore_thawed(window, cx);
                         root.sync(cx);
                         // A project selected before the store was read gets its workspace now.
                         if root.workspace_entity().is_none() {
@@ -278,6 +289,7 @@ impl Root {
             dialog_top: false,
             dialog_focus: cx.focus_handle(),
             on_confirm: None,
+            on_pick: None,
             double_shift: DoubleShift::default(),
             focus,
             shown_title: String::new(),
@@ -406,6 +418,13 @@ impl Root {
                     run(root, window, cx);
                 }
             }
+            DialogEvent::Picked(i) => {
+                let (i, run) = (*i, root.on_pick.take());
+                root.close_dialog(window, cx);
+                if let Some(run) = run {
+                    run(root, i, window, cx);
+                }
+            }
         });
         self.dialog = Some((dialog.into(), events));
         self.focus_dialog(window, cx);
@@ -435,6 +454,88 @@ impl Root {
         let dialog = cx.new(|_| ConfirmDialog::new(title, lines, action.to_string()));
         self.show_dialog(dialog, window, cx);
         self.on_confirm = Some(run);
+    }
+
+    fn pick(
+        &mut self,
+        dialog: PickDialog,
+        run: OnPick,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|_| dialog);
+        self.show_dialog(dialog, window, cx);
+        self.on_pick = Some(run);
+    }
+
+    /// Asks which project to add an unfiled item to, adds it and shows that project.
+    fn file_item(&mut self, item: ItemRef, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Utc::now();
+        let mut slugs = Vec::new();
+        let mut options = Vec::new();
+        for (group, members) in self.snapshot.groups() {
+            if group == Group::Done {
+                continue;
+            }
+            for p in members {
+                slugs.push(p.slug.clone());
+                options.push(Pick {
+                    title: p.name.clone(),
+                    detail: text::group_status(
+                        group.label(),
+                        &text::status(&self.snapshot, p, now),
+                    ),
+                });
+            }
+        }
+        let title = format!("Add {} to a project", item.label());
+        let dialog = PickDialog::new(title, "Add", "There are no projects yet.", options);
+        let run: OnPick =
+            Box::new(move |root, i, window, cx| root.add_item(slugs[i].clone(), item, window, cx));
+        self.pick(dialog, run, window, cx);
+    }
+
+    /// Asks which unfiled item to add to the project, and adds it.
+    fn add_unfiled(&mut self, slug: String, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Utc::now();
+        let items = self.snapshot.unfiled.clone();
+        let options = items
+            .iter()
+            .map(|item| {
+                let state = self.snapshot.state(item);
+                Pick {
+                    title: text::item_title(item, state.map(|s| s.title.as_str()), item.label()),
+                    detail: text::item_detail(state, now),
+                }
+            })
+            .collect();
+        let name = self
+            .snapshot
+            .project(&slug)
+            .map_or_else(|| slug.clone(), |p| p.name.clone());
+        let dialog = PickDialog::new(
+            format!("Add an unfiled item to {name}"),
+            "Add",
+            "Every PR, MR and work item of yours is in a project.",
+            options,
+        );
+        let run: OnPick =
+            Box::new(move |root, i, window, cx| root.add_item(slug, items[i].clone(), window, cx));
+        self.pick(dialog, run, window, cx);
+    }
+
+    fn add_item(
+        &mut self,
+        slug: String,
+        item: ItemRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let s = slug.clone();
+        self.run_op("add the item", cx, move |_| {
+            ops::add_item(&s, item).map(|_| ())
+        });
+        self.select(Some(slug), window, cx);
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -519,6 +620,7 @@ impl Root {
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
             (Action::Done, Some(s)) => self.done(&s, window, cx),
+            (Action::AddItem, Some(s)) => self.add_unfiled(s, window, cx),
             (Action::ShowJournal, Some(_)) => {
                 self.journal_open = true;
                 if !self.panel_open {
@@ -561,6 +663,7 @@ impl Root {
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
         self.on_confirm = None;
+        self.on_pick = None;
         self.dialog_top = false;
         match self.workspace_entity() {
             Some(ws) => ws.read(cx).focus_target(cx).focus(window, cx),
@@ -623,11 +726,36 @@ impl Root {
         self.show_dialog(dialog, window, cx);
     }
 
-    /// Makes a frozen project live and shows its workspace.
+    /// Makes a frozen project live and shows its workspace with its saved tabs.
     fn thaw(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let s = slug.to_string();
         self.run_op("thaw the project", cx, move |_| ops::thaw(&s));
         self.select(Some(slug.to_string()), window, cx);
+        if let Some(ws) = self.workspaces.get(slug).cloned() {
+            ws.update(cx, |ws, cx| ws.restore(window, cx));
+            ws.read(cx).focus_target(cx).focus(window, cx);
+        }
+        self.sync(cx);
+    }
+
+    /// Opens the held tabs of projects that are no longer frozen, such as one thawed with
+    /// `ctx thaw`.
+    fn restore_thawed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let thawed: Vec<Entity<Workspace>> = self
+            .workspaces
+            .iter()
+            .filter(|(slug, ws)| {
+                ws.read(cx).is_held()
+                    && self
+                        .snapshot
+                        .project(slug)
+                        .is_some_and(|p| p.state != State::Frozen)
+            })
+            .map(|(_, ws)| ws.clone())
+            .collect();
+        for ws in thawed {
+            ws.update(cx, |ws, cx| ws.restore(window, cx));
+        }
     }
 
     /// Asks before marking the project done, since that ends what runs in its tabs.
@@ -698,7 +826,8 @@ impl Root {
     }
 
     /// Opens the project's workspace unless it is open. A project the snapshot does not have
-    /// yet, such as one just made, is read from the store.
+    /// yet, such as one just made, is read from the store. A frozen project's workspace holds
+    /// its saved tabs closed until it is thawed, so looking at it starts nothing.
     fn open_workspace_of(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspaces.contains_key(slug) {
             return;
@@ -711,7 +840,10 @@ impl Root {
             },
         };
         let claude = self.claude.clone();
-        let ws = cx.new(|cx| Workspace::new(&project, claude, window, cx));
+        let ws = match project.state {
+            State::Frozen => cx.new(|cx| Workspace::held(&project, claude, cx)),
+            _ => cx.new(|cx| Workspace::new(&project, claude, window, cx)),
+        };
         if self.selected.as_deref() == Some(slug) {
             ws.read(cx).focus_target(cx).focus(window, cx);
         }
@@ -1122,8 +1254,10 @@ impl Root {
         let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
         // An item with a web page opens it; the sidebar has nothing else to show for it.
         let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
+        let filed = item.clone();
         div()
             .id(("unfiled", i))
+            .group("unfiled-row")
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -1148,6 +1282,26 @@ impl Root {
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
+                    )
+                    .child(
+                        div()
+                            .id(("unfiled-add", i))
+                            .flex_none()
+                            .px(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(12.0))
+                            .text_color(rgb(MUTED))
+                            .invisible()
+                            .group_hover("unfiled-row", |s| s.visible())
+                            .hover(|s| s.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Add to a project").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |root, _, window, cx| {
+                                cx.stop_propagation();
+                                root.file_item(filed.clone(), window, cx);
+                            }))
+                            .child("+"),
                     )
                     .when(url.is_some(), |d| {
                         d.child(
@@ -1385,17 +1539,15 @@ impl Root {
             for item in unfiled {
                 let state = self.snapshot.state(item);
                 let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
-                let detail = match state {
-                    Some(s) => format!("{} · updated {}", s.status, text::ago(s.fetched, now)),
-                    None => "not fetched yet".into(),
-                };
+                let detail = text::item_detail(state, now);
                 let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
+                let filed = item.clone();
                 rows = rows.child(
                     div()
                         .id(SharedString::from(format!("home-unfiled-{}", item.key())))
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .gap(px(12.0))
                         .px(px(16.0))
                         .py(px(12.0))
                         .rounded(px(10.0))
@@ -1407,12 +1559,33 @@ impl Root {
                                 cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)),
                             )
                         })
-                        .child(div().font_weight(FontWeight::MEDIUM).child(title))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(SECONDARY))
-                                .child(detail),
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(SECONDARY))
+                                        .child(detail),
+                                ),
+                        )
+                        .child(
+                            button(
+                                SharedString::from(format!("home-file-{}", item.key())),
+                                "Add to project…",
+                            )
+                            .text_size(px(12.0))
+                            .on_click(cx.listener(
+                                move |root, _, window, cx| {
+                                    cx.stop_propagation();
+                                    root.file_item(filed.clone(), window, cx);
+                                },
+                            )),
                         ),
                 );
             }
@@ -1708,7 +1881,7 @@ impl Root {
             .flex_col()
             .gap(px(6.0))
             .when(behind, |d| d.opacity(0.6));
-        let written_next = written_next(p);
+        let written_next = text::written_next(p);
         let written_wait = p
             .wait
             .as_ref()
@@ -1992,7 +2165,7 @@ impl Root {
 
         // Handoff.
         let handoff = p.handoff.as_ref();
-        let next = written_next(p);
+        let next = text::written_next(p);
         let mut fields = div().flex().flex_col().gap(px(6.0));
         let doing = handoff.map(|h| h.doing.clone()).unwrap_or_default();
         if !doing.trim().is_empty() {
@@ -2144,7 +2317,9 @@ impl Root {
                     });
                 let row = session_row(
                     format!("session-{}", session.id),
-                    live.name.clone().unwrap_or_else(|| session.label()),
+                    live.name
+                        .clone()
+                        .unwrap_or_else(|| self.session_name(session)),
                     format!("{state} · started {started}"),
                     color,
                     tab.is_some().then_some("Show tab"),
@@ -2164,7 +2339,7 @@ impl Root {
                     .unwrap_or(session.started);
                 let row = session_row(
                     format!("session-{}", session.id),
-                    session.label(),
+                    self.session_name(session),
                     format!("frozen {}", text::ago(at, now)),
                     SECONDARY,
                     Some("Resume"),
@@ -2177,7 +2352,7 @@ impl Root {
             for session in ended {
                 let row = session_row(
                     format!("session-{}", session.id),
-                    session.label(),
+                    self.session_name(session),
                     format!("ended · started {}", text::ago(session.started, now)),
                     MUTED,
                     Some("Resume"),
@@ -2281,6 +2456,22 @@ impl Root {
             );
         }
         body
+    }
+
+    /// What a Claude session is called in the panel: the name Claude showed for it, the title
+    /// from its transcript, or the start of its ID.
+    fn session_name(&self, session: &ctx_core::store::ClaudeSession) -> String {
+        session
+            .name
+            .clone()
+            .or_else(|| {
+                self.snapshot
+                    .session_titles
+                    .get(&session.id)
+                    .cloned()
+                    .flatten()
+            })
+            .unwrap_or_else(|| session.label())
     }
 
     fn journal(&self, p: &Project, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2538,18 +2729,6 @@ fn field(label: &str, value: &str, width: f32) -> impl IntoElement + use<> {
                 .child(label.to_string()),
         )
         .child(div().flex_1().min_w(px(0.0)).child(text::plain(value)))
-}
-
-/// The next step the user wrote: the project's own, or the handoff's when it has none.
-fn written_next(p: &Project) -> String {
-    if p.next.trim().is_empty() {
-        p.handoff
-            .as_ref()
-            .map(|h| h.next.clone())
-            .unwrap_or_default()
-    } else {
-        p.next.clone()
-    }
 }
 
 /// Whether two texts say the same, ignoring case, spacing and a final full stop.
