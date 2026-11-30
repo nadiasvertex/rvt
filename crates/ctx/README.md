@@ -41,13 +41,20 @@ The panel has the handoff, what changed since you left, items, Claude sessions, 
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. A note opens in a tab
 as rendered Markdown and reloads when the file changes.
 
+The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment
+on or the end of each open work item, a Claude session stopping, and a few times. Claude's
+suggestion from What's next? comes first when there is one. The last row takes any text in the
+form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
+be set, and you remove the wait yourself.
+
 What's next? in the panel, or in the palette, asks Claude where the project stands. ctx first
 refetches the project's items that it has not fetched in the last two minutes, then hands Claude
 those states with the handoff, the recent journal, the newest notes and the running Claude
-sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel shows where the work stands, what it waits on, the next
-step, and whether the handoff you wrote still matches. You can use the answer as the next step,
-wait on what Claude suggests, or clear a wait that no longer applies. The answer is kept until
-you check again. It uses the `next_model` setting, Sonnet unless you change it.
+sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel
+shows where the work stands, what it waits on, the next step, and whether the handoff you wrote
+still matches. You can use the answer as the next step, wait on what Claude suggests, or clear a
+wait that no longer applies. The answer is kept until you check again. It uses the `next_model`
+setting, Sonnet unless you change it.
 
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the

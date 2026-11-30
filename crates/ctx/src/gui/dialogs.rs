@@ -1,14 +1,16 @@
 //! The dialogs for actions that need input: setting a wait, making a project and freezing one.
 //! Each runs its ctx operation on a background thread and closes when it succeeds.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use ctx_core::brief::{self, Draft, Stage};
 use ctx_core::config::Config;
+use ctx_core::item::{ItemRef, ItemState};
 use ctx_core::ops;
 use ctx_core::store::{self, Handoff, Project};
 use ctx_core::wait::{self, Condition};
@@ -101,10 +103,138 @@ pub fn primary(id: impl Into<ElementId>, text: &'static str) -> Stateful<Div> {
         .child(text)
 }
 
-/// Sets or removes the project's wait condition.
+/// One thing a project can wait on, offered in the wait dialog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Choice {
+    pub condition: Condition,
+    /// A second line, such as the item's title.
+    pub detail: String,
+}
+
+/// A wait condition in words for the wait dialog's list, such as `A review on PR 4711`.
+pub fn choice_title(condition: &Condition) -> String {
+    match condition {
+        Condition::Manual { text } => text.clone(),
+        Condition::Review { label, .. } => format!("A review on {label}"),
+        Condition::Closed { item, label } if item.starts_with("wi-") => {
+            format!("{label} to be done or closed")
+        }
+        Condition::Closed { label, .. } => format!("{label} to merge or close"),
+        Condition::CiDone { label, .. } => format!("CI to finish on {label}"),
+        Condition::Comment { label, .. } => format!("A comment on {label}"),
+        Condition::WorkItemState { label, state, .. } => format!("{label} to reach {state}"),
+        Condition::Until { .. } => {
+            let mut text = condition.describe();
+            text.replace_range(..1, "U");
+            text
+        }
+        Condition::Claude { .. } => "Claude to stop or ask for input".into(),
+        Condition::Command { .. } => "A command started with ctx run to finish".into(),
+    }
+}
+
+/// The waits the dialog offers for a project: Claude's suggestion, if it has one, then what
+/// ctx can watch on each open item, a Claude session, and a few times.
+pub fn wait_choices(
+    project: &Project,
+    items: &BTreeMap<String, ItemState>,
+    suggested: Option<&str>,
+    now: DateTime<Utc>,
+) -> Vec<Choice> {
+    let mut choices = Vec::new();
+    if let Some(Ok(Some(condition))) = suggested.map(|s| parse_wait(project, s)) {
+        choices.push(Choice {
+            condition,
+            detail: "Claude suggested this when it last checked the project.".into(),
+        });
+    }
+    for item in project.refs() {
+        let state = items.get(&item.key());
+        if state.is_some_and(|s| !s.open) {
+            continue;
+        }
+        let (key, label) = (item.key(), item.label());
+        let detail = state.map(|s| s.title.clone()).unwrap_or_default();
+        let conditions = match item {
+            ItemRef::AdoPr { .. } | ItemRef::GitlabMr { .. } => vec![
+                Condition::Review {
+                    item: key.clone(),
+                    label: label.clone(),
+                    after: None,
+                    status: None,
+                },
+                Condition::CiDone {
+                    item: key.clone(),
+                    label: label.clone(),
+                },
+                Condition::Closed { item: key, label },
+            ],
+            ItemRef::WorkItem { .. } => vec![
+                Condition::Comment {
+                    item: key.clone(),
+                    label: label.clone(),
+                    after: 0,
+                },
+                Condition::Closed { item: key, label },
+            ],
+            _ => Vec::new(),
+        };
+        choices.extend(conditions.into_iter().map(|condition| Choice {
+            condition,
+            detail: detail.clone(),
+        }));
+    }
+    choices.push(Choice {
+        condition: Condition::Claude { terminal: None },
+        detail: "Any Claude session in this project.".into(),
+    });
+    let tomorrow = (now.with_timezone(&chrono::Local) + chrono::Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    for when in ["1h", tomorrow.as_str(), "mon"] {
+        if let Some(at) = wait::parse_when(when, now) {
+            choices.push(Choice {
+                condition: Condition::Until { at },
+                detail: String::new(),
+            });
+        }
+    }
+    // Claude's suggestion may also be one of the item waits; keep only the first.
+    let mut seen = std::collections::HashSet::new();
+    choices.retain(|c| seen.insert(c.condition.describe()));
+    choices
+}
+
+/// The round mark of a choice in the wait dialog, filled when picked.
+fn mark(on: bool) -> Div {
+    div()
+        .size(px(12.0))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(if on { ACCENT } else { MUTED }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| {
+            d.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT)))
+        })
+}
+
+/// What the wait dialog has selected.
+#[derive(Clone, Copy, PartialEq)]
+enum Picked {
+    Nothing,
+    Choice(usize),
+    Typed,
+}
+
+/// Sets or removes the project's wait condition, picked from a list or typed.
 pub struct WaitDialog {
     project: Project,
     bridge: Bridge,
+    choices: Vec<Choice>,
+    picked: Picked,
     input: Entity<InputState>,
     error: Option<String>,
     busy: bool,
@@ -116,23 +246,38 @@ impl EventEmitter<DialogEvent> for WaitDialog {}
 impl WaitDialog {
     pub fn new(
         project: Project,
+        choices: Vec<Choice>,
         bridge: Bridge,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("review PR 4711, closed #123, ci !78, until 2h, claude, or any text")
+                .placeholder("Something else, such as an answer from jdoe or until thu")
         });
-        input.update(cx, |i, cx| i.focus(window, cx));
-        let events = cx.subscribe_in(&input, window, |d, _, event, _, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                d.save(cx);
+        let events = cx.subscribe_in(&input, window, |d, _, event, _, cx| match event {
+            InputEvent::Change => {
+                d.picked = Picked::Typed;
+                d.error = None;
+                cx.notify();
             }
+            InputEvent::PressEnter { .. } => d.save(cx),
+            _ => {}
         });
+        // Start on the current wait when the list offers it.
+        let current = project
+            .wait
+            .as_ref()
+            .filter(|w| w.is_waiting())
+            .map(|w| w.condition.describe());
+        let picked = current
+            .and_then(|c| choices.iter().position(|ch| ch.condition.describe() == c))
+            .map_or(Picked::Nothing, Picked::Choice);
         WaitDialog {
             project,
             bridge,
+            choices,
+            picked,
             input,
             error: None,
             busy: false,
@@ -140,18 +285,26 @@ impl WaitDialog {
         }
     }
 
+    /// The condition the dialog would save, or why it cannot.
+    fn condition(&self, cx: &App) -> Result<Condition, String> {
+        match self.picked {
+            Picked::Nothing => Err("Pick what the project waits on.".into()),
+            Picked::Choice(i) => Ok(self.choices[i].condition.clone()),
+            Picked::Typed => match parse_wait(&self.project, &self.input.read(cx).value()) {
+                Ok(Some(condition)) => Ok(condition),
+                Ok(None) => Err("Type what the project waits on.".into()),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        match parse_wait(&self.project, &text) {
+        match self.condition(cx) {
+            Ok(condition) => self.set(Some(condition), cx),
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
             }
-            Ok(None) => {
-                self.error = Some("Say what the project waits on.".into());
-                cx.notify();
-            }
-            Ok(Some(condition)) => self.set(Some(condition), cx),
         }
     }
 
@@ -179,12 +332,93 @@ impl WaitDialog {
         }
         cx.notify();
     }
+
+    /// A row of the list: a round mark, the title, and a second line.
+    fn row(&self, id: ElementId, on: bool, title: String, detail: &str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .flex()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .when(on, |d| d.bg(rgb(SELECTED)))
+            .when(!on, |d| d.hover(|s| s.bg(rgb(RAISED))))
+            .child(mark(on).mt(px(3.0)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(title)
+                    .when(!detail.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(SECONDARY))
+                                .truncate()
+                                .child(detail.to_string()),
+                        )
+                    }),
+            )
+    }
 }
 
 impl Render for WaitDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let waiting = self.project.waiting();
-        let items: Vec<String> = self.project.refs().map(|r| r.label()).collect();
+        let mut list = div()
+            .id("wait-choices")
+            .max_h(px(440.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for (i, choice) in self.choices.iter().enumerate() {
+            let on = self.picked == Picked::Choice(i);
+            list = list.child(
+                self.row(
+                    ElementId::NamedInteger("wait-choice".into(), i as u64),
+                    on,
+                    choice_title(&choice.condition),
+                    &choice.detail,
+                )
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.picked = Picked::Choice(i);
+                    d.error = None;
+                    cx.notify();
+                })),
+            );
+        }
+        // Something else: the mark sits beside the input, and typing picks it.
+        let typed = self.picked == Picked::Typed;
+        let typed_row = div()
+            .id("wait-typed")
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .when(typed, |d| d.bg(rgb(SELECTED)))
+            .on_click(cx.listener(|d, _, window, cx| {
+                d.picked = Picked::Typed;
+                d.error = None;
+                d.input.update(cx, |i, cx| i.focus(window, cx));
+                cx.notify();
+            }))
+            .child(mark(typed))
+            .child(div().flex_1().child(Input::new(&self.input)));
+        // What a typed wait comes to, so the user knows whether ctx can check it.
+        let typed_note = typed
+            .then(|| parse_wait(&self.project, &self.input.read(cx).value()))
+            .and_then(|r| r.ok().flatten())
+            .map(|c| match c {
+                Condition::Manual { .. } => None,
+                c => Some(label(&format!("ctx will watch for {}.", c.describe()))),
+            });
+        let manual = matches!(self.condition(cx), Ok(Condition::Manual { .. }));
         let body = div()
             .flex()
             .flex_col()
@@ -196,9 +430,24 @@ impl Render for WaitDialog {
                     .filter(|w| w.is_waiting())
                     .map(|w| label(&format!("Now waiting on {}.", w.condition.describe()))),
             )
-            .child(Input::new(&self.input))
-            .when(!items.is_empty(), |d| {
-                d.child(label(&format!("Items: {}", items.join(", "))))
+            .child(list)
+            .child(typed_row)
+            .children(typed_note.flatten().map(|n| n.pl(px(32.0))))
+            .when(manual, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(WAIT))
+                        .text_color(rgb(WAIT))
+                        .text_size(px(12.0))
+                        .child(
+                            "ctx can't check this, so no alarm will be set. You will need to \
+                             check it yourself and remove the wait when it is done.",
+                        ),
+                )
             });
         let buttons = div()
             .flex()
@@ -703,8 +952,11 @@ pub fn load(slug: &str) -> Result<Project> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wait;
+    use std::collections::BTreeMap;
+
+    use super::{choice_title, parse_wait, wait_choices};
     use ctx_core::item::ItemRef;
+    use ctx_core::item::ItemState;
     use ctx_core::store::{Entry, Project, State};
     use ctx_core::wait::Condition;
 
@@ -740,5 +992,59 @@ mod tests {
                 text: "answer from jdoe".into()
             }))
         );
+    }
+
+    #[test]
+    fn the_wait_list_offers_open_items_claude_and_times_with_the_suggestion_first() {
+        let item = |i: ItemRef| Entry {
+            added: chrono::Utc::now(),
+            item: i,
+        };
+        let project = Project {
+            name: "p".into(),
+            slug: "p".into(),
+            state: State::Live,
+            created: chrono::Utc::now(),
+            workspace: "p".into(),
+            dir: None,
+            next: String::new(),
+            handoff: None,
+            wait: None,
+            claude_sessions: Vec::new(),
+            dismissed: Vec::new(),
+            layout: Vec::new(),
+            items: vec![
+                item(ItemRef::AdoPr { id: 4711 }),
+                item(ItemRef::AdoPr { id: 4712 }),
+                item(ItemRef::WorkItem { id: 99 }),
+            ],
+        };
+        let state = |open: bool| -> ItemState {
+            serde_json::from_value(serde_json::json!({
+                "title": "Fix the parser", "status": "s", "open": open,
+                "fetched": chrono::Utc::now()
+            }))
+            .unwrap()
+        };
+        let items = BTreeMap::from([
+            ("pr-4711".to_string(), state(true)),
+            ("pr-4712".to_string(), state(false)),
+        ]);
+        let choices = wait_choices(&project, &items, Some("ci 4711"), chrono::Utc::now());
+        let titles: Vec<String> = choices.iter().map(|c| choice_title(&c.condition)).collect();
+        assert_eq!(
+            &titles[..6],
+            [
+                "CI to finish on PR 4711",
+                "A review on PR 4711",
+                "PR 4711 to merge or close",
+                "A comment on #99",
+                "#99 to be done or closed",
+                "Claude to stop or ask for input",
+            ]
+        );
+        assert_eq!(choices[1].detail, "Fix the parser");
+        assert_eq!(choices.len(), 9);
+        assert!(titles[6..].iter().all(|t| t.starts_with("Until ")));
     }
 }

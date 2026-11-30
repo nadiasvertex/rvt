@@ -533,7 +533,18 @@ impl Root {
             return;
         };
         let bridge = self.bridge.clone();
-        let dialog = cx.new(|cx| WaitDialog::new(project, bridge, window, cx));
+        let suggested = self
+            .snapshot
+            .assessments
+            .get(slug)
+            .and_then(|a| a.wait.clone());
+        let choices = dialogs::wait_choices(
+            &project,
+            &self.snapshot.cache.items,
+            suggested.as_deref(),
+            Utc::now(),
+        );
+        let dialog = cx.new(|cx| WaitDialog::new(project, choices, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
     }
 
