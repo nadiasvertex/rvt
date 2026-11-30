@@ -27,7 +27,7 @@ use super::text;
 use super::theme::*;
 use super::workspace::{ClaudeLaunch, Workspace, WorkspaceEvent};
 
-actions!(ctx, [TogglePanel, ToggleSidebar, NewProject]);
+actions!(ctx, [TogglePanel, ToggleSidebar, NewProject, OpenPalette]);
 
 /// How long a message stays on screen.
 const TOAST_FOR: Duration = Duration::from_secs(6);
@@ -129,6 +129,8 @@ pub struct Root {
     journal_open: bool,
     /// Whether the panel shows the project's merged and closed items, which it folds away.
     closed_items_open: bool,
+    /// Whether the sidebar lists the unfiled items, or folds them to one line.
+    unfiled_open: bool,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
     workspaces: HashMap<String, Entity<Workspace>>,
@@ -265,6 +267,7 @@ impl Root {
             panel_width: load_panel_width(),
             journal_open,
             closed_items_open: false,
+            unfiled_open: false,
             drop_at: None,
             workspaces: HashMap::new(),
             claude,
@@ -912,7 +915,7 @@ impl Root {
                             root.open_palette(window, cx);
                         }),
                     )
-                    .child("Search  ⇧⇧"),
+                    .child("Search  ⌘K"),
             )
     }
 
@@ -965,13 +968,29 @@ impl Root {
             list = list.child(section);
         }
         if !self.snapshot.unfiled.is_empty() {
-            let mut section = div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(group_heading("Unfiled", self.snapshot.unfiled.len()));
-            for (i, item) in self.snapshot.unfiled.iter().enumerate() {
-                section = section.child(self.unfiled_row(i, item, cx));
+            // Unfiled folds to its heading, so it never pushes the projects off screen. Home lists
+            // the items in full.
+            let open = self.unfiled_open;
+            let mut section = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .id("unfiled-toggle")
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .pt(px(4.0))
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.unfiled_open = !root.unfiled_open;
+                        cx.notify();
+                    }))
+                    .child(group_heading(
+                        if open { "▾ Unfiled" } else { "▸ Unfiled" },
+                        self.snapshot.unfiled.len(),
+                    )),
+            );
+            if open {
+                for (i, item) in self.snapshot.unfiled.iter().enumerate() {
+                    section = section.child(self.unfiled_row(i, item, cx));
+                }
             }
             list = list.child(section);
         }
@@ -1092,10 +1111,7 @@ impl Root {
 
     fn unfiled_row(&self, i: usize, item: &ItemRef, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.snapshot.state(item);
-        let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-            Some(t) => format!("{} · {t}", item.label()),
-            None => item.label(),
-        };
+        let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
         // An item with a web page opens it; the sidebar has nothing else to show for it.
         let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
         div()
@@ -1266,14 +1282,101 @@ impl Root {
                     .child(rows),
             );
         }
+        // The newest journal entries across the projects, which the sidebar does not show.
+        let mut recent: Vec<(&Project, &JournalEntry)> = groups
+            .iter()
+            .filter(|(g, _)| *g != Group::Done)
+            .flat_map(|(_, ps)| ps.iter().copied())
+            .flat_map(|p| {
+                self.snapshot
+                    .journals
+                    .get(&p.slug)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.time.is_some())
+                    .map(move |e| (p, e))
+            })
+            .collect();
+        recent.sort_by(|a, b| b.1.time.cmp(&a.1.time));
+        recent.truncate(6);
+        if !recent.is_empty() {
+            let today = Local::now().date_naive();
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .overflow_hidden();
+            for (i, (p, entry)) in recent.into_iter().enumerate() {
+                let slug = p.slug.clone();
+                let (meta, body) = entry_text(entry);
+                // One line per entry, so a long entry keeps to two lines here.
+                let body = body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let when = entry
+                    .time
+                    .map(|t| format!("{} {meta}", text::day(t.date(), today)))
+                    .unwrap_or(meta);
+                rows = rows.child(
+                    div()
+                        .id(("recent", i))
+                        .flex()
+                        .gap(px(14.0))
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .bg(rgb(CARD))
+                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(RAISED)))
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            root.select(Some(slug.clone()), window, cx);
+                            root.journal_open = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(180.0))
+                                .flex_none()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(p.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(SECONDARY))
+                                        .truncate()
+                                        .child(when),
+                                )
+                                .child(div().line_clamp(2).child(body)),
+                        ),
+                );
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(heading("Recent activity"))
+                    .child(rows),
+            );
+        }
         if !unfiled.is_empty() {
             let mut rows = div().flex().flex_col().gap(px(8.0));
             for item in unfiled {
                 let state = self.snapshot.state(item);
-                let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-                    Some(t) => format!("{} · {t}", item.label()),
-                    None => item.label(),
-                };
+                let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
                 let detail = match state {
                     Some(s) => format!("{} · updated {}", s.status, text::ago(s.fetched, now)),
                     None => "not fetched yet".into(),
@@ -1756,10 +1859,7 @@ impl Root {
     ) -> Stateful<Div> {
         let item = &entry.item;
         let state = self.snapshot.state(item);
-        let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-            Some(t) => format!("{} · {t}", item.label()),
-            None => item.describe(),
-        };
+        let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
         let (status, tone) = match (state, self.snapshot.cache.errors.get(&item.key())) {
             (Some(s), _) => (s.status.clone(), s.tone),
             (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
@@ -1767,6 +1867,12 @@ impl Root {
             (None, None) => (item.kind_label().to_string(), Tone::Neutral),
         };
         let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
+        // A file's name is its title, so the folder tells two files apart.
+        if let ItemRef::File { path } = item
+            && let Some(dir) = path.parent()
+        {
+            meta.insert(0, ctx_core::paths::tilde(dir));
+        }
         if let Some(s) = state {
             if s.replies_due > 0 {
                 meta.insert(0, format!("{} to reply to", s.replies_due));
@@ -1809,10 +1915,7 @@ impl Root {
     ) -> Stateful<Div> {
         let item = &entry.item;
         let state = self.snapshot.state(item);
-        let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-            Some(t) => format!("{} · {t}", item.label()),
-            None => item.describe(),
-        };
+        let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
         self.item_base(item, cx)
             .items_center()
             .gap(px(8.0))
@@ -2234,6 +2337,11 @@ impl Render for Root {
             .on_action(cx.listener(|root, _: &TogglePanel, _, cx| root.toggle_panel(cx)))
             .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
             .on_action(cx.listener(|root, _: &NewProject, window, cx| root.new_project(window, cx)))
+            .on_action(cx.listener(|root, _: &OpenPalette, window, cx| {
+                if root.dialog.is_none() {
+                    root.open_palette(window, cx);
+                }
+            }))
             .on_modifiers_changed(
                 cx.listener(|root, event: &ModifiersChangedEvent, window, cx| {
                     let m = event.modifiers;
@@ -2468,6 +2576,14 @@ fn session_row(
 
 /// A journal entry's meta line and text. An entry with a body shows its heading in the meta
 /// line, such as `16:05 · frozen`, and an entry without one shows its heading as the text.
+/// An item's name in the panel. A file's chip already says it is a file.
+fn panel_name(item: &ItemRef) -> String {
+    match item {
+        ItemRef::File { .. } => item.label(),
+        _ => item.describe(),
+    }
+}
+
 fn entry_text(entry: &JournalEntry) -> (String, String) {
     let time = entry.time.map(|t| t.format("%H:%M").to_string());
     let body = text::plain(&entry.body);

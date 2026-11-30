@@ -12,10 +12,12 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 ## The app
 
 The sidebar groups the projects as Live, Ready, Waiting and Unfiled. Drag a project to reorder it
-within its group; it keeps its place when it moves to another group. With no project selected,
-the app shows the home view: the ready projects with their handoffs, the waiting projects with
-what they wait on, and your PRs, MRs and work items that no project holds. Clicking one of those
-items opens it in the browser.
+within its group; it keeps its place when it moves to another group. Unfiled folds to one line
+with a count, and clicking it lists the items. With no project selected, the app shows the home
+view: the ready projects with their handoffs, the waiting projects with what they wait on, the
+newest journal entries across projects, and your PRs, MRs and work items that no project holds.
+Clicking a journal entry opens that project's journal, and clicking an item opens it in the
+browser.
 
 The sidebar is the project list on the left, which ⌘B hides. A selected project shows the project
 panel next to it, which ⌘I hides, and its workspace to the right. Drag the panel's right edge to
@@ -25,7 +27,7 @@ project's saved layout, or one shell in the project directory.
 
 | Keys | What they do |
 | ---- | ------------ |
-| ⇧ ⇧ | Open the command palette |
+| ⌘K or ⇧ ⇧ | Open the command palette |
 | ⌘N | Make a project |
 | ⌘T | Open a terminal in the current tab's directory |
 | ⌘⇧T | Open a Claude tab in the project directory |
@@ -80,7 +82,7 @@ journal, the items and the project's running Claude sessions. You can change all
 yourself, or freeze without waiting for the draft, and choose whether to close the project's tabs.
 Choose from a list, beside Waits on, offers the same waits as the wait dialog.
 
-The command palette opens when you press Shift twice, or from Search in the title bar. It finds
+The command palette opens with ⌘K, when you press Shift twice, or from Search in the title bar. It finds
 projects, notes, items and journal entries, and runs the app's actions. Typing `>` limits it to
 actions.
 

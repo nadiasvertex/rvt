@@ -87,7 +87,9 @@ fn documents(project: &Project, cache: &BTreeMap<String, ItemState>) -> Vec<Doc>
             _ => String::new(),
         };
         let title = match state {
-            Some(s) if !s.title.is_empty() => format!("{} {}", item.label(), s.title),
+            Some(s) if !s.title.is_empty() && s.title != item.label() => {
+                format!("{} {}", item.label(), s.title)
+            }
             _ => item.label(),
         };
         docs.push(Doc {

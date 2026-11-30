@@ -2,11 +2,25 @@
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ctx_core::changes::Change;
+use ctx_core::item::ItemRef;
 use ctx_core::live::Status;
 use ctx_core::order::Group;
 use ctx_core::store::Project;
 
 use super::snapshot::Snapshot;
+
+/// An item's label and title, such as `PR 12 · Fix the parser`. A title that only repeats the
+/// label, as a file's does, is left out, and `bare` stands in for both.
+pub fn item_title(item: &ItemRef, title: Option<&str>, bare: String) -> String {
+    let label = item.label();
+    match title
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != label)
+    {
+        Some(t) => format!("{label} · {t}"),
+        None => bare,
+    }
+}
 
 /// How long ago, such as `just now`, `4m ago`, `3h ago` or `2d ago`.
 pub fn ago(time: DateTime<Utc>, now: DateTime<Utc>) -> String {

@@ -21,7 +21,7 @@ use anyhow::Result;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use root::{NewProject, Root, TogglePanel, ToggleSidebar};
+use root::{NewProject, OpenPalette, Root, TogglePanel, ToggleSidebar};
 use workspace::{CloseTab, NewClaude, NewTerminal, NextTab, PreviousTab};
 
 actions!(ctx, [Quit]);
@@ -51,6 +51,7 @@ pub fn run() -> Result<i32> {
             KeyBinding::new("cmd-i", TogglePanel, None),
             KeyBinding::new("cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-n", NewProject, None),
+            KeyBinding::new("cmd-k", OpenPalette, None),
             KeyBinding::new("cmd-t", NewTerminal, None),
             KeyBinding::new("cmd-shift-t", NewClaude, None),
             KeyBinding::new("cmd-w", CloseTab, None),
