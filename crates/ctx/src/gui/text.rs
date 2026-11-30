@@ -22,6 +22,25 @@ pub fn item_title(item: &ItemRef, title: Option<&str>, bare: String) -> String {
     }
 }
 
+/// Where a note came from, in words: `Claude` for a note Claude wrote and `Your note` for one
+/// you wrote.
+pub fn note_source(source: &str) -> String {
+    match source {
+        "ai" => "Claude".into(),
+        "local" | "" => "Your note".into(),
+        "teams" => "Teams".into(),
+        "email" => "Email".into(),
+        "web" => "Web".into(),
+        other => other.to_string(),
+    }
+}
+
+/// A day and local time, such as `Today 14:05` or `Sat 28 Nov 09:30`.
+pub fn day_time(at: DateTime<Utc>) -> String {
+    let local = at.with_timezone(&Local);
+    day(local.date_naive(), Local::now().date_naive()) + &local.format(" %H:%M").to_string()
+}
+
 /// How long ago, such as `just now`, `4m ago`, `3h ago` or `2d ago`.
 pub fn ago(time: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let d = now.signed_duration_since(time);

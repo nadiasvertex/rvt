@@ -19,9 +19,10 @@ newest journal entries across projects, and your PRs, MRs and work items that no
 Clicking a journal entry opens that project's journal, and clicking an item opens it in the
 browser.
 
-The sidebar is the project list on the left, which ⌘B hides. A selected project shows the project
-panel next to it, which ⌘I hides, and its workspace to the right. Drag the panel's right edge to
-resize it. The workspace is a
+The sidebar is the project list on the left, which ⌘B or Projects in the title bar hides. A
+selected project shows the project panel next to it, which ⌘I or Panel in the title bar hides,
+and its workspace to the right. Drag the panel's right edge to resize it. The title bar names the
+active tab, and the project too while the panel is hidden. The workspace is a
 set of tabs that keep running when you switch projects. It opens with one tab per window of the
 project's saved layout, or one shell in the project directory.
 
@@ -42,8 +43,8 @@ Claude hooks and the commands below know which project and terminal they run in.
 
 The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. Merged and closed
-items fold into one line under the open ones. A note opens in a tab as rendered Markdown and
-reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
+items fold into one line under the open ones. Each note shows who wrote it, Claude or you, and
+when. A note opens in a tab as rendered Markdown and reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
 frozen one resumes it in a new Claude tab.
 
 The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment

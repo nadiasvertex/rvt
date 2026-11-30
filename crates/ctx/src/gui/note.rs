@@ -4,7 +4,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Local, Utc};
 use ctx_core::store::{self, Note};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
@@ -110,8 +109,8 @@ impl Render for NoteView {
                 .text_color(rgb(SECONDARY))
                 .child("This note could not be read. It may have been moved or deleted."),
             Some(note) => {
-                let mut meta = vec![note.source.clone()];
-                meta.push(format!("captured {}", captured(note.captured)));
+                let mut meta = vec![text::note_source(&note.source)];
+                meta.push(format!("captured {}", text::day_time(note.captured)));
                 div()
                     .flex()
                     .flex_col()
@@ -170,9 +169,4 @@ impl Render for NoteView {
                     .child(body),
             )
     }
-}
-
-fn captured(at: DateTime<Utc>) -> String {
-    let local = at.with_timezone(&Local);
-    text::day(local.date_naive(), Local::now().date_naive()) + &local.format(" %H:%M").to_string()
 }

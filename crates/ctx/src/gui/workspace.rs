@@ -24,11 +24,6 @@ actions!(
     [NewTerminal, NewClaude, CloseTab, NextTab, PreviousTab]
 );
 
-/// What the workspace asks of the window around it.
-pub enum WorkspaceEvent {
-    TogglePanel,
-}
-
 /// How a Claude tab starts Claude, from the config.
 #[derive(Clone)]
 pub struct ClaudeLaunch {
@@ -79,20 +74,16 @@ pub struct Workspace {
     renaming: Option<(String, String)>,
     rename_focus: FocusHandle,
     focus: FocusHandle,
-    pub panel_open: bool,
     error: Option<String>,
     /// Whether the user opened, closed or renamed a tab since the workspace was restored.
     changed: bool,
 }
-
-impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
     /// Opens the project's workspace from its saved layout, or with one shell.
     pub fn new(
         project: &Project,
         claude: ClaudeLaunch,
-        panel_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -106,7 +97,6 @@ impl Workspace {
             renaming: None,
             rename_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
-            panel_open,
             error: None,
             changed: false,
         };
@@ -470,6 +460,11 @@ impl Workspace {
         (open, writers)
     }
 
+    /// The name the active tab shows, if a tab is open.
+    pub fn active_name(&self, cx: &App) -> Option<String> {
+        self.tabs.get(self.active).map(|t| self.shown_name(t, cx))
+    }
+
     /// The ID of the active tab's terminal, if the active tab is a terminal.
     pub fn active_terminal(&self) -> Option<String> {
         self.tabs
@@ -640,7 +635,6 @@ impl Workspace {
     }
 
     fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let panel_open = self.panel_open;
         let mut tabs = div()
             .id("tabs")
             .flex_1()
@@ -676,19 +670,6 @@ impl Workspace {
             .bg(rgb(SURFACE))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .child(
-                small_button(
-                    "panel-toggle",
-                    if panel_open {
-                        "Hide panel ⌘I"
-                    } else {
-                        "Show panel ⌘I"
-                    },
-                )
-                .mx(px(8.0))
-                .when(panel_open, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::TogglePanel))),
-            )
             .child(tabs)
             .child(add)
     }

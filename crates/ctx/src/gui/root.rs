@@ -25,7 +25,7 @@ use super::dialogs::{
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
 use super::theme::*;
-use super::workspace::{ClaudeLaunch, Workspace, WorkspaceEvent};
+use super::workspace::{ClaudeLaunch, Workspace};
 
 actions!(ctx, [TogglePanel, ToggleSidebar, NewProject, OpenPalette]);
 
@@ -152,7 +152,6 @@ pub struct Root {
     shown_title: String,
     _reload: Task<()>,
     _commands: Task<()>,
-    _workspace_events: Vec<Subscription>,
 }
 
 impl Root {
@@ -284,7 +283,6 @@ impl Root {
             shown_title: String::new(),
             _reload: reload,
             _commands: commands,
-            _workspace_events: Vec::new(),
         }
     }
 
@@ -701,12 +699,7 @@ impl Root {
             },
         };
         let claude = self.claude.clone();
-        let panel_open = self.panel_open;
-        let ws = cx.new(|cx| Workspace::new(&project, claude, panel_open, window, cx));
-        let events = cx.subscribe(&ws, |root, _, event, cx| match event {
-            WorkspaceEvent::TogglePanel => root.toggle_panel(cx),
-        });
-        self._workspace_events.push(events);
+        let ws = cx.new(|cx| Workspace::new(&project, claude, window, cx));
         if self.selected.as_deref() == Some(slug) {
             ws.read(cx).focus_target(cx).focus(window, cx);
         }
@@ -865,33 +858,36 @@ impl Root {
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.to_string()),
             )
+            // The layout controls, together: the project list and, with a project open, its panel.
             .child(
                 div()
-                    .id("sidebar-button")
                     .absolute()
                     // Clear of the window's traffic lights.
                     .left(px(84.0))
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(CONTROL_BORDER))
-                    .text_size(px(12.0))
-                    .text_color(rgb(SECONDARY))
-                    .when(self.sidebar_open, |d| {
-                        d.bg(rgb(SELECTED)).text_color(rgb(TEXT))
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    // A mouse down here must not start moving the window.
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|root, _, _, cx| {
-                            cx.stop_propagation();
-                            root.toggle_sidebar(cx);
-                        }),
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        header_toggle("sidebar-button", "Projects  ⌘B", self.sidebar_open)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|root, _, _, cx| {
+                                    cx.stop_propagation();
+                                    root.toggle_sidebar(cx);
+                                }),
+                            ),
                     )
-                    .child("Projects  ⌘B"),
+                    .when(self.selected_project().is_some(), |d| {
+                        d.child(
+                            header_toggle("panel-button", "Panel  ⌘I", self.panel_open)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|root, _, _, cx| {
+                                        cx.stop_propagation();
+                                        root.toggle_panel(cx);
+                                    }),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1462,21 +1458,29 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            // The name gets the card's full width, and the reason sits under it, so a long reason
+            // never cuts the name short.
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_start()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .w_full()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(p.name.clone()),
                     )
-                    .child(pill(reason, chip(Tone::Busy))),
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .child(pill(reason, chip(Tone::Busy))),
+                    ),
             )
             .child(
                 div()
@@ -1501,6 +1505,8 @@ impl Root {
                         .child(since.join(" · ")),
                 )
             })
+            // Cards in a row share a height, and the buttons line up along the bottom.
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
@@ -1777,13 +1783,6 @@ impl Root {
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_open = !self.panel_open;
-        let open = self.panel_open;
-        for ws in self.workspaces.values() {
-            ws.update(cx, |ws, cx| {
-                ws.panel_open = open;
-                cx.notify();
-            });
-        }
         cx.notify();
     }
 
@@ -2154,8 +2153,13 @@ impl Root {
                                 .truncate()
                                 .child(note.title.clone()),
                         )
+                        // The time tells apart notes with the same title, such as two fix plans.
                         .child(div().text_size(px(12.0)).text_color(rgb(SECONDARY)).child(
-                            format!("{} · {}", note.source, text::ago(note.captured, now)),
+                            format!(
+                                "{} · {}",
+                                text::note_source(&note.source),
+                                text::day_time(note.captured)
+                            ),
                         )),
                 );
             }
@@ -2297,10 +2301,15 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Utc::now();
-        let title = self
-            .selected_project()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "ctx".into());
+        let tab = self
+            .workspace_entity()
+            .and_then(|ws| ws.read(cx).active_name(cx));
+        let title = match (self.selected_project(), tab) {
+            (None, _) => "Home".to_string(),
+            (Some(p), None) => p.name.clone(),
+            (Some(_), Some(tab)) if self.panel_open => tab,
+            (Some(p), Some(tab)) => format!("{tab} — {}", p.name),
+        };
         if self.shown_title != title {
             window.set_window_title(&title);
             self.shown_title = title.clone();
@@ -2417,6 +2426,24 @@ fn reviewable(item: &ctx_core::item::ItemRef) -> bool {
         item,
         ctx_core::item::ItemRef::AdoPr { .. } | ctx_core::item::ItemRef::GitlabMr { .. }
     )
+}
+
+/// A button in the title bar that shows or hides part of the window, highlighted while it shows.
+/// Its mouse down must stop there, so it does not start moving the window.
+fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .text_size(px(12.0))
+        .text_color(rgb(SECONDARY))
+        .when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+        .child(label)
 }
 
 fn group_heading(label: &str, count: usize) -> impl IntoElement + use<> {
