@@ -1026,15 +1026,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 /// A checkbox.
 fn check(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
-    div()
-        .id(id.into())
-        .flex_none()
-        .size(px(14.0))
-        .rounded(px(3.0))
-        .border_1()
-        .cursor_pointer()
-        .border_color(rgb(if on { ACCENT } else { CONTROL_BORDER }))
-        .when(on, |d| d.bg(rgb(ACCENT)))
+    checkbox(on).id(id.into()).cursor_pointer()
 }
 
 fn capitalize(s: &str) -> String {

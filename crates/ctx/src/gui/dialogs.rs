@@ -400,7 +400,7 @@ impl WaitDialog {
     }
 
     /// A row of the list: a round mark, the title, and a second line.
-    fn row(&self, id: ElementId, on: bool, title: String, detail: &str) -> Stateful<Div> {
+    fn row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<Div> {
         div()
             .id(id)
             .px(px(10.0))
@@ -444,7 +444,7 @@ impl Render for WaitDialog {
         for (i, choice) in self.choices.iter().enumerate() {
             let on = self.picked == Picked::Choice(i);
             list = list.child(
-                self.row(
+                Self::row(
                     ElementId::NamedInteger("wait-choice".into(), i as u64),
                     on,
                     choice_title(&choice.condition),
@@ -661,6 +661,12 @@ pub struct FreezeDialog {
     doing: Entity<TextareaState>,
     next: Entity<TextareaState>,
     wait: Entity<InputState>,
+    /// What the project can wait on, for the list under Waits on.
+    choices: Vec<Choice>,
+    /// Whether the list under Waits on is open.
+    choosing: bool,
+    /// The wait picked from the list and the text it put in the field, kept while the text is.
+    chosen: Option<(String, Condition)>,
     /// The fields the user typed in, which a late draft leaves alone.
     touched: [bool; 3],
     /// Set while the dialog fills the fields, so their change events are not the user's.
@@ -679,6 +685,7 @@ impl EventEmitter<DialogEvent> for FreezeDialog {}
 impl FreezeDialog {
     pub fn new(
         project: Project,
+        choices: Vec<Choice>,
         config: Arc<Option<Config>>,
         bridge: Bridge,
         window: &mut Window,
@@ -713,6 +720,9 @@ impl FreezeDialog {
             doing,
             next,
             wait,
+            choices,
+            choosing: false,
+            chosen: None,
             touched: [false; 3],
             filling: false,
             draft: DraftState::Running(Stage::ReadingClaude),
@@ -730,6 +740,30 @@ impl FreezeDialog {
     fn touch(&mut self, field: usize, event: &InputEvent) {
         if matches!(event, InputEvent::Change) && !self.filling {
             self.touched[field] = true;
+        }
+    }
+
+    /// Puts a wait from the list in the Waits on field.
+    fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(choice) = self.choices.get(i) else {
+            return;
+        };
+        let text = choice_title(&choice.condition);
+        self.chosen = Some((text.clone(), choice.condition.clone()));
+        self.choosing = false;
+        self.touched[2] = true;
+        self.filling = true;
+        self.wait.update(cx, |w, cx| w.set_value(text, window, cx));
+        self.filling = false;
+        cx.notify();
+    }
+
+    /// The wait to freeze with: the one picked from the list while its text is unchanged, or
+    /// what the field's text says.
+    fn wait_condition(&self, text: &str) -> Result<Option<Condition>, String> {
+        match &self.chosen {
+            Some((chosen, condition)) if chosen == text => Ok(Some(condition.clone())),
+            _ => parse_wait(&self.project, text),
         }
     }
 
@@ -831,7 +865,7 @@ impl FreezeDialog {
             return;
         };
         let waiting = self.wait.read(cx).value().trim().to_string();
-        let condition = match parse_wait(&self.project, &waiting) {
+        let condition = match self.wait_condition(&waiting) {
             Ok(c) => c,
             Err(e) => {
                 self.error = Some(format!("Wait: {e}"));
@@ -867,6 +901,39 @@ impl FreezeDialog {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The waits the project can have, under the Waits on field. Picking one fills the field.
+    fn choice_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = self.wait.read(cx).value().trim().to_string();
+        let mut list = div()
+            .id("freeze-wait-choices")
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+        for (i, choice) in self.choices.iter().enumerate() {
+            let title = choice_title(&choice.condition);
+            let on = self
+                .chosen
+                .as_ref()
+                .is_some_and(|(t, c)| *t == text && *c == choice.condition);
+            list = list.child(
+                WaitDialog::row(
+                    ElementId::NamedInteger("freeze-wait-choice".into(), i as u64),
+                    on,
+                    title,
+                    &choice.detail,
+                )
+                .on_click(cx.listener(move |d, _, window, cx| d.choose(i, window, cx))),
+            );
+        }
+        list
     }
 
     fn progress_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -960,8 +1027,34 @@ impl Render for FreezeDialog {
             .child(Textarea::new(&self.doing))
             .child(label("Next"))
             .child(Textarea::new(&self.next))
-            .child(label("Waits on"))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(label("Waits on"))
+                    .when(!self.choices.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("wait-choose")
+                                .text_size(px(12.0))
+                                .text_color(rgb(ACCENT))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(0xa9cbff)))
+                                .on_click(cx.listener(|d, _, _, cx| {
+                                    d.choosing = !d.choosing;
+                                    cx.notify();
+                                }))
+                                .child(if self.choosing {
+                                    "Hide the list"
+                                } else {
+                                    "Choose from a list"
+                                }),
+                        )
+                    }),
+            )
             .child(Input::new(&self.wait))
+            .when(self.choosing, |d| d.child(self.choice_list(cx)))
             .child(
                 div()
                     .id("close-tabs")
@@ -974,14 +1067,7 @@ impl Render for FreezeDialog {
                         d.close_tabs = !d.close_tabs;
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .size(px(14.0))
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(rgb(if close_tabs { ACCENT } else { CONTROL_BORDER }))
-                            .when(close_tabs, |d| d.bg(rgb(ACCENT))),
-                    )
+                    .child(checkbox(close_tabs))
                     .child("Close the project's tabs and end what runs in them"),
             )
             .children(last);

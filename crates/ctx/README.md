@@ -14,7 +14,8 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 The sidebar groups the projects as Live, Ready, Waiting and Unfiled. Drag a project to reorder it
 within its group; it keeps its place when it moves to another group. With no project selected,
 the app shows the home view: the ready projects with their handoffs, the waiting projects with
-what they wait on, and your PRs, MRs and work items that no project holds.
+what they wait on, and your PRs, MRs and work items that no project holds. Clicking one of those
+items opens it in the browser.
 
 The sidebar is the project list on the left, which ⌘B hides. A selected project shows the project
 panel next to it, which ⌘I hides, and its workspace to the right. Drag the panel's right edge to
@@ -38,8 +39,10 @@ it, and clear the name to go back. Every terminal has `CTX_PROJECT` and `CTX_TER
 Claude hooks and the commands below know which project and terminal they run in.
 
 The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
-journal, with buttons to freeze, thaw, set a wait on, or finish the project. A note opens in a tab
-as rendered Markdown and reloads when the file changes.
+journal, with buttons to freeze, thaw, set a wait on, or finish the project. Merged and closed
+items fold into one line under the open ones. A note opens in a tab as rendered Markdown and
+reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
+frozen one resumes it in a new Claude tab.
 
 The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment
 on or the end of each open work item, a Claude session stopping, and a few times. Claude's
@@ -75,6 +78,7 @@ post it or hand it to Claude.
 Freezing opens a dialog where Claude drafts Doing, Next and what the project waits on, from the
 journal, the items and the project's running Claude sessions. You can change all three, write them
 yourself, or freeze without waiting for the draft, and choose whether to close the project's tabs.
+Choose from a list, beside Waits on, offers the same waits as the wait dialog.
 
 The command palette opens when you press Shift twice, or from Search in the title bar. It finds
 projects, notes, items and journal entries, and runs the app's actions. Typing `>` limits it to

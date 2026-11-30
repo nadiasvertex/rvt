@@ -212,11 +212,64 @@ impl Workspace {
             Some(p) => (format!("exec {} \"$1\"", self.claude.command), vec![p]),
             None => (format!("exec {}", self.claude.command), Vec::new()),
         };
+        let config_dir = self.claude.config_dir.clone();
+        self.claude_run(dir, &script, &args, config_dir.as_deref(), window, cx);
+    }
+
+    /// Opens a Claude tab that resumes a session, in the directory and under the Claude account
+    /// it ran with.
+    pub fn resume_claude(
+        &mut self,
+        session: &ctx_core::store::ClaudeSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let script = format!("exec {} --resume \"$1\"", self.claude.command);
+        let dir = session.cwd.clone().unwrap_or_else(|| self.dir.clone());
+        let config_dir = session
+            .config_dir
+            .clone()
+            .or_else(|| self.claude.config_dir.clone());
+        self.claude_run(
+            dir,
+            &script,
+            &[session.id.clone()],
+            config_dir.as_deref(),
+            window,
+            cx,
+        );
+    }
+
+    /// Shows the tab of the terminal with this ID, such as `gui:4`. Returns whether it has one.
+    pub fn show_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.tabs.iter().position(|t| t.id == id) {
+            Some(i) => {
+                self.activate(i, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the workspace has a tab for the terminal with this ID.
+    pub fn has_terminal(&self, id: &str) -> bool {
+        self.tabs.iter().any(|t| t.id == id)
+    }
+
+    fn claude_run(
+        &mut self,
+        dir: PathBuf,
+        script: &str,
+        args: &[String],
+        config_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut launch = Launch {
-            command: shell_command(&script, &args),
+            command: shell_command(script, args),
             ..Launch::default()
         };
-        if let Some(dir) = &self.claude.config_dir {
+        if let Some(dir) = config_dir {
             launch.env.insert(
                 "CLAUDE_CONFIG_DIR".into(),
                 dir.to_string_lossy().into_owned(),

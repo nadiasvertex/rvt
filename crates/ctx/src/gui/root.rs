@@ -127,6 +127,8 @@ pub struct Root {
     /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
     journal_open: bool,
+    /// Whether the panel shows the project's merged and closed items, which it folds away.
+    closed_items_open: bool,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
     workspaces: HashMap<String, Entity<Workspace>>,
@@ -262,6 +264,7 @@ impl Root {
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
+            closed_items_open: false,
             drop_at: None,
             workspaces: HashMap::new(),
             claude,
@@ -284,6 +287,7 @@ impl Root {
 
     fn select(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.journal_open = false;
+        self.closed_items_open = false;
         // Leaving a project records the visit, so "since you left" starts from now.
         if let Some(from) = self.selected.clone().filter(|f| Some(f) != slug.as_ref()) {
             self.sync(cx);
@@ -567,9 +571,25 @@ impl Root {
             return;
         };
         self.sync(cx);
+        let choices = self.wait_choices(&project);
         let (config, bridge) = (self.config.clone(), self.bridge.clone());
-        let dialog = cx.new(|cx| FreezeDialog::new(project, config, bridge, window, cx));
+        let dialog = cx.new(|cx| FreezeDialog::new(project, choices, config, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
+    }
+
+    /// What the project can wait on, with Claude's suggestion first when there is one.
+    fn wait_choices(&self, project: &Project) -> Vec<dialogs::Choice> {
+        let suggested = self
+            .snapshot
+            .assessments
+            .get(&project.slug)
+            .and_then(|a| a.wait.clone());
+        dialogs::wait_choices(
+            project,
+            &self.snapshot.cache.items,
+            suggested.as_deref(),
+            Utc::now(),
+        )
     }
 
     fn wait(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -577,17 +597,7 @@ impl Root {
             return;
         };
         let bridge = self.bridge.clone();
-        let suggested = self
-            .snapshot
-            .assessments
-            .get(slug)
-            .and_then(|a| a.wait.clone());
-        let choices = dialogs::wait_choices(
-            &project,
-            &self.snapshot.cache.items,
-            suggested.as_deref(),
-            Utc::now(),
-        );
+        let choices = self.wait_choices(&project);
         let dialog = cx.new(|cx| WaitDialog::new(project, choices, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
     }
@@ -703,6 +713,38 @@ impl Root {
     fn open_note(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ws) = self.workspace_entity().cloned() {
             ws.update(cx, |ws, cx| ws.open_note(path, window, cx));
+        }
+    }
+
+    /// Shows the selected project's tab for the terminal with this ID.
+    fn show_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace_entity().cloned() {
+            ws.update(cx, |ws, cx| ws.show_terminal(id, window, cx));
+        }
+    }
+
+    /// Resumes a frozen Claude session in a new tab of the selected project.
+    fn resume_session(
+        &mut self,
+        session: &ctx_core::store::ClaudeSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(slug), Some(ws)) = (self.selected.clone(), self.workspace_entity().cloned())
+        else {
+            return;
+        };
+        ws.update(cx, |ws, cx| ws.resume_claude(session, window, cx));
+        let id = session.id.clone();
+        self.run_op("mark the Claude session resumed", cx, move |_| {
+            ops::mark_claude_thawed(&slug, &id)
+        });
+    }
+
+    /// Opens an item in the browser.
+    fn open_on_web(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = std::process::Command::new("open").arg(url).spawn() {
+            self.toast(format!("Could not open {url}: {e}"), cx);
         }
     }
 
@@ -1054,6 +1096,8 @@ impl Root {
             Some(t) => format!("{} · {t}", item.label()),
             None => item.label(),
         };
+        // An item with a web page opens it; the sidebar has nothing else to show for it.
+        let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
         div()
             .id(("unfiled", i))
             .flex()
@@ -1062,9 +1106,11 @@ impl Root {
             .px(px(8.0))
             .py(px(7.0))
             .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(RAISED)))
-            .on_click(cx.listener(|root, _, window, cx| root.select(None, window, cx)))
+            .when_some(url.clone(), |d, url| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
+            })
             .child(
                 div()
                     .flex()
@@ -1078,7 +1124,16 @@ impl Root {
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
-                    ),
+                    )
+                    .when(url.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED))
+                                .child("↗"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1223,8 +1278,10 @@ impl Root {
                     Some(s) => format!("{} · updated {}", s.status, text::ago(s.fetched, now)),
                     None => "not fetched yet".into(),
                 };
+                let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
                 rows = rows.child(
                     div()
+                        .id(SharedString::from(format!("home-unfiled-{}", item.key())))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -1234,6 +1291,11 @@ impl Root {
                         .bg(rgb(CARD))
                         .border_1()
                         .border_color(rgb(BORDER))
+                        .when_some(url, |d, url| {
+                            d.cursor_pointer().hover(|s| s.bg(rgb(RAISED))).on_click(
+                                cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)),
+                            )
+                        })
                         .child(div().font_weight(FontWeight::MEDIUM).child(title))
                         .child(
                             div()
@@ -1550,11 +1612,14 @@ impl Root {
             );
             let mut rows = vec![("Next", written_next.clone(), a.next.clone())];
             rows.push(("Waiting", written_wait.clone(), a.waiting_on.clone()));
-            fields = fields.child(compare(
-                rows.into_iter()
-                    .filter(|(_, wrote, says)| !same(wrote, says))
-                    .collect(),
-            ));
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|(_, wrote, says)| !same(wrote, says))
+                .collect();
+            // When the next step and wait both match, only Claude's note says what differs.
+            if !rows.is_empty() {
+                fields = fields.child(compare(rows));
+            }
             if same(&a.next, &written_next) && !a.next.is_empty() {
                 fields = fields.child(muted_field("Next", "Same as your handoff, below."));
             }
@@ -1681,6 +1746,104 @@ impl Root {
             .child(body)
     }
 
+    /// An item in the panel: its label and title, its state, and when it was added. A PR or MR
+    /// opens its review tab when clicked.
+    fn item_row(
+        &self,
+        entry: &ctx_core::store::Entry,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let item = &entry.item;
+        let state = self.snapshot.state(item);
+        let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{} · {t}", item.label()),
+            None => item.describe(),
+        };
+        let (status, tone) = match (state, self.snapshot.cache.errors.get(&item.key())) {
+            (Some(s), _) => (s.status.clone(), s.tone),
+            (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
+            (None, None) if item.is_remote() => ("not fetched".to_string(), Tone::Muted),
+            (None, None) => (item.kind_label().to_string(), Tone::Neutral),
+        };
+        let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
+        if let Some(s) = state {
+            if s.replies_due > 0 {
+                meta.insert(0, format!("{} to reply to", s.replies_due));
+            }
+            if s.conflicts {
+                meta.insert(0, "conflicts".into());
+            }
+        }
+        self.item_base(item, cx)
+            .flex_col()
+            .gap(px(2.0))
+            .py(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .child(pill(status, chip(tone))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(SECONDARY))
+                    .child(meta.join(" · ")),
+            )
+    }
+
+    /// A merged or closed item on one line, dimmed: its label, title and state.
+    fn closed_item_row(
+        &self,
+        entry: &ctx_core::store::Entry,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let item = &entry.item;
+        let state = self.snapshot.state(item);
+        let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{} · {t}", item.label()),
+            None => item.describe(),
+        };
+        self.item_base(item, cx)
+            .items_center()
+            .gap(px(8.0))
+            .py(px(4.0))
+            .text_size(px(12.0))
+            .text_color(rgb(SECONDARY))
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
+            .child(
+                div()
+                    .flex_none()
+                    .child(state.map(|s| s.status.clone()).unwrap_or_default()),
+            )
+    }
+
+    /// What an item row starts from, clickable when the item has a review tab.
+    fn item_base(&self, item: &ItemRef, cx: &mut Context<Self>) -> Stateful<Div> {
+        let review = reviewable(item).then(|| item.clone());
+        div()
+            .id(SharedString::from(format!("item-{}", item.key())))
+            .flex()
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .when_some(review, |d, item| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.open_review(item.clone(), window, cx)
+                    }))
+            })
+    }
+
     fn panel_body(
         &self,
         p: &Project,
@@ -1755,66 +1918,44 @@ impl Root {
         // Items.
         if !p.items.is_empty() {
             let mut items = section("Items").gap(px(2.0));
-            for entry in &p.items {
-                let item = &entry.item;
-                let state = self.snapshot.state(item);
-                let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-                    Some(t) => format!("{} · {t}", item.label()),
-                    None => item.describe(),
-                };
-                let (status, tone) = match (state, self.snapshot.cache.errors.get(&item.key())) {
-                    (Some(s), _) => (s.status.clone(), s.tone),
-                    (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
-                    (None, None) if item.is_remote() => ("not fetched".to_string(), Tone::Muted),
-                    (None, None) => (item.kind_label().to_string(), Tone::Neutral),
-                };
-                let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
-                if let Some(s) = state {
-                    if s.replies_due > 0 {
-                        meta.insert(0, format!("{} to reply to", s.replies_due));
-                    }
-                    if s.conflicts {
-                        meta.insert(0, "conflicts".into());
-                    }
-                }
-                let review = reviewable(item).then(|| item.clone());
+            let closed =
+                |e: &&ctx_core::store::Entry| self.snapshot.state(&e.item).is_some_and(|s| !s.open);
+            let (finished, open): (Vec<_>, Vec<_>) = p.items.iter().partition(closed);
+            // With nothing open, the finished items are all there is, so they show unfolded.
+            let fold = !open.is_empty() && !finished.is_empty();
+            for entry in open {
+                items = items.child(self.item_row(entry, now, cx));
+            }
+            if fold {
+                let shown = self.closed_items_open;
                 items = items.child(
                     div()
-                        .id(SharedString::from(format!("item-{}", item.key())))
+                        .id("closed-items")
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .gap(px(6.0))
                         .px(px(10.0))
-                        .py(px(8.0))
+                        .py(px(6.0))
                         .rounded(px(6.0))
-                        .when_some(review, |d, item| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(rgb(RAISED)))
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.open_review(item.clone(), window, cx)
-                                }))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .min_w(px(0.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(title),
-                                )
-                                .child(pill(status, chip(tone))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(SECONDARY))
-                                .child(meta.join(" · ")),
-                        ),
+                        .text_size(px(12.0))
+                        .text_color(rgb(SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.closed_items_open = !root.closed_items_open;
+                            cx.notify();
+                        }))
+                        .child(if shown { "▾" } else { "▸" })
+                        .child(match finished.len() {
+                            1 => "1 merged or closed item".to_string(),
+                            n => format!("{n} merged or closed items"),
+                        }),
                 );
+            }
+            if !fold || self.closed_items_open {
+                for entry in finished {
+                    items = items.child(self.closed_item_row(entry, cx));
+                }
             }
             body = body.child(items);
         }
@@ -1832,19 +1973,37 @@ impl Root {
             .filter(|s| s.frozen.is_some() && !running.iter().any(|(r, _)| r.id == s.id))
             .collect();
         if !running.is_empty() || !frozen.is_empty() {
-            let mut sessions = section("Claude sessions").gap(px(4.0));
+            let mut sessions = section("Claude sessions").gap(px(2.0));
+            let workspace = self.workspaces.get(&p.slug).cloned();
             for (session, live) in &running {
                 let (state, color) = match live.status {
                     Status::Idle => ("waiting for you", SECONDARY),
                     _ => ("working", LIVE),
                 };
                 let started = text::ago(session.started, now);
-                sessions = sessions.child(session_row(
+                // A session in one of the app's tabs shows that tab when clicked.
+                let tab = session
+                    .terminal
+                    .clone()
+                    .or_else(|| live.terminal.clone())
+                    .filter(|t| {
+                        workspace
+                            .as_ref()
+                            .is_some_and(|ws| ws.read(cx).has_terminal(t))
+                    });
+                let row = session_row(
+                    format!("session-{}", session.id),
                     live.name.clone().unwrap_or_else(|| session.label()),
                     format!("{state} · started {started}"),
                     color,
-                    true,
-                ));
+                    tab.is_some().then_some("Show tab"),
+                );
+                sessions =
+                    sessions.child(row.when_some(tab, |d, tab| {
+                        d.on_click(cx.listener(move |root, _, window, cx| {
+                            root.show_terminal(&tab, window, cx)
+                        }))
+                    }));
             }
             for session in frozen {
                 let at = session
@@ -1852,12 +2011,17 @@ impl Root {
                     .as_ref()
                     .map(|f| f.at)
                     .unwrap_or(session.started);
-                sessions = sessions.child(session_row(
+                let row = session_row(
+                    format!("session-{}", session.id),
                     session.label(),
                     format!("frozen {}", text::ago(at, now)),
                     SECONDARY,
-                    false,
-                ));
+                    Some("Resume"),
+                );
+                let session = session.clone();
+                sessions = sessions.child(row.on_click(cx.listener(move |root, _, window, cx| {
+                    root.resume_session(&session, window, cx)
+                })));
             }
             body = body.child(sessions);
         }
@@ -2259,22 +2423,47 @@ fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use
         )
 }
 
-fn session_row(name: String, detail: String, color: u32, running: bool) -> impl IntoElement {
+/// A Claude session in the panel: its name, its state, and what clicking it does, if anything.
+fn session_row(
+    id: String,
+    name: String,
+    detail: String,
+    color: u32,
+    action: Option<&'static str>,
+) -> Stateful<Div> {
     div()
+        .id(SharedString::from(id))
         .flex()
-        .flex_col()
-        .gap(px(2.0))
+        .items_center()
+        .gap(px(8.0))
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(6.0))
-        .when(running, |d| d.bg(rgb(RAISED)))
-        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+        .when(action.is_some(), |d| {
+            d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
+        })
         .child(
             div()
-                .text_size(px(12.0))
-                .text_color(rgb(color))
-                .child(detail),
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(color))
+                        .child(detail),
+                ),
         )
+        .children(action.map(|a| {
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(rgb(ACCENT))
+                .child(a)
+        }))
 }
 
 /// A journal entry's meta line and text. An entry with a body shows its heading in the meta
