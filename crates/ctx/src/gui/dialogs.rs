@@ -22,11 +22,15 @@ use super::bridge::Bridge;
 use super::text;
 use super::theme::*;
 
+actions!(dialog, [Confirm]);
+
 /// What a dialog tells the window.
 pub enum DialogEvent {
     Close,
     /// A project was made; the window selects it.
     Created(String),
+    /// The user confirmed the action a `ConfirmDialog` asked about.
+    Confirmed,
 }
 
 /// The wait condition the user typed, in the form `ctx wait` takes.
@@ -101,6 +105,68 @@ pub fn primary(id: impl Into<ElementId>, text: &'static str) -> Stateful<Div> {
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x335d9c)))
         .child(text)
+}
+
+/// A red button for an action that ends or removes something.
+fn danger(id: impl Into<ElementId>, text: String) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .h(px(26.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(0x8a3a40))
+        .bg(rgb(0x5c262b))
+        .text_color(rgb(TEXT))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x6e2d33)))
+        .child(text)
+}
+
+/// Asks before an action that is hard to undo, saying what it will do.
+pub struct ConfirmDialog {
+    title: String,
+    lines: Vec<String>,
+    action: String,
+}
+
+impl EventEmitter<DialogEvent> for ConfirmDialog {}
+
+impl ConfirmDialog {
+    pub fn new(title: String, lines: Vec<String>, action: String) -> Self {
+        ConfirmDialog {
+            title,
+            lines,
+            action,
+        }
+    }
+}
+
+impl Render for ConfirmDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .text_color(rgb(SECONDARY))
+            .children(self.lines.iter().map(|l| div().child(l.clone())));
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("confirm-cancel", "Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            )
+            .child(
+                danger("confirm-ok", format!("{} ⌘↩", self.action))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Confirmed))),
+            );
+        frame(&self.title, body, None, buttons, 460.0)
+            .on_action(cx.listener(|_, _: &Confirm, _, cx| cx.emit(DialogEvent::Confirmed)))
+    }
 }
 
 /// One thing a project can wait on, offered in the wait dialog.
@@ -473,6 +539,7 @@ impl Render for WaitDialog {
             buttons,
             520.0,
         )
+        .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
     }
 }
 
@@ -566,6 +633,7 @@ impl Render for NewProjectDialog {
                     .on_click(cx.listener(|d, _, _, cx| d.create(cx))),
             );
         frame("New project", body, self.error.as_deref(), buttons, 520.0)
+            .on_action(cx.listener(|d, _: &Confirm, _, cx| d.create(cx)))
     }
 }
 
@@ -942,6 +1010,7 @@ impl Render for FreezeDialog {
             buttons,
             580.0,
         )
+        .on_action(cx.listener(|d, _: &Confirm, _, cx| d.freeze(cx)))
     }
 }
 

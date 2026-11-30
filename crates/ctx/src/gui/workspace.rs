@@ -119,6 +119,10 @@ impl Workspace {
     }
 
     /// What takes the keyboard in the workspace: the active terminal, or the workspace itself.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
     pub fn focus_target(&self, cx: &App) -> FocusHandle {
         match self.tabs.get(self.active).map(|t| &t.content) {
             Some(Content::Terminal(_, view)) => view.read(cx).focus_handle(),
@@ -514,6 +518,7 @@ impl Workspace {
                 .text_color(rgb(TEXT))
                 .child(format!("{text}▏")),
             None => div()
+                .min_w(px(0.0))
                 .max_w(px(220.0))
                 .truncate()
                 .child(self.shown_name(tab, cx)),
@@ -521,7 +526,8 @@ impl Workspace {
         div()
             .id(SharedString::from(format!("tab-{}", tab.id)))
             .group("tab")
-            .flex_none()
+            .flex_shrink(1.0)
+            .min_w(px(96.0))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -554,7 +560,7 @@ impl Workspace {
                     }
                 }),
             )
-            .child(dot(color))
+            .child(div().flex_none().child(dot(color)))
             .child(label)
             .child(
                 div()
@@ -592,15 +598,21 @@ impl Workspace {
         for (i, tab) in self.tabs.iter().enumerate() {
             tabs = tabs.child(self.tab(i, tab, cx));
         }
-        tabs = tabs
+        // The add buttons sit outside the scrolling tabs, so they stay in view.
+        let add = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .border_l_1()
+            .border_color(rgb(BORDER))
             .child(
                 small_button("new-terminal", "+ Terminal")
-                    .ml(px(6.0))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_shell(window, cx))),
             )
             .child(
                 small_button("new-claude", "+ Claude")
-                    .ml(px(6.0))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
             );
         div()
@@ -625,6 +637,7 @@ impl Workspace {
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::TogglePanel))),
             )
             .child(tabs)
+            .child(add)
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

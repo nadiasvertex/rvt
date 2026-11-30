@@ -56,6 +56,7 @@ pub fn run() -> Result<i32> {
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-shift-]", NextTab, None),
             KeyBinding::new("cmd-shift-[", PreviousTab, None),
+            KeyBinding::new("cmd-enter", dialogs::Confirm, Some("Dialog")),
         ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.set_menus([Menu {

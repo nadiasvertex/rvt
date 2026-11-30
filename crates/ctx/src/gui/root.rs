@@ -19,7 +19,9 @@ use gpui_kit::*;
 
 use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
-use super::dialogs::{self, DialogEvent, FreezeDialog, NewProjectDialog, WaitDialog};
+use super::dialogs::{
+    self, ConfirmDialog, DialogEvent, FreezeDialog, NewProjectDialog, WaitDialog,
+};
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
 use super::theme::*;
@@ -32,6 +34,9 @@ const TOAST_FOR: Duration = Duration::from_secs(6);
 
 /// How often the app reads Claude's session registry when nothing in the store changed.
 const CLAUDE_EVERY: Duration = Duration::from_secs(5);
+
+/// What a confirmation dialog runs once the user confirms.
+type OnConfirm = Box<dyn FnOnce(&mut Root, &mut Window, &mut Context<Root>)>;
 
 /// A project being dragged in the sidebar.
 #[derive(Clone)]
@@ -134,6 +139,10 @@ pub struct Root {
     dialog: Option<(AnyView, Subscription)>,
     /// Whether the dialog sits near the top, as the palette does, rather than in the middle.
     dialog_top: bool,
+    /// Focus for the dialog layer, so keys go to the dialog and not the terminal behind it.
+    dialog_focus: FocusHandle,
+    /// What the open confirmation dialog runs when confirmed.
+    on_confirm: Option<OnConfirm>,
     double_shift: DoubleShift,
     focus: FocusHandle,
     shown_title: String,
@@ -262,6 +271,8 @@ impl Root {
             next_toast: 0,
             dialog: None,
             dialog_top: false,
+            dialog_focus: cx.focus_handle(),
+            on_confirm: None,
             double_shift: DoubleShift::default(),
             focus,
             shown_title: String::new(),
@@ -383,9 +394,42 @@ impl Root {
                 root.close_dialog(window, cx);
                 root.select(Some(slug), window, cx);
             }
+            DialogEvent::Confirmed => {
+                let run = root.on_confirm.take();
+                root.close_dialog(window, cx);
+                if let Some(run) = run {
+                    run(root, window, cx);
+                }
+            }
         });
         self.dialog = Some((dialog.into(), events));
+        self.focus_dialog(window, cx);
         cx.notify();
+    }
+
+    /// Once the dialog is drawn, focuses its layer unless one of its inputs took focus, so
+    /// Escape, ⌘↩ and typing reach the dialog rather than the terminal behind it.
+    fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |root, window, cx| {
+            if root.dialog.is_some() && !root.dialog_focus.contains_focused(window, cx) {
+                root.dialog_focus.focus(window, cx);
+            }
+        });
+    }
+
+    /// Asks before running `run`, with a red button named `action`.
+    fn confirm(
+        &mut self,
+        title: String,
+        lines: Vec<String>,
+        action: &str,
+        run: OnConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|_| ConfirmDialog::new(title, lines, action.to_string()));
+        self.show_dialog(dialog, window, cx);
+        self.on_confirm = Some(run);
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -500,6 +544,7 @@ impl Root {
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
+        self.on_confirm = None;
         self.dialog_top = false;
         match self.workspace_entity() {
             Some(ws) => ws.read(cx).focus_target(cx).focus(window, cx),
@@ -563,8 +608,48 @@ impl Root {
         self.select(Some(slug.to_string()), window, cx);
     }
 
-    /// Marks the project done, closes its workspace and goes home.
+    /// Asks before marking the project done, since that ends what runs in its tabs.
     fn done(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .snapshot
+            .projects
+            .iter()
+            .find(|p| p.slug == slug)
+            .map_or(slug.to_string(), |p| p.name.clone());
+        let tabs = self
+            .workspaces
+            .get(slug)
+            .map_or(0, |ws| ws.read(cx).tab_count());
+        let mut lines = vec![match tabs {
+            0 => format!("ctx marks {name} done and takes it off the project list."),
+            1 => format!("ctx marks {name} done, closes its tab and ends what runs in it."),
+            n => format!("ctx marks {name} done, closes its {n} tabs and ends what runs in them."),
+        }];
+        let working = self.snapshot.claude.get(slug).map_or(0, |s| {
+            s.iter().filter(|(_, l)| l.status != Status::Idle).count()
+        });
+        if working > 0 {
+            lines.push(match working {
+                1 => "A Claude session in it is still working.".to_string(),
+                n => format!("{n} Claude sessions in it are still working."),
+            });
+        }
+        lines.push(format!(
+            "ctx reopen {slug} brings the project back, but not its tabs."
+        ));
+        let s = slug.to_string();
+        self.confirm(
+            format!("Mark {name} done?"),
+            lines,
+            "Mark done",
+            Box::new(move |root, window, cx| root.mark_done(&s, window, cx)),
+            window,
+            cx,
+        );
+    }
+
+    /// Marks the project done, closes its workspace and goes home.
+    fn mark_done(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let s = slug.to_string();
         self.run_op("mark the project done", cx, move |bridge| {
             ops::done(&s)?;
@@ -1407,10 +1492,42 @@ impl Root {
                 .text_color(rgb(MUTED))
                 .child(format!("Claude checked {}", text::ago(a.time, now))),
         );
-        if !a.status.is_empty() {
-            card = card.child(div().child(text::plain(&a.status)));
+        // Items that changed since the check make the answer out of date: say what changed and
+        // dim the answer until it is checked again.
+        let changes = a.changes(p, &self.snapshot.cache.items);
+        let behind = !changes.is_empty();
+        if behind {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(WAIT))
+                    .text_size(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_color(rgb(WAIT))
+                            .child("This answer may be out of date. Since Claude checked:"),
+                    )
+                    .children(changes.into_iter().map(|c| div().child(c))),
+            );
         }
-        let mut fields = div().flex().flex_col().gap(px(6.0));
+        if !a.status.is_empty() {
+            card = card.child(
+                div()
+                    .when(behind, |d| d.text_color(rgb(SECONDARY)))
+                    .child(text::plain(&a.status)),
+            );
+        }
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .when(behind, |d| d.opacity(0.6));
         if !a.waiting_on.is_empty() {
             fields = fields.child(colored_field("Waiting", &a.waiting_on, WAIT));
         }
@@ -1455,10 +1572,13 @@ impl Root {
             )));
         }
         let s = p.slug.clone();
-        buttons = buttons.child(
+        let again = if behind {
+            dialogs::primary("next-again", "Check again")
+        } else {
             button("next-again", "Check again")
-                .on_click(cx.listener(move |root, _, _, cx| root.assess(&s, cx))),
-        );
+        };
+        buttons =
+            buttons.child(again.on_click(cx.listener(move |root, _, _, cx| root.assess(&s, cx))));
         Some(section("What's next").child(card.child(buttons)))
     }
 
@@ -1945,7 +2065,20 @@ impl Render for Root {
                     }
                 }),
             )
-            .capture_key_down(cx.listener(|root, _: &KeyDownEvent, _, _| root.double_shift.key()))
+            .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                root.double_shift.key();
+                // Escape closes any dialog, wherever focus is.
+                let k = &event.keystroke;
+                if root.dialog.is_some()
+                    && k.key == "escape"
+                    && !k.modifiers.platform
+                    && !k.modifiers.control
+                    && !k.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    root.close_dialog(window, cx);
+                }
+            }))
             .on_drag_move(
                 cx.listener(|root, event: &DragMoveEvent<PanelResize>, window, cx| {
                     root.resize_panel(event.event.position.x, window, cx)
@@ -1971,6 +2104,8 @@ impl Render for Root {
             .children(self.dialog.as_ref().map(|(view, _)| {
                 div()
                     .id("dialog-layer")
+                    .track_focus(&self.dialog_focus)
+                    .key_context("Dialog")
                     .absolute()
                     .inset_0()
                     .flex()
@@ -1979,11 +2114,6 @@ impl Render for Root {
                     .justify_center()
                     .bg(hsla(0.0, 0.0, 0.0, 0.5))
                     .occlude()
-                    .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            root.close_dialog(window, cx);
-                        }
-                    }))
                     .child(view.clone())
             }))
     }

@@ -1,6 +1,7 @@
 //! Claude summaries. Each runs in its own background process, writes its result to the project,
 //! and never blocks a switch.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -12,7 +13,7 @@ use serde_json::json;
 
 use crate::cache;
 use crate::config::Config;
-use crate::item::{Ci, ItemRef};
+use crate::item::{Ci, ItemRef, ItemState};
 use crate::ops;
 use crate::store::{self, MarkKind, Project};
 
@@ -491,6 +492,36 @@ pub struct Assessment {
     pub handoff_note: String,
     /// A wait condition in the form `ctx wait` takes, checked by its parser.
     pub wait: Option<String>,
+    /// Each remote item's status when Claude checked, by item key, so the panel can tell when
+    /// the answer has fallen behind. Empty in answers saved before ctx kept it.
+    #[serde(default)]
+    pub seen: BTreeMap<String, String>,
+}
+
+impl Assessment {
+    /// What changed in the project's items since Claude checked, such as `PR 4711: Active →
+    /// Merged`, or `PR 4712 was added` for an item added to the project after the check. Empty
+    /// when nothing changed, or when the answer predates `seen`.
+    pub fn changes(&self, project: &Project, items: &BTreeMap<String, ItemState>) -> Vec<String> {
+        if self.seen.is_empty() {
+            return Vec::new();
+        }
+        project
+            .items
+            .iter()
+            .filter(|e| e.item.is_remote())
+            .filter_map(|e| {
+                let (i, now) = (&e.item, items.get(&e.item.key())?);
+                match self.seen.get(&i.key()) {
+                    Some(was) if *was != now.status => {
+                        Some(format!("{}: {was} → {}", i.label(), now.status))
+                    }
+                    None if e.added > self.time => Some(format!("{} was added", i.label())),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
 }
 
 fn assessment_path(slug: &str) -> std::path::PathBuf {
@@ -560,7 +591,13 @@ pub fn assess(cfg: &Config, slug: &str, check: &dyn Fn(Check)) -> Result<Assessm
         &[],
         &prompt,
     )?;
-    let assessment = read_assessment(&project, &value, Utc::now());
+    let mut assessment = read_assessment(&project, &value, Utc::now());
+    let items = cache::load().items;
+    assessment.seen = project
+        .refs()
+        .filter(|i| i.is_remote())
+        .filter_map(|i| Some((i.key(), items.get(&i.key())?.status.clone())))
+        .collect();
     if assessment.next.is_empty() && assessment.status.is_empty() {
         anyhow::bail!("Claude gave no answer");
     }
@@ -635,6 +672,7 @@ fn read_assessment(
             field("handoff_note")
         },
         wait: checked_wait(project, &field("wait")),
+        seen: BTreeMap::new(),
     }
 }
 
@@ -776,6 +814,37 @@ mod tests {
         assert!(!a.handoff_current);
         assert_eq!(a.handoff_note, "PR 4711 merged.");
         assert_eq!(a.wait, None);
+    }
+
+    #[test]
+    fn an_assessment_lists_the_items_whose_status_changed_since_it_was_made() {
+        let mut project = project();
+        let a = Assessment {
+            time: Utc::now() - chrono::Duration::hours(1),
+            seen: BTreeMap::from([("pr-4711".to_string(), "Active".to_string())]),
+            ..Assessment::default()
+        };
+        let state = |status: &str| crate::item::ItemState::new("t", status, Default::default());
+        let mut items = BTreeMap::from([("pr-4711".to_string(), state("Active"))]);
+        assert!(a.changes(&project, &items).is_empty());
+
+        items.insert("pr-4711".into(), state("Merged"));
+        project.items.push(crate::store::Entry {
+            added: Utc::now(),
+            item: ItemRef::AdoPr { id: 4712 },
+        });
+        items.insert("pr-4712".into(), state("Active"));
+        // An item already in the project at the check, but not fetched then, is not news.
+        project.items.push(crate::store::Entry {
+            added: Utc::now() - chrono::Duration::days(1),
+            item: ItemRef::AdoPr { id: 4713 },
+        });
+        items.insert("pr-4713".into(), state("Active"));
+        assert_eq!(
+            a.changes(&project, &items),
+            ["PR 4711: Active → Merged", "PR 4712 was added"]
+        );
+        assert!(Assessment::default().changes(&project, &items).is_empty());
     }
 
     #[test]

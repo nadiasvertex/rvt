@@ -47,14 +47,18 @@ suggestion from What's next? comes first when there is one. The last row takes a
 form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
 be set, and you remove the wait yourself.
 
+Done asks first, since it closes the project's tabs and ends what runs in them. In any dialog,
+Escape cancels and ⌘↩ runs the main button.
+
 What's next? in the panel, or in the palette, asks Claude where the project stands. ctx first
 refetches the project's items that it has not fetched in the last two minutes, then hands Claude
 those states with the handoff, the recent journal, the newest notes and the running Claude
 sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel
 shows where the work stands, what it waits on, the next step, and whether the handoff you wrote
 still matches. You can use the answer as the next step, wait on what Claude suggests, or clear a
-wait that no longer applies. The answer is kept until you check again. It uses the `next_model`
-setting, Sonnet unless you change it.
+wait that no longer applies. The answer is kept until you check again. When one of the items
+changes state after the check, or an item is added, the panel names the change and dims the
+answer until you check again. It uses the `next_model` setting, Sonnet unless you change it.
 
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
