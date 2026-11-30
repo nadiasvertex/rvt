@@ -516,7 +516,7 @@ impl ReviewView {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .text_size(px(18.0))
+                            .text_size(px(SIZE_PAGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(pr.title.clone()),
                     )
@@ -527,7 +527,7 @@ impl ReviewView {
                     .flex()
                     .flex_wrap()
                     .gap_x(px(16.0))
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
                     .children(facts.into_iter().map(|f| div().child(f))),
             )
@@ -569,7 +569,7 @@ impl ReviewView {
                 .border_color(rgb(CONTROL_BORDER))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SIZE_SM))
                         .text_color(rgb(SECONDARY))
                         .child(format!("{} · {}", n.author, text::ago(n.date, Utc::now()))),
                 )
@@ -604,7 +604,7 @@ impl ReviewView {
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
                     .child(place),
             )
@@ -686,7 +686,7 @@ impl ReviewView {
                     .flex()
                     .items_center()
                     .gap(px(16.0))
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .child(
                         div()
                             .id(("resolve", i))
@@ -731,7 +731,7 @@ impl ReviewView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .child(
                         div()
                             .id(key("manual-resolve"))
@@ -929,14 +929,15 @@ impl Render for ReviewView {
                 .text_color(rgb(if bad { BAD } else { LIVE }))
                 .child(m)
         });
-        let intro = (self.evaluation.is_none() && !busy).then(|| {
-            div().text_size(px(12.0)).text_color(rgb(SECONDARY)).child(
+        let intro =
+            (self.evaluation.is_none() && !busy).then(|| {
+                div().text_size(px(SIZE_SM)).text_color(rgb(SECONDARY)).child(
                 "Ask Claude to read the open threads that wait on you. It judges each comment \
                  against the code in a checkout of the branch, plans a fix and drafts a reply. \
                  Check the ones to act on, then post the replies, or have Claude make the fixes, \
                  push them and post the replies.",
             )
-        });
+            });
         let comment = div()
             .flex()
             .flex_col()

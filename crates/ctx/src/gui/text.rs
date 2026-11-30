@@ -55,6 +55,17 @@ pub fn ago(time: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
+/// Text with its lines joined into one paragraph by ` · `, so a clamped preview wraps and ends
+/// in an ellipsis rather than being cut off at a line break, and fields such as `Next:` and
+/// `Waiting on:` stay apart.
+pub fn one_paragraph(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 /// An item's state on one line for a list of items: its status, and who last commented and
 /// when, if anyone has.
 pub fn item_detail(state: Option<&ItemState>, now: DateTime<Utc>) -> String {
@@ -293,6 +304,14 @@ mod tests {
         assert_eq!(
             item_detail(Some(&commented), now),
             "Active · jdoe commented 2d ago"
+        );
+    }
+
+    #[test]
+    fn a_preview_joins_its_lines_into_one_paragraph() {
+        assert_eq!(
+            one_paragraph("The project is frozen.\n\n  Suggested next: close it.\n"),
+            "The project is frozen. · Suggested next: close it."
         );
     }
 

@@ -25,6 +25,18 @@ pub const LIVE: u32 = 0x7fd6c2;
 pub const WAIT: u32 = 0xe3a857;
 pub const BAD: u32 = 0xe5767b;
 
+/// The type scale. Every text size in the app is one of these.
+/// Section headings, chips and key hints.
+pub const SIZE_XS: f32 = 11.0;
+/// Meta lines, links and small buttons.
+pub const SIZE_SM: f32 = 12.0;
+/// Body text.
+pub const SIZE_BODY: f32 = 13.0;
+/// The titles of dialogs, cards and the panel.
+pub const SIZE_TITLE: f32 = 16.0;
+/// The title of a page: the greeting, a note or a PR.
+pub const SIZE_PAGE: f32 = 20.0;
+
 pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const PANEL_WIDTH: f32 = 340.0;
 pub const PANEL_MIN_WIDTH: f32 = 260.0;
@@ -49,10 +61,25 @@ pub fn chip(tone: Tone) -> (u32, u32) {
 /// A section heading: small, spaced capitals.
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(11.0))
+        .text_size(px(SIZE_XS))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(MUTED))
         .child(text.into().to_uppercase())
+}
+
+/// The arrow beside a section that folds, pointing down while it is open.
+pub fn disclosure(open: bool) -> Div {
+    div()
+        .flex_none()
+        .w(px(10.0))
+        .text_size(px(SIZE_XS))
+        .text_color(rgb(MUTED))
+        .child(if open { "▾" } else { "▸" })
+}
+
+/// A count beside a heading, set apart from the heading's own text.
+pub fn count_badge(n: usize) -> Div {
+    pill(n.to_string(), chip(Tone::Muted))
 }
 
 /// A small rounded label.
@@ -64,7 +91,7 @@ pub fn pill(text: impl Into<SharedString>, (bg, fg): (u32, u32)) -> Div {
         .rounded(px(10.0))
         .bg(rgb(bg))
         .text_color(rgb(fg))
-        .text_size(px(11.0))
+        .text_size(px(SIZE_XS))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .child(text.into())
@@ -131,7 +158,7 @@ pub fn small_button(id: impl Into<ElementId>, label: impl Into<SharedString>) ->
         .rounded(px(6.0))
         .border_1()
         .border_color(rgb(CONTROL_BORDER))
-        .text_size(px(12.0))
+        .text_size(px(SIZE_SM))
         .text_color(rgb(SECONDARY))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
@@ -143,7 +170,7 @@ pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statefu
     div()
         .id(id.into())
         .flex_none()
-        .text_size(px(12.0))
+        .text_size(px(SIZE_SM))
         .text_color(rgb(ACCENT))
         .cursor_pointer()
         .hover(|s| s.text_color(rgb(LINK_HOVER)))
@@ -152,7 +179,10 @@ pub fn link(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statefu
 
 /// The keys that run a button's action, shown quietly inside the button, such as `⌘↩`.
 pub fn keys(text: &'static str) -> Div {
-    div().text_size(px(11.0)).text_color(rgb(MUTED)).child(text)
+    div()
+        .text_size(px(SIZE_XS))
+        .text_color(rgb(MUTED))
+        .child(text)
 }
 
 /// A check box, with a check mark when it is on.

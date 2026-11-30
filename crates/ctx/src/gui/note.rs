@@ -94,7 +94,7 @@ impl Render for NoteView {
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
                     .child(self.path.to_string_lossy().into_owned()),
             )
@@ -125,20 +125,20 @@ impl Render for NoteView {
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .text_size(px(20.0))
+                                    .text_size(px(SIZE_PAGE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(note.title.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(SIZE_SM))
                                     .text_color(rgb(SECONDARY))
                                     .child(meta.join(" · ")),
                             )
                             .when(!note.link.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(SIZE_SM))
                                         .text_color(rgb(ACCENT))
                                         .truncate()
                                         .child(note.link.clone()),

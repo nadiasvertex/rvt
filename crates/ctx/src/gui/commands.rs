@@ -145,7 +145,30 @@ pub enum Choice {
     Action(Action),
 }
 
+/// The kinds of result the palette lists, in the order it lists them, each under a heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Projects,
+    Notes,
+    Items,
+    Journal,
+    Actions,
+}
+
+impl Group {
+    fn label(self) -> &'static str {
+        match self {
+            Group::Projects => "Projects",
+            Group::Notes => "Notes",
+            Group::Items => "Items",
+            Group::Journal => "Journal",
+            Group::Actions => "Actions",
+        }
+    }
+}
+
 struct Entry {
+    group: Group,
     title: String,
     detail: String,
     keys: &'static str,
@@ -210,6 +233,7 @@ impl Palette {
         self.selected = 0;
         self.entries.clear();
         let action = |a: Action| Entry {
+            group: Group::Actions,
             title: a.label().into(),
             detail: String::new(),
             keys: a.keys(),
@@ -223,6 +247,7 @@ impl Palette {
         for p in &self.projects {
             if p.name.to_lowercase().contains(&query) || p.slug.contains(&query) {
                 self.entries.push(Entry {
+                    group: Group::Projects,
                     title: p.name.clone(),
                     detail: p.detail.clone(),
                     keys: "",
@@ -242,23 +267,23 @@ impl Palette {
                 let snippet = hit
                     .snippet
                     .replace([search::MATCH_START, search::MATCH_END], "");
-                let (kind, choice) = match hit.kind.as_str() {
+                let (group, choice) = match hit.kind.as_str() {
                     "note" => (
-                        "Note",
+                        Group::Notes,
                         Choice::Note {
                             slug: hit.project.clone(),
                             path: PathBuf::from(&hit.reference),
                         },
                     ),
                     "item" => (
-                        "Item",
+                        Group::Items,
                         Choice::Item {
                             slug: hit.project.clone(),
                             key: hit.reference.clone(),
                         },
                     ),
                     "journal" => (
-                        "Journal",
+                        Group::Journal,
                         Choice::Journal {
                             slug: hit.project.clone(),
                         },
@@ -266,7 +291,8 @@ impl Palette {
                     _ => continue,
                 };
                 self.entries.push(Entry {
-                    title: format!("{kind} · {}", hit.title),
+                    group,
+                    title: hit.title.clone(),
                     detail: format!("{} · {snippet}", name(&hit.project)),
                     keys: "",
                     choice,
@@ -278,6 +304,8 @@ impl Palette {
             .take(if query.is_empty() { 0 } else { 5 })
             .collect();
         self.entries.extend(found.into_iter().map(action));
+        // Each kind together under its heading, keeping the search's ranking within a kind.
+        self.entries.sort_by_key(|e| e.group);
     }
 
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -312,6 +340,15 @@ impl Render for Palette {
             .py(px(4.0));
         for (i, e) in self.entries.iter().enumerate() {
             let choice = e.choice.clone();
+            if i == 0 || self.entries[i - 1].group != e.group {
+                list = list.child(
+                    div()
+                        .px(px(14.0))
+                        .pt(px(if i == 0 { 4.0 } else { 10.0 }))
+                        .pb(px(4.0))
+                        .child(heading(e.group.label())),
+                );
+            }
             list = list.child(
                 div()
                     .id(("palette", i))
@@ -337,7 +374,7 @@ impl Render for Palette {
                                 d.child(
                                     div()
                                         .truncate()
-                                        .text_size(px(12.0))
+                                        .text_size(px(SIZE_SM))
                                         .text_color(rgb(SECONDARY))
                                         .child(e.detail.clone()),
                                 )
@@ -346,7 +383,7 @@ impl Render for Palette {
                     .when(!e.keys.is_empty(), |d| {
                         d.child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(SIZE_SM))
                                 .text_color(rgb(MUTED))
                                 .child(e.keys),
                         )

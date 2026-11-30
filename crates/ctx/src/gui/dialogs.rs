@@ -74,7 +74,7 @@ fn frame(
         .gap(px(14.0))
         .child(
             div()
-                .text_size(px(16.0))
+                .text_size(px(SIZE_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.to_string()),
         )
@@ -85,7 +85,7 @@ fn frame(
 
 fn label(text: &str) -> Div {
     div()
-        .text_size(px(12.0))
+        .text_size(px(SIZE_SM))
         .text_color(rgb(SECONDARY))
         .child(text.to_string())
 }
@@ -274,7 +274,7 @@ fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<
                 .when(!detail.is_empty(), |d| {
                     d.child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SIZE_SM))
                             .text_color(rgb(SECONDARY))
                             .truncate()
                             .child(detail.to_string()),
@@ -473,7 +473,7 @@ impl Render for WaitDialog {
                         .border_1()
                         .border_color(rgb(WAIT))
                         .text_color(rgb(WAIT))
-                        .text_size(px(12.0))
+                        .text_size(px(SIZE_SM))
                         .child(
                             "ctx can't check this, so no alarm will be set. You will need to \
                              check it yourself and remove the wait when it is done.",
@@ -684,10 +684,14 @@ impl Render for NewProjectDialog {
             .gap(px(8.0))
             .child(label("Name"))
             .child(Input::new(&self.name))
-            .child(label(
-                "Directory. In a git repository, the current branch becomes the first item.",
-            ))
-            .child(Input::new(&self.dir));
+            .child(label("Directory"))
+            .child(Input::new(&self.dir))
+            .child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(MUTED))
+                    .child("In a git repository, the current branch becomes the first item."),
+            );
         let buttons = div()
             .flex()
             .gap(px(8.0))

@@ -63,7 +63,7 @@ impl Render for Dragged {
             .border_1()
             .border_color(rgb(CONTROL_BORDER))
             .font_family(UI_FONT)
-            .text_size(px(13.0))
+            .text_size(px(SIZE_BODY))
             .text_color(rgb(TEXT))
             .child(self.name.clone())
     }
@@ -931,12 +931,12 @@ impl Root {
             .py(px(10.0))
             .border_b_1()
             .border_color(rgb(BORDER))
-            .text_size(px(12.0))
+            .text_size(px(SIZE_SM))
             .child(if frozen {
                 primary("act-thaw", "Thaw")
                     .on_click(cx.listener(move |root, _, window, cx| root.thaw(&a, window, cx)))
             } else {
-                button("act-freeze", "Freeze…")
+                primary("act-freeze", "Freeze…")
                     .on_click(cx.listener(move |root, _, window, cx| root.freeze(&a, window, cx)))
             })
             .child(
@@ -1131,10 +1131,23 @@ impl Root {
                         root.unfiled_open = !root.unfiled_open;
                         cx.notify();
                     }))
-                    .child(group_heading(
-                        if open { "▾ Unfiled" } else { "▸ Unfiled" },
-                        self.snapshot.unfiled.len(),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px(px(8.0))
+                            .pb(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(disclosure(open))
+                                    .child(heading("Unfiled")),
+                            )
+                            .child(count_badge(self.snapshot.unfiled.len())),
+                    ),
             );
             if open {
                 for (i, item) in self.snapshot.unfiled.iter().enumerate() {
@@ -1210,7 +1223,7 @@ impl Root {
             .child(
                 div()
                     .pl(px(16.0))
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
                     .truncate()
                     .child(text::status(&self.snapshot, project, now)),
@@ -1299,7 +1312,7 @@ impl Root {
                             .flex_none()
                             .px(px(4.0))
                             .rounded(px(4.0))
-                            .text_size(px(12.0))
+                            .text_size(px(SIZE_SM))
                             .text_color(rgb(MUTED))
                             .invisible()
                             .group_hover("unfiled-row", |s| s.visible())
@@ -1317,7 +1330,7 @@ impl Root {
                         d.child(
                             div()
                                 .flex_none()
-                                .text_size(px(12.0))
+                                .text_size(px(SIZE_SM))
                                 .text_color(rgb(MUTED))
                                 .child("↗"),
                         )
@@ -1355,7 +1368,7 @@ impl Root {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_size(px(22.0))
+                            .text_size(px(SIZE_PAGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(text::greeting(Local::now())),
                     )
@@ -1429,7 +1442,7 @@ impl Root {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_size(px(12.0))
+                                    .text_size(px(SIZE_SM))
                                     .text_color(rgb(SECONDARY))
                                     .child(
                                         wait.map(|w| format!("set {}", text::ago(w.set, now)))
@@ -1519,12 +1532,17 @@ impl Root {
                                 .flex_col()
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(SIZE_SM))
                                         .text_color(rgb(SECONDARY))
                                         .truncate()
                                         .child(when),
                                 )
-                                .child(div().line_clamp(2).child(body)),
+                                .child(
+                                    div()
+                                        .line_clamp(2)
+                                        .text_ellipsis()
+                                        .child(text::one_paragraph(&body)),
+                                ),
                         ),
                 );
             }
@@ -1578,7 +1596,7 @@ impl Root {
                                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                                 .children(commented.map(|c| {
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(SIZE_SM))
                                         .text_color(rgb(SECONDARY))
                                         .child(c)
                                 })),
@@ -1589,7 +1607,7 @@ impl Root {
                                 SharedString::from(format!("home-file-{}", item.key())),
                                 "Add to project…",
                             )
-                            .text_size(px(12.0))
+                            .text_size(px(SIZE_SM))
                             .on_click(cx.listener(
                                 move |root, _, window, cx| {
                                     cx.stop_propagation();
@@ -1619,11 +1637,11 @@ impl Root {
     ) -> impl IntoElement {
         let reason = p.cleared().unwrap_or("ready").to_string();
         let handoff = p.handoff.as_ref();
-        let next = if p.next.trim().is_empty() {
-            handoff.map(|h| h.next.clone()).unwrap_or_default()
-        } else {
-            p.next.clone()
-        };
+        let next = text::written_next(p);
+        let doing = handoff
+            .map(|h| h.doing.clone())
+            .filter(|d| !d.trim().is_empty());
+        let written = doing.is_some() || !next.trim().is_empty();
         let changes = self
             .snapshot
             .since
@@ -1666,7 +1684,7 @@ impl Root {
                             .w_full()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(15.0))
+                            .text_size(px(SIZE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(p.name.clone()),
                     )
@@ -1682,18 +1700,21 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .children(
-                        handoff
-                            .map(|h| h.doing.clone())
-                            .filter(|d| !d.trim().is_empty())
-                            .map(|d| field("Doing", &d)),
-                    )
-                    .when(!next.trim().is_empty(), |d| d.child(field("Next", &next))),
+                    .children(doing.map(|d| field("Doing", &d)))
+                    .when(!next.trim().is_empty(), |d| d.child(field("Next", &next)))
+                    // Says so rather than leaving a gap where the handoff would be.
+                    .when(!written, |d| {
+                        d.child(
+                            div()
+                                .text_color(rgb(SECONDARY))
+                                .child("No handoff written."),
+                        )
+                    }),
             )
             .when(!since.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SIZE_SM))
                         .text_color(rgb(SECONDARY))
                         .child(since.join(" · ")),
                 )
@@ -1846,7 +1867,7 @@ impl Root {
         let a = self.snapshot.assessments.get(&p.slug)?;
         let mut card = card.child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(SIZE_SM))
                 .text_color(rgb(MUTED))
                 .child(format!("Claude checked {}", text::ago(a.time, now))),
         );
@@ -1862,7 +1883,7 @@ impl Root {
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(rgb(WAIT))
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -1925,14 +1946,14 @@ impl Root {
             if !a.handoff_note.is_empty() {
                 fields = fields.child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SIZE_SM))
                         .text_color(rgb(SECONDARY))
                         .child(a.handoff_note.clone()),
                 );
             }
         }
         card = card.child(fields);
-        let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(12.0));
+        let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(SIZE_SM));
         if !a.next.is_empty() && a.next != p.next {
             let (s, next) = (p.slug.clone(), a.next.clone());
             buttons = buttons.child(button("next-use", "Use as next step").on_click(cx.listener(
@@ -2003,7 +2024,7 @@ impl Root {
                 div()
                     .min_w(px(0.0))
                     .truncate()
-                    .text_size(px(17.0))
+                    .text_size(px(SIZE_TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(p.name.clone()),
             )
@@ -2085,7 +2106,7 @@ impl Root {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
                     .child(meta.join(" · ")),
             )
@@ -2117,7 +2138,7 @@ impl Root {
             .items_center()
             .gap(px(8.0))
             .py(px(4.0))
-            .text_size(px(12.0))
+            .text_size(px(SIZE_SM))
             .text_color(rgb(SECONDARY))
             .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
             .child(
@@ -2252,7 +2273,7 @@ impl Root {
                         .px(px(10.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .text_size(px(12.0))
+                        .text_size(px(SIZE_SM))
                         .text_color(rgb(SECONDARY))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
@@ -2260,7 +2281,7 @@ impl Root {
                             root.closed_items_open = !root.closed_items_open;
                             cx.notify();
                         }))
-                        .child(if shown { "▾" } else { "▸" })
+                        .child(disclosure(shown))
                         .child(match finished.len() {
                             1 => "1 merged or closed item".to_string(),
                             n => format!("{n} merged or closed items"),
@@ -2408,13 +2429,16 @@ impl Root {
                                 .child(note.title.clone()),
                         )
                         // The time tells apart notes with the same title, such as two fix plans.
-                        .child(div().text_size(px(12.0)).text_color(rgb(SECONDARY)).child(
-                            format!(
-                                "{} · {}",
-                                text::note_source(&note.source),
-                                text::day_time(note.captured)
-                            ),
-                        )),
+                        .child(
+                            div()
+                                .text_size(px(SIZE_SM))
+                                .text_color(rgb(SECONDARY))
+                                .child(format!(
+                                    "{} · {}",
+                                    text::note_source(&note.source),
+                                    text::day_time(note.captured)
+                                )),
+                        ),
                 );
             }
             body = body.child(list);
@@ -2437,11 +2461,16 @@ impl Root {
                         .flex_col()
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(SIZE_SM))
                                 .text_color(rgb(SECONDARY))
                                 .child(when),
                         )
-                        .child(div().line_clamp(3).child(text)),
+                        .child(
+                            div()
+                                .line_clamp(3)
+                                .text_ellipsis()
+                                .child(text::one_paragraph(&text)),
+                        ),
                 );
             }
             body = body.child(
@@ -2508,7 +2537,7 @@ impl Root {
                     )))
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(SIZE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Journal"),
                     ),
@@ -2546,7 +2575,7 @@ impl Root {
                     .border_color(rgb(CONTROL_BORDER))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(SIZE_SM))
                             .text_color(rgb(SECONDARY))
                             .child(meta),
                     )
@@ -2600,7 +2629,7 @@ impl Render for Root {
             .flex()
             .flex_col()
             .font_family(UI_FONT)
-            .text_size(px(13.0))
+            .text_size(px(SIZE_BODY))
             .line_height(relative(1.45))
             .text_color(rgb(TEXT))
             .bg(rgb(BACKGROUND))
@@ -2697,14 +2726,15 @@ fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Di
     small_button(id, label).when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
 }
 
-fn group_heading(label: &str, count: usize) -> impl IntoElement + use<> {
+fn group_heading(label: &str, count: usize) -> Div {
     div()
         .flex()
+        .items_center()
         .justify_between()
         .px(px(8.0))
         .pb(px(4.0))
         .child(heading(label.to_string()))
-        .child(heading(count.to_string()))
+        .child(count_badge(count))
 }
 
 fn section(title: &str) -> Div {
@@ -2832,7 +2862,7 @@ fn session_row(
                 .child(div().font_weight(FontWeight::MEDIUM).truncate().child(name))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(SIZE_SM))
                         .text_color(rgb(color))
                         .child(detail),
                 ),

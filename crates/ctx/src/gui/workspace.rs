@@ -622,7 +622,7 @@ impl Workspace {
             .pr(px(8.0))
             .border_r_1()
             .border_color(rgb(BORDER))
-            .text_size(px(12.5))
+            .text_size(px(SIZE_SM))
             .cursor_pointer()
             .when(active, |d| {
                 d.bg(rgb(BACKGROUND))
@@ -745,7 +745,7 @@ impl Workspace {
             .text_color(rgb(SECONDARY))
             .child(message)
             .when(held.is_some(), |d| {
-                d.child(div().text_size(px(12.0)).child(hint))
+                d.child(div().text_size(px(SIZE_SM)).child(hint))
             })
             .child(
                 div()
