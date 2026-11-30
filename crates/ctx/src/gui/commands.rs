@@ -69,6 +69,7 @@ pub enum Action {
     TogglePanel,
     ToggleSidebar,
     ShowJournal,
+    WhatsNext,
 }
 
 impl Action {
@@ -87,6 +88,7 @@ impl Action {
             Action::TogglePanel => "Show or hide the panel",
             Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
+            Action::WhatsNext => "Work out what's next",
         }
     }
 
@@ -121,6 +123,7 @@ pub fn actions(query: &str, state: Option<State>) -> Vec<Action> {
             Action::CloseTab,
             Action::TogglePanel,
             Action::ShowJournal,
+            Action::WhatsNext,
         ]);
     }
     let query = query.trim().to_lowercase();

@@ -351,28 +351,9 @@ const TRANSCRIPT_TAIL: u64 = 512 * 1024;
 pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<Draft> {
     let project = store::load(slug)?;
     stage(Stage::ReadingClaude);
-    let mut sessions = String::new();
-    for (session, live) in ops::live_claudes(cfg, &project) {
-        let Some(path) = session.transcript() else {
-            continue;
-        };
-        let text = transcript_text(&read_tail(&path, TRANSCRIPT_TAIL), TRANSCRIPT_LIMIT);
-        if !text.is_empty() {
-            let name = live.name.unwrap_or_else(|| session.label());
-            let _ = writeln!(
-                sessions,
-                "\nClaude session {name}, latest messages:\n{text}"
-            );
-        }
-    }
+    let sessions = claude_text(cfg, &project);
     stage(Stage::ReadingProject);
-    let mut journal: Vec<String> = store::journal_entries(&store::journal(slug))
-        .into_iter()
-        .rev()
-        .take(8)
-        .map(|(heading, body)| format!("## {heading}\n{}", clip(&body, 800)))
-        .collect();
-    journal.reverse();
+    let journal = recent_journal(slug, 8);
     let prompt = format!(
         "The user is setting this project aside and needs a handoff for when they come back. \
          Using only the facts below, write what they were doing, in one or two plain sentences, \
@@ -382,7 +363,7 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
          3d, a weekday or YYYY-MM-DD>`, or a short free-text description. Otherwise leave wait \
          empty. Do not invent details.\n\n{}\nRecent journal:\n{}\n{}",
         context(&project, None),
-        journal.join("\n"),
+        journal,
         sessions
     );
     let schema = json!({
@@ -421,6 +402,225 @@ fn checked_wait(project: &Project, text: &str) -> Option<String> {
     crate::wait::parse_shell(&words, |arg| ops::find_item(project, arg))
         .ok()
         .map(|_| text.to_string())
+}
+
+/// The latest messages of the project's running Claude sessions, for a prompt.
+fn claude_text(cfg: &Config, project: &Project) -> String {
+    let mut sessions = String::new();
+    for (session, live) in ops::live_claudes(cfg, project) {
+        let Some(path) = session.transcript() else {
+            continue;
+        };
+        let text = transcript_text(&read_tail(&path, TRANSCRIPT_TAIL), TRANSCRIPT_LIMIT);
+        if !text.is_empty() {
+            let name = live.name.unwrap_or_else(|| session.label());
+            let _ = writeln!(
+                sessions,
+                "\nClaude session {name}, latest messages:\n{text}"
+            );
+        }
+    }
+    sessions
+}
+
+/// The project's last `count` journal entries, oldest first, for a prompt.
+fn recent_journal(slug: &str, count: usize) -> String {
+    let mut journal: Vec<String> = store::journal_entries(&store::journal(slug))
+        .into_iter()
+        .rev()
+        .take(count)
+        .map(|(heading, body)| format!("## {heading}\n{}", clip(&body, 800)))
+        .collect();
+    journal.reverse();
+    journal.join("\n")
+}
+
+/// How much of each note goes into the prompt.
+const NOTE_LIMIT: usize = 1200;
+
+/// The project's newest `count` notes, for a prompt.
+fn notes_text(slug: &str, count: usize) -> String {
+    let mut out = String::new();
+    for note in store::notes(slug).into_iter().take(count) {
+        let _ = writeln!(
+            out,
+            "\n### {} ({}, {})\n{}",
+            note.title,
+            note.source,
+            note.captured.format("%Y-%m-%d"),
+            clip(note.body.trim(), NOTE_LIMIT)
+        );
+    }
+    out
+}
+
+/// What `assess` is doing, for a progress display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Refreshing,
+    ReadingClaude,
+    ReadingProject,
+    Thinking,
+}
+
+impl Check {
+    pub fn label(self) -> &'static str {
+        match self {
+            Check::Refreshing => "Fetching the items",
+            Check::ReadingClaude => "Reading the Claude sessions",
+            Check::ReadingProject => "Reading the journal and notes",
+            Check::Thinking => "Working out what's next",
+        }
+    }
+}
+
+/// Claude's view of where a project stands, made from fresh item states rather than the
+/// handoff alone, kept in the project's `assessment.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Assessment {
+    pub time: DateTime<Utc>,
+    /// Where the work stands, in a few sentences.
+    pub status: String,
+    /// What or whom the project waits on, or empty when it waits on nothing.
+    pub waiting_on: String,
+    /// The one thing to do next.
+    pub next: String,
+    /// Whether the written next step and wait still match the facts.
+    pub handoff_current: bool,
+    /// What no longer matches, when `handoff_current` is false.
+    pub handoff_note: String,
+    /// A wait condition in the form `ctx wait` takes, checked by its parser.
+    pub wait: Option<String>,
+}
+
+fn assessment_path(slug: &str) -> std::path::PathBuf {
+    store::project_dir(slug).join("assessment.json")
+}
+
+pub fn load_assessment(slug: &str) -> Option<Assessment> {
+    serde_json::from_slice(&std::fs::read(assessment_path(slug)).ok()?).ok()
+}
+
+/// Works out where the project stands and what to do next. It fetches the project's items
+/// first, so their states are current, then gives Claude the items, the handoff, the recent
+/// journal, the newest notes and the running Claude sessions, and asks it to check the written
+/// next step and wait against them. The result is saved for the panel. `check` hears each
+/// stage as it starts.
+pub fn assess(cfg: &Config, slug: &str, check: &dyn Fn(Check)) -> Result<Assessment> {
+    let project = store::load(slug)?;
+    check(Check::Refreshing);
+    let remote: Vec<ItemRef> = project.refs().filter(|i| i.is_remote()).cloned().collect();
+    if !remote.is_empty() {
+        crate::refresh::fetch(cfg, &remote, &|_| {});
+    }
+    check(Check::ReadingClaude);
+    let sessions = claude_text(cfg, &project);
+    check(Check::ReadingProject);
+    let prompt = assess_prompt(
+        &project,
+        &context(&project, None),
+        &recent_journal(slug, 12),
+        &notes_text(slug, 3),
+        &sessions,
+        Utc::now(),
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "status": { "type": "string" },
+            "waiting_on": { "type": "string" },
+            "next": { "type": "string" },
+            "handoff_current": { "type": "boolean" },
+            "handoff_note": { "type": "string" },
+            "wait": { "type": "string" }
+        },
+        "required": ["status", "waiting_on", "next", "handoff_current", "handoff_note", "wait"]
+    });
+    check(Check::Thinking);
+    let value = ask(
+        cfg,
+        &cfg.claude.next_model,
+        &store::project_dir(slug),
+        schema,
+        &[],
+        &prompt,
+    )?;
+    let assessment = read_assessment(&project, &value, Utc::now());
+    if assessment.next.is_empty() && assessment.status.is_empty() {
+        anyhow::bail!("Claude gave no answer");
+    }
+    store::write_atomic(
+        &assessment_path(slug),
+        &serde_json::to_vec_pretty(&assessment)?,
+    )?;
+    Ok(assessment)
+}
+
+fn assess_prompt(
+    project: &Project,
+    context: &str,
+    journal: &str,
+    notes: &str,
+    sessions: &str,
+    now: DateTime<Utc>,
+) -> String {
+    let wait = match &project.wait {
+        Some(w) => match &w.cleared {
+            Some(c) => format!(
+                "Written wait: {} (cleared: {})",
+                w.condition.describe(),
+                c.reason
+            ),
+            None => format!("Written wait: {}", w.condition.describe()),
+        },
+        None => "Written wait: none".to_string(),
+    };
+    format!(
+        "The user is coming back to this project and cannot tell what the next step is. The \
+         next step and wait they wrote down may be out of date. The item states, comments, \
+         builds and commits below are current; the handoff and journal are what they wrote \
+         earlier. Where the two disagree, trust the current facts.\n\n\
+         Answer with:\n\
+         - status: where the work stands now, in two or three plain sentences.\n\
+         - waiting_on: what or whom the project waits on right now, naming the item and the \
+         person when the facts say, or an empty string if it waits on nothing.\n\
+         - next: the one thing the user should do next, concrete enough to start on, in one \
+         sentence.\n\
+         - handoff_current: true if the written next step and wait still match the facts.\n\
+         - handoff_note: when handoff_current is false, what changed, in one sentence; \
+         otherwise an empty string.\n\
+         - wait: if the project waits on something, a wait condition in one of these forms, \
+         using an item label from the list: `review <item>`, `closed <item>`, `ci <item>`, \
+         `state <item> <state>`, `until <30m, 2h, 3d, a weekday or YYYY-MM-DD>`, or a short \
+         free-text description. Otherwise an empty string.\n\n\
+         Use only the facts below and do not invent details. If they do not say, say so.\n\n\
+         Today is {today}.\n{wait}\n\n{context}\nRecent journal:\n{journal}\n\
+         Newest notes:{notes}\n{sessions}",
+        today = now.with_timezone(&chrono::Local).format("%Y-%m-%d %A"),
+    )
+}
+
+/// Reads Claude's answer to the `assess` prompt, keeping a suggested wait only when it parses.
+fn read_assessment(
+    project: &Project,
+    value: &serde_json::Value,
+    time: DateTime<Utc>,
+) -> Assessment {
+    let field = |name: &str| value[name].as_str().unwrap_or_default().trim().to_string();
+    let handoff_current = value["handoff_current"].as_bool().unwrap_or(true);
+    Assessment {
+        time,
+        status: field("status"),
+        waiting_on: field("waiting_on"),
+        next: field("next"),
+        handoff_current,
+        handoff_note: if handoff_current {
+            String::new()
+        } else {
+            field("handoff_note")
+        },
+        wait: checked_wait(project, &field("wait")),
+    }
 }
 
 fn read_tail(path: &Path, bytes: u64) -> String {
@@ -499,9 +699,8 @@ mod tests {
         assert_eq!(transcript_text(&jsonl, 5), "Claude: Fixed it.");
     }
 
-    #[test]
-    fn a_suggested_wait_is_kept_only_when_it_parses() {
-        let project = Project {
+    fn project() -> Project {
+        Project {
             name: "p".into(),
             slug: "p".into(),
             state: State::Live,
@@ -518,7 +717,12 @@ mod tests {
                 added: Utc::now(),
                 item: ItemRef::AdoPr { id: 4711 },
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn a_suggested_wait_is_kept_only_when_it_parses() {
+        let project = project();
         assert_eq!(
             checked_wait(&project, "`closed 4711`").as_deref(),
             Some("closed 4711")
@@ -530,5 +734,46 @@ mod tests {
             Some("answer from jdoe")
         );
         assert_eq!(checked_wait(&project, "  "), None);
+    }
+
+    #[test]
+    fn an_assessment_keeps_a_wait_that_parses_and_drops_a_note_on_a_current_handoff() {
+        let project = project();
+        let value = json!({
+            "status": " PR 4711 is approved. ",
+            "waiting_on": "the build on PR 4711",
+            "next": "Merge PR 4711.",
+            "handoff_current": true,
+            "handoff_note": "ignored",
+            "wait": "ci 4711"
+        });
+        let a = read_assessment(&project, &value, Utc::now());
+        assert_eq!(a.status, "PR 4711 is approved.");
+        assert_eq!(a.next, "Merge PR 4711.");
+        assert!(a.handoff_current && a.handoff_note.is_empty());
+        assert_eq!(a.wait.as_deref(), Some("ci 4711"));
+
+        let stale = json!({
+            "status": "s", "waiting_on": "", "next": "n",
+            "handoff_current": false, "handoff_note": "PR 4711 merged.", "wait": "ci 99"
+        });
+        let a = read_assessment(&project, &stale, Utc::now());
+        assert!(!a.handoff_current);
+        assert_eq!(a.handoff_note, "PR 4711 merged.");
+        assert_eq!(a.wait, None);
+    }
+
+    #[test]
+    fn the_assess_prompt_names_the_written_wait_and_the_date() {
+        let mut project = project();
+        let prompt = assess_prompt(&project, "Items:\n", "", "", "", Utc::now());
+        assert!(prompt.contains("Written wait: none"));
+        assert!(prompt.contains("Today is "));
+        project.wait = Some(crate::wait::Wait::new(crate::wait::Condition::Command {
+            label: "the deploy".into(),
+        }));
+        let prompt = assess_prompt(&project, "", "", "", "", Utc::now());
+        assert!(prompt.contains("Written wait: "));
+        assert!(!prompt.contains("Written wait: none"));
     }
 }

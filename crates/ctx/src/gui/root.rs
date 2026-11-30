@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
+use ctx_core::brief::{self, Assessment, Check};
 use ctx_core::config::Config;
 use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
 use ctx_core::ops;
 use ctx_core::order::{self, Group};
 use ctx_core::store::{Project, State};
+use ctx_core::wait;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -85,6 +87,17 @@ fn load_panel_width() -> f32 {
         .map_or(PANEL_WIDTH, |w| w.max(PANEL_MIN_WIDTH))
 }
 
+/// Present while the project list is hidden, in the ctx home, so it stays hidden between runs.
+fn sidebar_hidden_path() -> std::path::PathBuf {
+    ctx_core::store::home().join("sidebar-hidden")
+}
+
+/// What a "What's next?" check sends back while it runs.
+enum Assessing {
+    Check(Check),
+    Done(anyhow::Result<Assessment>),
+}
+
 /// How much of the window's left side the sidebar takes.
 fn sidebar_width(sidebar_open: bool) -> f32 {
     if sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
@@ -103,6 +116,8 @@ pub struct Root {
     selected: Option<String>,
     /// Whether the project list shows on the left.
     sidebar_open: bool,
+    /// The projects whose "What's next?" check is running, with its stage.
+    assessing: HashMap<String, Check>,
     panel_open: bool,
     /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
@@ -233,7 +248,8 @@ impl Root {
         Root {
             snapshot: Snapshot::default(),
             selected,
-            sidebar_open: true,
+            sidebar_open: !sidebar_hidden_path().exists(),
+            assessing: HashMap::new(),
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
@@ -438,6 +454,7 @@ impl Root {
             (Action::NewProject, _) => self.new_project(window, cx),
             (Action::TogglePanel, _) => self.toggle_panel(cx),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(cx),
+            (Action::WhatsNext, Some(s)) => self.assess(&s, cx),
             (Action::Freeze, Some(s)) => self.freeze(&s, window, cx),
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
@@ -603,7 +620,13 @@ impl Root {
     /// The panel's buttons for the project's state.
     fn actions(&self, p: &Project, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let frozen = p.state == State::Frozen;
-        let (a, b, c) = (p.slug.clone(), p.slug.clone(), p.slug.clone());
+        let (a, b, c, d) = (
+            p.slug.clone(),
+            p.slug.clone(),
+            p.slug.clone(),
+            p.slug.clone(),
+        );
+        let checking = self.assessing.contains_key(&p.slug);
         div()
             .flex()
             .gap(px(6.0))
@@ -626,6 +649,18 @@ impl Root {
             .child(
                 button("act-done", "Done")
                     .on_click(cx.listener(move |root, _, window, cx| root.done(&c, window, cx))),
+            )
+            .child(
+                button(
+                    "act-next",
+                    if checking {
+                        "Checking…"
+                    } else {
+                        "What's next?"
+                    },
+                )
+                .ml_auto()
+                .on_click(cx.listener(move |root, _, _, cx| root.assess(&d, cx))),
             )
     }
 
@@ -1249,7 +1284,171 @@ impl Root {
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
+        let path = sidebar_hidden_path();
+        let saved = if self.sidebar_open {
+            std::fs::remove_file(&path).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e.into()),
+            })
+        } else {
+            ctx_core::store::write_atomic(&path, b"")
+        };
+        if let Err(e) = saved {
+            eprintln!("ctx: could not save whether the project list shows: {e:#}");
+        }
         cx.notify();
+    }
+
+    /// Asks Claude where the project stands and what to do next, in the background. The panel
+    /// shows the stages and then the answer.
+    fn assess(&mut self, slug: &str, cx: &mut Context<Self>) {
+        if self.assessing.contains_key(slug) {
+            return;
+        }
+        let Some(config) = self.config.as_ref().clone() else {
+            self.toast(
+                "ctx has no config, so Claude cannot check the project.".into(),
+                cx,
+            );
+            return;
+        };
+        self.assessing.insert(slug.to_string(), Check::Refreshing);
+        cx.notify();
+        let (tx, rx) = async_channel::unbounded();
+        let s = slug.to_string();
+        cx.background_spawn(async move {
+            let check_tx = tx.clone();
+            let result = brief::assess(&config, &s, &move |c| {
+                let _ = check_tx.try_send(Assessing::Check(c));
+            });
+            let _ = tx.try_send(Assessing::Done(result));
+        })
+        .detach();
+        let s = slug.to_string();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(message) = rx.recv().await {
+                let done = matches!(message, Assessing::Done(_));
+                let _ = this.update(cx, |root, cx| {
+                    match message {
+                        Assessing::Check(c) => {
+                            root.assessing.insert(s.clone(), c);
+                        }
+                        Assessing::Done(result) => {
+                            root.assessing.remove(&s);
+                            match result {
+                                Ok(a) => {
+                                    root.snapshot.assessments.insert(s.clone(), a);
+                                }
+                                Err(e) => {
+                                    root.toast(format!("Could not work out what's next: {e:#}"), cx)
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Sets the project's wait condition from its shell form, as `ctx wait` takes it.
+    fn set_wait_text(&mut self, slug: &str, text: String, cx: &mut Context<Self>) {
+        let s = slug.to_string();
+        self.run_op("set the wait", cx, move |bridge| {
+            let project = ctx_core::store::load(&s)?;
+            let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            let condition = wait::parse_shell(&words, |arg| ops::find_item(&project, arg))
+                .map_err(anyhow::Error::msg)?;
+            ops::set_wait(bridge, &s, Some(condition))
+        });
+    }
+
+    /// The "What's next?" card at the top of the panel: the running check's stage, or the
+    /// last answer with buttons to use it.
+    fn whats_next(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Option<Div> {
+        let card = div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(8.0))
+            .bg(rgb(RAISED))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+        if let Some(check) = self.assessing.get(&p.slug) {
+            return Some(
+                section("What's next").child(
+                    card.child(
+                        div()
+                            .text_color(rgb(SECONDARY))
+                            .child(format!("{}…", check.label())),
+                    ),
+                ),
+            );
+        }
+        let a = self.snapshot.assessments.get(&p.slug)?;
+        let mut card = card.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(MUTED))
+                .child(format!("Claude checked {}", text::ago(a.time, now))),
+        );
+        if !a.status.is_empty() {
+            card = card.child(div().child(text::plain(&a.status)));
+        }
+        let mut fields = div().flex().flex_col().gap(px(6.0));
+        if !a.waiting_on.is_empty() {
+            fields = fields.child(colored_field("Waiting", &a.waiting_on, WAIT));
+        }
+        if !a.next.is_empty() {
+            fields = fields.child(field("Next", &a.next, 72.0));
+        }
+        card = card.child(fields);
+        if !a.handoff_current {
+            let note = if a.handoff_note.is_empty() {
+                "Your handoff no longer matches.".to_string()
+            } else {
+                format!("Your handoff no longer matches: {}", a.handoff_note)
+            };
+            card = card.child(div().text_color(rgb(WAIT)).child(note));
+        }
+        let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(12.0));
+        if !a.next.is_empty() && a.next != p.next {
+            let (s, next) = (p.slug.clone(), a.next.clone());
+            buttons = buttons.child(button("next-use", "Use as next step").on_click(cx.listener(
+                move |root, _, _, cx| {
+                    let (s, next) = (s.clone(), next.clone());
+                    root.run_op("set the next step", cx, move |_| ops::set_next(&s, &next));
+                },
+            )));
+        }
+        let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
+        if let Some(text) = a.wait.clone().filter(|_| !waiting || !a.handoff_current) {
+            let s = p.slug.clone();
+            buttons = buttons.child(button("next-wait", format!("Wait on {text}")).on_click(
+                cx.listener(move |root, _, _, cx| root.set_wait_text(&s, text.clone(), cx)),
+            ));
+        } else if waiting && !a.handoff_current && a.waiting_on.is_empty() {
+            // Claude finds nothing to wait on, so the written wait is out of date.
+            let s = p.slug.clone();
+            buttons = buttons.child(button("next-clear", "Clear the wait").on_click(cx.listener(
+                move |root, _, _, cx| {
+                    let s = s.clone();
+                    root.run_op("clear the wait", cx, move |bridge| {
+                        ops::set_wait(bridge, &s, None)
+                    });
+                },
+            )));
+        }
+        let s = p.slug.clone();
+        buttons = buttons.child(
+            button("next-again", "Check again")
+                .on_click(cx.listener(move |root, _, _, cx| root.assess(&s, cx))),
+        );
+        Some(section("What's next").child(card.child(buttons)))
     }
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
@@ -1342,6 +1541,10 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(20.0));
+
+        if let Some(card) = self.whats_next(p, now, cx) {
+            body = body.child(card);
+        }
 
         // Handoff.
         let handoff = p.handoff.as_ref();

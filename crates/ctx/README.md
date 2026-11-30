@@ -41,6 +41,13 @@ The panel has the handoff, what changed since you left, items, Claude sessions, 
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. A note opens in a tab
 as rendered Markdown and reloads when the file changes.
 
+What's next? in the panel, or in the palette, asks Claude where the project stands. It fetches the
+project's items first, then reads them with the handoff, the recent journal, the newest notes and
+the running Claude sessions. The panel shows where the work stands, what it waits on, the next
+step, and whether the handoff you wrote still matches. You can use the answer as the next step,
+wait on what Claude suggests, or clear a wait that no longer applies. The answer is kept until
+you check again. It uses the `next_model` setting, Sonnet unless you change it.
+
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
 PR in the browser. You can reply to any open thread, resolve it, or add a comment on the PR.

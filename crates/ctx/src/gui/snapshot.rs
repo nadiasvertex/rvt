@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use chrono::NaiveDateTime;
+use ctx_core::brief::{self, Assessment};
 use ctx_core::cache::{self, Cache};
 use ctx_core::config::Config;
 use ctx_core::inbox;
@@ -37,6 +38,8 @@ pub struct Snapshot {
     pub claude: HashMap<String, Vec<(ClaudeSession, LiveSession)>>,
     /// Each project's notes, newest first.
     pub notes: HashMap<String, Vec<Note>>,
+    /// Each project's last "What's next?" answer.
+    pub assessments: HashMap<String, Assessment>,
 }
 
 impl Snapshot {
@@ -52,10 +55,14 @@ impl Snapshot {
         let mut journals = HashMap::new();
         let mut claude = HashMap::new();
         let mut all_notes = HashMap::new();
+        let mut assessments = HashMap::new();
         for p in projects.iter().filter(|p| p.state != State::Done) {
             let notes = store::notes(&p.slug);
             since.insert(p.slug.clone(), ops::since(p, &cache.items, &notes));
             all_notes.insert(p.slug.clone(), notes);
+            if let Some(a) = brief::load_assessment(&p.slug) {
+                assessments.insert(p.slug.clone(), a);
+            }
             journals.insert(p.slug.clone(), journal(&store::journal(&p.slug)));
             let live: Vec<_> = p
                 .claude_sessions
@@ -73,6 +80,7 @@ impl Snapshot {
             journals,
             claude,
             notes: all_notes,
+            assessments,
         }
     }
 
@@ -134,6 +142,7 @@ pub fn fingerprint() -> u64 {
             "visit.json",
             "events.jsonl",
             "notes",
+            "assessment.json",
         ] {
             stamp(&dir.join(name), &mut hasher);
         }
