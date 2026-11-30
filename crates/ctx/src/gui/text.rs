@@ -2,11 +2,44 @@
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ctx_core::changes::Change;
+use ctx_core::item::ItemRef;
 use ctx_core::live::Status;
 use ctx_core::order::Group;
 use ctx_core::store::Project;
 
 use super::snapshot::Snapshot;
+
+/// An item's label and title, such as `PR 12 · Fix the parser`. A title that only repeats the
+/// label, as a file's does, is left out, and `bare` stands in for both.
+pub fn item_title(item: &ItemRef, title: Option<&str>, bare: String) -> String {
+    let label = item.label();
+    match title
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != label)
+    {
+        Some(t) => format!("{label} · {t}"),
+        None => bare,
+    }
+}
+
+/// Where a note came from, in words: `Claude` for a note Claude wrote and `Your note` for one
+/// you wrote.
+pub fn note_source(source: &str) -> String {
+    match source {
+        "ai" => "Claude".into(),
+        "local" | "" => "Your note".into(),
+        "teams" => "Teams".into(),
+        "email" => "Email".into(),
+        "web" => "Web".into(),
+        other => other.to_string(),
+    }
+}
+
+/// A day and local time, such as `Today 14:05` or `Sat 28 Nov 09:30`.
+pub fn day_time(at: DateTime<Utc>) -> String {
+    let local = at.with_timezone(&Local);
+    day(local.date_naive(), Local::now().date_naive()) + &local.format(" %H:%M").to_string()
+}
 
 /// How long ago, such as `just now`, `4m ago`, `3h ago` or `2d ago`.
 pub fn ago(time: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -28,7 +61,10 @@ pub fn change(c: &Change) -> String {
 
 /// The line under a project's name in the sidebar.
 pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> String {
-    if let Some(cleared) = project.wait.as_ref().and_then(|w| w.cleared.as_ref()) {
+    let live = Group::of(project) == Group::Live;
+    if let Some(cleared) = project.wait.as_ref().and_then(|w| w.cleared.as_ref())
+        && !live
+    {
         return cleared.reason.clone();
     }
     if let Some(wait) = project.wait.as_ref().filter(|w| w.is_waiting()) {
@@ -55,6 +91,21 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
             Some(h) => format!("frozen {}", ago(h.time, now)),
             None => "frozen".into(),
         }),
+    }
+}
+
+/// A project's group and status on one line, such as `Ready · date reached`, or the status
+/// alone when it already starts with the group, so `waiting on PR 4711` reads `Waiting on PR 4711`
+/// rather than `Waiting · waiting on PR 4711`.
+pub fn group_status(group: &str, status: &str) -> String {
+    if status.to_lowercase().starts_with(&group.to_lowercase()) {
+        let mut chars = status.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    } else {
+        format!("{group} · {status}")
     }
 }
 
@@ -140,6 +191,19 @@ pub fn home_summary(ready: usize, waiting: usize, unfiled: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_status_that_starts_with_its_group_is_not_repeated() {
+        use super::group_status;
+        assert_eq!(
+            group_status("Waiting", "waiting on PR 4711"),
+            "Waiting on PR 4711"
+        );
+        assert_eq!(
+            group_status("Ready", "date reached"),
+            "Ready · date reached"
+        );
+    }
+
     use super::*;
     use chrono::TimeZone;
 

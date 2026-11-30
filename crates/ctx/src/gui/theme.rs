@@ -1,6 +1,7 @@
 //! The app's colors and sizes, from the mock-up.
 
 use ctx_core::item::Tone;
+use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 pub const UI_FONT: &str = ".SystemUIFont";
@@ -91,4 +92,25 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> State
         .cursor_pointer()
         .hover(|s| s.bg(rgb(RAISED)))
         .child(label.into())
+}
+
+/// A check box, with a check mark when it is on.
+pub fn checkbox(on: bool) -> Div {
+    div()
+        .flex_none()
+        .size(px(14.0))
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(rgb(if on { ACCENT } else { CONTROL_BORDER }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| {
+            d.bg(rgb(ACCENT))
+                .text_color(rgb(BACKGROUND))
+                .text_size(px(10.0))
+                .line_height(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .child("✓")
+        })
 }

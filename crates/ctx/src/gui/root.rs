@@ -6,30 +6,37 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
+use ctx_core::brief::{self, Assessment, Check};
 use ctx_core::config::Config;
 use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
 use ctx_core::ops;
 use ctx_core::order::{self, Group};
 use ctx_core::store::{Project, State};
+use ctx_core::wait;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
-use super::dialogs::{self, DialogEvent, FreezeDialog, NewProjectDialog, WaitDialog};
+use super::dialogs::{
+    self, ConfirmDialog, DialogEvent, FreezeDialog, NewProjectDialog, WaitDialog,
+};
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
 use super::theme::*;
-use super::workspace::{ClaudeLaunch, Workspace, WorkspaceEvent};
+use super::workspace::{ClaudeLaunch, Workspace};
 
-actions!(ctx, [TogglePanel, NewProject]);
+actions!(ctx, [TogglePanel, ToggleSidebar, NewProject, OpenPalette]);
 
 /// How long a message stays on screen.
 const TOAST_FOR: Duration = Duration::from_secs(6);
 
 /// How often the app reads Claude's session registry when nothing in the store changed.
 const CLAUDE_EVERY: Duration = Duration::from_secs(5);
+
+/// What a confirmation dialog runs once the user confirms.
+type OnConfirm = Box<dyn FnOnce(&mut Root, &mut Window, &mut Context<Root>)>;
 
 /// A project being dragged in the sidebar.
 #[derive(Clone)]
@@ -62,7 +69,7 @@ struct DropAt {
     above: bool,
 }
 
-/// What the panel's left edge carries while it is dragged to resize the panel.
+/// What the panel's right edge carries while it is dragged to resize the panel.
 #[derive(Clone)]
 struct PanelResize;
 
@@ -85,21 +92,45 @@ fn load_panel_width() -> f32 {
         .map_or(PANEL_WIDTH, |w| w.max(PANEL_MIN_WIDTH))
 }
 
-/// The widest the panel gets in this window, leaving the sidebar and `MAIN_MIN_WIDTH` for the
-/// workspace.
-fn most_panel_width(window: &Window) -> f32 {
+/// Present while the project list is hidden, in the ctx home, so it stays hidden between runs.
+fn sidebar_hidden_path() -> std::path::PathBuf {
+    ctx_core::store::home().join("sidebar-hidden")
+}
+
+/// What a "What's next?" check sends back while it runs.
+enum Assessing {
+    Check(Check),
+    Done(anyhow::Result<Assessment>),
+}
+
+/// How much of the window's left side the sidebar takes.
+fn sidebar_width(sidebar_open: bool) -> f32 {
+    if sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
+}
+
+/// The widest the panel gets in this window, leaving the sidebar, when it shows, and
+/// `MAIN_MIN_WIDTH` for the workspace.
+fn most_panel_width(window: &Window, sidebar_open: bool) -> f32 {
     let viewport = f32::from(window.viewport_size().width);
-    (viewport - SIDEBAR_WIDTH - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
+    (viewport - sidebar_width(sidebar_open) - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
 }
 
 pub struct Root {
     snapshot: Snapshot,
     /// The selected project, or `None` for the home view.
     selected: Option<String>,
+    /// Whether the project list shows on the left.
+    sidebar_open: bool,
+    /// The projects whose "What's next?" check is running, with its stage.
+    assessing: HashMap<String, Check>,
     panel_open: bool,
-    /// The panel's width in pixels, set by dragging its left edge.
+    /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
     journal_open: bool,
+    /// Whether the panel shows the project's merged and closed items, which it folds away.
+    closed_items_open: bool,
+    /// Whether the sidebar lists the unfiled items, or folds them to one line.
+    unfiled_open: bool,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
     workspaces: HashMap<String, Entity<Workspace>>,
@@ -112,12 +143,15 @@ pub struct Root {
     dialog: Option<(AnyView, Subscription)>,
     /// Whether the dialog sits near the top, as the palette does, rather than in the middle.
     dialog_top: bool,
+    /// Focus for the dialog layer, so keys go to the dialog and not the terminal behind it.
+    dialog_focus: FocusHandle,
+    /// What the open confirmation dialog runs when confirmed.
+    on_confirm: Option<OnConfirm>,
     double_shift: DoubleShift,
     focus: FocusHandle,
     shown_title: String,
     _reload: Task<()>,
     _commands: Task<()>,
-    _workspace_events: Vec<Subscription>,
 }
 
 impl Root {
@@ -226,9 +260,13 @@ impl Root {
         Root {
             snapshot: Snapshot::default(),
             selected,
+            sidebar_open: !sidebar_hidden_path().exists(),
+            assessing: HashMap::new(),
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
+            closed_items_open: false,
+            unfiled_open: false,
             drop_at: None,
             workspaces: HashMap::new(),
             claude,
@@ -238,17 +276,19 @@ impl Root {
             next_toast: 0,
             dialog: None,
             dialog_top: false,
+            dialog_focus: cx.focus_handle(),
+            on_confirm: None,
             double_shift: DoubleShift::default(),
             focus,
             shown_title: String::new(),
             _reload: reload,
             _commands: commands,
-            _workspace_events: Vec::new(),
         }
     }
 
     fn select(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.journal_open = false;
+        self.closed_items_open = false;
         // Leaving a project records the visit, so "since you left" starts from now.
         if let Some(from) = self.selected.clone().filter(|f| Some(f) != slug.as_ref()) {
             self.sync(cx);
@@ -359,9 +399,42 @@ impl Root {
                 root.close_dialog(window, cx);
                 root.select(Some(slug), window, cx);
             }
+            DialogEvent::Confirmed => {
+                let run = root.on_confirm.take();
+                root.close_dialog(window, cx);
+                if let Some(run) = run {
+                    run(root, window, cx);
+                }
+            }
         });
         self.dialog = Some((dialog.into(), events));
+        self.focus_dialog(window, cx);
         cx.notify();
+    }
+
+    /// Once the dialog is drawn, focuses its layer unless one of its inputs took focus, so
+    /// Escape, ⌘↩ and typing reach the dialog rather than the terminal behind it.
+    fn focus_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, |root, window, cx| {
+            if root.dialog.is_some() && !root.dialog_focus.contains_focused(window, cx) {
+                root.dialog_focus.focus(window, cx);
+            }
+        });
+    }
+
+    /// Asks before running `run`, with a red button named `action`.
+    fn confirm(
+        &mut self,
+        title: String,
+        lines: Vec<String>,
+        action: &str,
+        run: OnConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|_| ConfirmDialog::new(title, lines, action.to_string()));
+        self.show_dialog(dialog, window, cx);
+        self.on_confirm = Some(run);
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -372,10 +445,9 @@ impl Root {
                 projects.push(Listed {
                     slug: p.slug.clone(),
                     name: p.name.clone(),
-                    detail: format!(
-                        "{} · {}",
+                    detail: text::group_status(
                         group.label(),
-                        text::status(&self.snapshot, p, now)
+                        &text::status(&self.snapshot, p, now),
                     ),
                 });
             }
@@ -408,8 +480,20 @@ impl Root {
                     .snapshot
                     .project(&slug)
                     .and_then(|p| p.refs().find(|r| r.key() == key).cloned());
-                if let Some(item) = item.filter(reviewable) {
-                    self.open_review(item, window, cx);
+                match item {
+                    Some(item) if reviewable(&item) => self.open_review(item, window, cx),
+                    // Other items open their web page, such as a work item's.
+                    Some(item) => {
+                        let url = self
+                            .snapshot
+                            .state(&item)
+                            .and_then(|s| s.url.clone())
+                            .filter(|u| !u.is_empty());
+                        if let Some(url) = url {
+                            self.open_on_web(&url, cx);
+                        }
+                    }
+                    None => {}
                 }
             }
             Choice::Journal { slug } => {
@@ -429,6 +513,8 @@ impl Root {
             (Action::Home, _) => self.select(None, window, cx),
             (Action::NewProject, _) => self.new_project(window, cx),
             (Action::TogglePanel, _) => self.toggle_panel(cx),
+            (Action::ToggleSidebar, _) => self.toggle_sidebar(cx),
+            (Action::WhatsNext, Some(s)) => self.assess(&s, cx),
             (Action::Freeze, Some(s)) => self.freeze(&s, window, cx),
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
@@ -474,6 +560,7 @@ impl Root {
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
+        self.on_confirm = None;
         self.dialog_top = false;
         match self.workspace_entity() {
             Some(ws) => ws.read(cx).focus_target(cx).focus(window, cx),
@@ -497,9 +584,25 @@ impl Root {
             return;
         };
         self.sync(cx);
+        let choices = self.wait_choices(&project);
         let (config, bridge) = (self.config.clone(), self.bridge.clone());
-        let dialog = cx.new(|cx| FreezeDialog::new(project, config, bridge, window, cx));
+        let dialog = cx.new(|cx| FreezeDialog::new(project, choices, config, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
+    }
+
+    /// What the project can wait on, with Claude's suggestion first when there is one.
+    fn wait_choices(&self, project: &Project) -> Vec<dialogs::Choice> {
+        let suggested = self
+            .snapshot
+            .assessments
+            .get(&project.slug)
+            .and_then(|a| a.wait.clone());
+        dialogs::wait_choices(
+            project,
+            &self.snapshot.cache.items,
+            suggested.as_deref(),
+            Utc::now(),
+        )
     }
 
     fn wait(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -507,7 +610,8 @@ impl Root {
             return;
         };
         let bridge = self.bridge.clone();
-        let dialog = cx.new(|cx| WaitDialog::new(project, bridge, window, cx));
+        let choices = self.wait_choices(&project);
+        let dialog = cx.new(|cx| WaitDialog::new(project, choices, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
     }
 
@@ -526,8 +630,48 @@ impl Root {
         self.select(Some(slug.to_string()), window, cx);
     }
 
-    /// Marks the project done, closes its workspace and goes home.
+    /// Asks before marking the project done, since that ends what runs in its tabs.
     fn done(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .snapshot
+            .projects
+            .iter()
+            .find(|p| p.slug == slug)
+            .map_or(slug.to_string(), |p| p.name.clone());
+        let tabs = self
+            .workspaces
+            .get(slug)
+            .map_or(0, |ws| ws.read(cx).tab_count());
+        let mut lines = vec![match tabs {
+            0 => format!("ctx marks {name} done and takes it off the project list."),
+            1 => format!("ctx marks {name} done, closes its tab and ends what runs in it."),
+            n => format!("ctx marks {name} done, closes its {n} tabs and ends what runs in them."),
+        }];
+        let working = self.snapshot.claude.get(slug).map_or(0, |s| {
+            s.iter().filter(|(_, l)| l.status != Status::Idle).count()
+        });
+        if working > 0 {
+            lines.push(match working {
+                1 => "A Claude session in it is still working.".to_string(),
+                n => format!("{n} Claude sessions in it are still working."),
+            });
+        }
+        lines.push(format!(
+            "ctx reopen {slug} brings the project back, but not its tabs."
+        ));
+        let s = slug.to_string();
+        self.confirm(
+            format!("Mark {name} done?"),
+            lines,
+            "Mark done",
+            Box::new(move |root, window, cx| root.mark_done(&s, window, cx)),
+            window,
+            cx,
+        );
+    }
+
+    /// Marks the project done, closes its workspace and goes home.
+    fn mark_done(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let s = slug.to_string();
         self.run_op("mark the project done", cx, move |bridge| {
             ops::done(&s)?;
@@ -567,12 +711,7 @@ impl Root {
             },
         };
         let claude = self.claude.clone();
-        let panel_open = self.panel_open;
-        let ws = cx.new(|cx| Workspace::new(&project, claude, panel_open, window, cx));
-        let events = cx.subscribe(&ws, |root, _, event, cx| match event {
-            WorkspaceEvent::TogglePanel => root.toggle_panel(cx),
-        });
-        self._workspace_events.push(events);
+        let ws = cx.new(|cx| Workspace::new(&project, claude, window, cx));
         if self.selected.as_deref() == Some(slug) {
             ws.read(cx).focus_target(cx).focus(window, cx);
         }
@@ -585,6 +724,38 @@ impl Root {
         }
     }
 
+    /// Shows the selected project's tab for the terminal with this ID.
+    fn show_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace_entity().cloned() {
+            ws.update(cx, |ws, cx| ws.show_terminal(id, window, cx));
+        }
+    }
+
+    /// Resumes a frozen Claude session in a new tab of the selected project.
+    fn resume_session(
+        &mut self,
+        session: &ctx_core::store::ClaudeSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(slug), Some(ws)) = (self.selected.clone(), self.workspace_entity().cloned())
+        else {
+            return;
+        };
+        ws.update(cx, |ws, cx| ws.resume_claude(session, window, cx));
+        let id = session.id.clone();
+        self.run_op("mark the Claude session resumed", cx, move |_| {
+            ops::mark_claude_thawed(&slug, &id)
+        });
+    }
+
+    /// Opens an item in the browser.
+    fn open_on_web(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(e) = std::process::Command::new("open").arg(url).spawn() {
+            self.toast(format!("Could not open {url}: {e}"), cx);
+        }
+    }
+
     fn selected_project(&self) -> Option<&Project> {
         self.selected
             .as_deref()
@@ -594,7 +765,13 @@ impl Root {
     /// The panel's buttons for the project's state.
     fn actions(&self, p: &Project, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let frozen = p.state == State::Frozen;
-        let (a, b, c) = (p.slug.clone(), p.slug.clone(), p.slug.clone());
+        let (a, b, c, d) = (
+            p.slug.clone(),
+            p.slug.clone(),
+            p.slug.clone(),
+            p.slug.clone(),
+        );
+        let checking = self.assessing.contains_key(&p.slug);
         div()
             .flex()
             .gap(px(6.0))
@@ -607,7 +784,7 @@ impl Root {
                 dialogs::primary("act-thaw", "Thaw")
                     .on_click(cx.listener(move |root, _, window, cx| root.thaw(&a, window, cx)))
             } else {
-                dialogs::primary("act-freeze", "Freeze…")
+                button("act-freeze", "Freeze…")
                     .on_click(cx.listener(move |root, _, window, cx| root.freeze(&a, window, cx)))
             })
             .child(
@@ -617,6 +794,18 @@ impl Root {
             .child(
                 button("act-done", "Done")
                     .on_click(cx.listener(move |root, _, window, cx| root.done(&c, window, cx))),
+            )
+            .child(
+                button(
+                    "act-next",
+                    if checking {
+                        "Checking…"
+                    } else {
+                        "What's next?"
+                    },
+                )
+                .ml_auto()
+                .on_click(cx.listener(move |root, _, _, cx| root.assess(&d, cx))),
             )
     }
 
@@ -681,6 +870,37 @@ impl Root {
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.to_string()),
             )
+            // The layout controls, together: the project list and, with a project open, its panel.
+            .child(
+                div()
+                    .absolute()
+                    // Clear of the window's traffic lights.
+                    .left(px(84.0))
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        header_toggle("sidebar-button", "Projects  ⌘B", self.sidebar_open)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|root, _, _, cx| {
+                                    cx.stop_propagation();
+                                    root.toggle_sidebar(cx);
+                                }),
+                            ),
+                    )
+                    .when(self.selected_project().is_some(), |d| {
+                        d.child(
+                            header_toggle("panel-button", "Panel  ⌘I", self.panel_open)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|root, _, _, cx| {
+                                        cx.stop_propagation();
+                                        root.toggle_panel(cx);
+                                    }),
+                                ),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("palette-button")
@@ -703,7 +923,7 @@ impl Root {
                             root.open_palette(window, cx);
                         }),
                     )
-                    .child("Search  ⇧⇧"),
+                    .child("Search  ⌘K"),
             )
     }
 
@@ -756,13 +976,29 @@ impl Root {
             list = list.child(section);
         }
         if !self.snapshot.unfiled.is_empty() {
-            let mut section = div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(group_heading("Unfiled", self.snapshot.unfiled.len()));
-            for (i, item) in self.snapshot.unfiled.iter().enumerate() {
-                section = section.child(self.unfiled_row(i, item, cx));
+            // Unfiled folds to its heading, so it never pushes the projects off screen. Home lists
+            // the items in full.
+            let open = self.unfiled_open;
+            let mut section = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .id("unfiled-toggle")
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .pt(px(4.0))
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.unfiled_open = !root.unfiled_open;
+                        cx.notify();
+                    }))
+                    .child(group_heading(
+                        if open { "▾ Unfiled" } else { "▸ Unfiled" },
+                        self.snapshot.unfiled.len(),
+                    )),
+            );
+            if open {
+                for (i, item) in self.snapshot.unfiled.iter().enumerate() {
+                    section = section.child(self.unfiled_row(i, item, cx));
+                }
             }
             list = list.child(section);
         }
@@ -883,10 +1119,9 @@ impl Root {
 
     fn unfiled_row(&self, i: usize, item: &ItemRef, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.snapshot.state(item);
-        let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-            Some(t) => format!("{} · {t}", item.label()),
-            None => item.label(),
-        };
+        let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
+        // An item with a web page opens it; the sidebar has nothing else to show for it.
+        let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
         div()
             .id(("unfiled", i))
             .flex()
@@ -895,9 +1130,11 @@ impl Root {
             .px(px(8.0))
             .py(px(7.0))
             .rounded(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(RAISED)))
-            .on_click(cx.listener(|root, _, window, cx| root.select(None, window, cx)))
+            .when_some(url.clone(), |d, url| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(RAISED)))
+                    .on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
+            })
             .child(
                 div()
                     .flex()
@@ -911,7 +1148,16 @@ impl Root {
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
                             .child(title),
-                    ),
+                    )
+                    .when(url.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.0))
+                                .text_color(rgb(MUTED))
+                                .child("↗"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -994,20 +1240,111 @@ impl Root {
             for (i, p) in waiting.iter().enumerate() {
                 let slug = p.slug.clone();
                 let wait = p.wait.as_ref();
+                rows =
+                    rows.child(
+                        div()
+                            .id(SharedString::from(format!("waiting-{}", p.slug)))
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .bg(rgb(CARD))
+                            .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(RAISED)))
+                            .on_click(cx.listener(move |root, _, window, cx| {
+                                root.select(Some(slug.clone()), window, cx)
+                            }))
+                            .child(
+                                div()
+                                    .w(px(180.0))
+                                    .flex_none()
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(p.name.clone()),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.0)).truncate().child(
+                                    wait.map(|w| w.condition.describe()).unwrap_or_default(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(SECONDARY))
+                                    .child(
+                                        wait.map(|w| format!("set {}", text::ago(w.set, now)))
+                                            .unwrap_or_default(),
+                                    ),
+                            ),
+                    );
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(heading("Waiting"))
+                    .child(rows),
+            );
+        }
+        // The newest journal entries across the projects, which the sidebar does not show.
+        let mut recent: Vec<(&Project, &JournalEntry)> = groups
+            .iter()
+            .filter(|(g, _)| *g != Group::Done)
+            .flat_map(|(_, ps)| ps.iter().copied())
+            .flat_map(|p| {
+                self.snapshot
+                    .journals
+                    .get(&p.slug)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.time.is_some())
+                    .map(move |e| (p, e))
+            })
+            .collect();
+        recent.sort_by(|a, b| b.1.time.cmp(&a.1.time));
+        recent.truncate(6);
+        if !recent.is_empty() {
+            let today = Local::now().date_naive();
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .overflow_hidden();
+            for (i, (p, entry)) in recent.into_iter().enumerate() {
+                let slug = p.slug.clone();
+                let (meta, body) = entry_text(entry);
+                // One line per entry, so a long entry keeps to two lines here.
+                let body = body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let when = entry
+                    .time
+                    .map(|t| format!("{} {meta}", text::day(t.date(), today)))
+                    .unwrap_or(meta);
                 rows = rows.child(
                     div()
-                        .id(SharedString::from(format!("waiting-{}", p.slug)))
+                        .id(("recent", i))
                         .flex()
-                        .items_center()
                         .gap(px(14.0))
                         .px(px(16.0))
-                        .py(px(12.0))
+                        .py(px(10.0))
                         .bg(rgb(CARD))
                         .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(RAISED)))
                         .on_click(cx.listener(move |root, _, window, cx| {
-                            root.select(Some(slug.clone()), window, cx)
+                            root.select(Some(slug.clone()), window, cx);
+                            root.journal_open = true;
+                            cx.notify();
                         }))
                         .child(
                             div()
@@ -1021,19 +1358,16 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
-                                .truncate()
-                                .text_color(rgb(WAIT))
-                                .child(wait.map(|w| w.condition.describe()).unwrap_or_default()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(12.0))
-                                .text_color(rgb(SECONDARY))
+                                .flex()
+                                .flex_col()
                                 .child(
-                                    wait.map(|w| format!("set {}", text::ago(w.set, now)))
-                                        .unwrap_or_default(),
-                                ),
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(SECONDARY))
+                                        .truncate()
+                                        .child(when),
+                                )
+                                .child(div().line_clamp(2).child(body)),
                         ),
                 );
             }
@@ -1042,7 +1376,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(heading("Waiting"))
+                    .child(heading("Recent activity"))
                     .child(rows),
             );
         }
@@ -1050,16 +1384,15 @@ impl Root {
             let mut rows = div().flex().flex_col().gap(px(8.0));
             for item in unfiled {
                 let state = self.snapshot.state(item);
-                let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-                    Some(t) => format!("{} · {t}", item.label()),
-                    None => item.label(),
-                };
+                let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
                 let detail = match state {
                     Some(s) => format!("{} · updated {}", s.status, text::ago(s.fetched, now)),
                     None => "not fetched yet".into(),
                 };
+                let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
                 rows = rows.child(
                     div()
+                        .id(SharedString::from(format!("home-unfiled-{}", item.key())))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -1069,6 +1402,11 @@ impl Root {
                         .bg(rgb(CARD))
                         .border_1()
                         .border_color(rgb(BORDER))
+                        .when_some(url, |d, url| {
+                            d.cursor_pointer().hover(|s| s.bg(rgb(RAISED))).on_click(
+                                cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)),
+                            )
+                        })
                         .child(div().font_weight(FontWeight::MEDIUM).child(title))
                         .child(
                             div()
@@ -1132,21 +1470,29 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            // The name gets the card's full width, and the reason sits under it, so a long reason
+            // never cuts the name short.
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_start()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
+                            .w_full()
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(p.name.clone()),
                     )
-                    .child(pill(reason, chip(Tone::Busy))),
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .child(pill(reason, chip(Tone::Busy))),
+                    ),
             )
             .child(
                 div()
@@ -1171,6 +1517,8 @@ impl Root {
                         .child(since.join(" · ")),
                 )
             })
+            // Cards in a row share a height, and the buttons line up along the bottom.
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
@@ -1192,11 +1540,10 @@ impl Root {
             )
     }
 
-    /// Sets the panel's width so its left edge sits at `x`.
+    /// Sets the panel's width so its right edge sits at `x`.
     fn resize_panel(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let viewport = f32::from(window.viewport_size().width);
-        let width = (viewport - f32::from(x))
-            .clamp(PANEL_MIN_WIDTH, most_panel_width(window))
+        let width = (f32::from(x) - sidebar_width(self.sidebar_open))
+            .clamp(PANEL_MIN_WIDTH, most_panel_width(window, self.sidebar_open))
             .round();
         if width != self.panel_width {
             self.panel_width = width;
@@ -1211,15 +1558,243 @@ impl Root {
         }
     }
 
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        let path = sidebar_hidden_path();
+        let saved = if self.sidebar_open {
+            std::fs::remove_file(&path).or_else(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(e.into()),
+            })
+        } else {
+            ctx_core::store::write_atomic(&path, b"")
+        };
+        if let Err(e) = saved {
+            eprintln!("ctx: could not save whether the project list shows: {e:#}");
+        }
+        cx.notify();
+    }
+
+    /// Asks Claude where the project stands and what to do next, in the background. The panel
+    /// shows the stages and then the answer.
+    fn assess(&mut self, slug: &str, cx: &mut Context<Self>) {
+        if self.assessing.contains_key(slug) {
+            return;
+        }
+        let Some(config) = self.config.as_ref().clone() else {
+            self.toast(
+                "ctx has no config, so Claude cannot check the project.".into(),
+                cx,
+            );
+            return;
+        };
+        self.assessing.insert(slug.to_string(), Check::Refreshing);
+        cx.notify();
+        let (tx, rx) = async_channel::unbounded();
+        let s = slug.to_string();
+        cx.background_spawn(async move {
+            let check_tx = tx.clone();
+            let result = brief::assess(&config, &s, &move |c| {
+                let _ = check_tx.try_send(Assessing::Check(c));
+            });
+            let _ = tx.try_send(Assessing::Done(result));
+        })
+        .detach();
+        let s = slug.to_string();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while let Ok(message) = rx.recv().await {
+                let done = matches!(message, Assessing::Done(_));
+                let _ = this.update(cx, |root, cx| {
+                    match message {
+                        Assessing::Check(c) => {
+                            root.assessing.insert(s.clone(), c);
+                        }
+                        Assessing::Done(result) => {
+                            root.assessing.remove(&s);
+                            match result {
+                                Ok(a) => {
+                                    root.snapshot.assessments.insert(s.clone(), a);
+                                }
+                                Err(e) => {
+                                    root.toast(format!("Could not work out what's next: {e:#}"), cx)
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Sets the project's wait condition from its shell form, as `ctx wait` takes it.
+    fn set_wait_text(&mut self, slug: &str, text: String, cx: &mut Context<Self>) {
+        let s = slug.to_string();
+        self.run_op("set the wait", cx, move |bridge| {
+            let project = ctx_core::store::load(&s)?;
+            let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            let condition = wait::parse_shell(&words, |arg| ops::find_item(&project, arg))
+                .map_err(anyhow::Error::msg)?;
+            ops::set_wait(bridge, &s, Some(condition))
+        });
+    }
+
+    /// The "What's next?" card at the top of the panel: the running check's stage, or the
+    /// last answer with buttons to use it.
+    fn whats_next(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Option<Div> {
+        let card = div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(8.0))
+            .bg(rgb(RAISED))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+        if let Some(check) = self.assessing.get(&p.slug) {
+            return Some(
+                section("What's next").child(
+                    card.child(
+                        div()
+                            .text_color(rgb(SECONDARY))
+                            .child(format!("{}…", check.label())),
+                    ),
+                ),
+            );
+        }
+        let a = self.snapshot.assessments.get(&p.slug)?;
+        let mut card = card.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(MUTED))
+                .child(format!("Claude checked {}", text::ago(a.time, now))),
+        );
+        // Items that changed since the check make the answer out of date: say what changed and
+        // dim the answer until it is checked again.
+        let changes = a.changes(p, &self.snapshot.cache.items);
+        let behind = !changes.is_empty();
+        if behind {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(WAIT))
+                    .text_size(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_color(rgb(WAIT))
+                            .child("This answer may be out of date. Since Claude checked:"),
+                    )
+                    .children(changes.into_iter().map(|c| div().child(c))),
+            );
+        }
+        if !a.status.is_empty() {
+            card = card.child(
+                div()
+                    .when(behind, |d| d.text_color(rgb(SECONDARY)))
+                    .child(text::plain(&a.status)),
+            );
+        }
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .when(behind, |d| d.opacity(0.6));
+        let written_next = written_next(p);
+        let written_wait = p
+            .wait
+            .as_ref()
+            .filter(|w| w.is_waiting())
+            .map(|w| w.condition.describe())
+            .unwrap_or_default();
+        if a.handoff_current {
+            if !a.waiting_on.is_empty() {
+                fields = fields.child(field("Waiting", &a.waiting_on, 72.0));
+            }
+            if same(&a.next, &written_next) {
+                fields = fields.child(muted_field("Next", "Same as your handoff, below."));
+            } else if !a.next.is_empty() {
+                fields = fields.child(field("Next", &a.next, 72.0));
+            }
+        } else {
+            // What the user wrote beside what Claude finds, for the rows that differ.
+            fields = fields.child(
+                div()
+                    .text_color(rgb(WAIT))
+                    .child("Your handoff no longer matches."),
+            );
+            let mut rows = vec![("Next", written_next.clone(), a.next.clone())];
+            rows.push(("Waiting", written_wait.clone(), a.waiting_on.clone()));
+            let rows: Vec<_> = rows
+                .into_iter()
+                .filter(|(_, wrote, says)| !same(wrote, says))
+                .collect();
+            // When the next step and wait both match, only Claude's note says what differs.
+            if !rows.is_empty() {
+                fields = fields.child(compare(rows));
+            }
+            if same(&a.next, &written_next) && !a.next.is_empty() {
+                fields = fields.child(muted_field("Next", "Same as your handoff, below."));
+            }
+            if !a.handoff_note.is_empty() {
+                fields = fields.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(SECONDARY))
+                        .child(a.handoff_note.clone()),
+                );
+            }
+        }
+        card = card.child(fields);
+        let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(12.0));
+        if !a.next.is_empty() && a.next != p.next {
+            let (s, next) = (p.slug.clone(), a.next.clone());
+            buttons = buttons.child(button("next-use", "Use as next step").on_click(cx.listener(
+                move |root, _, _, cx| {
+                    let (s, next) = (s.clone(), next.clone());
+                    root.run_op("set the next step", cx, move |_| ops::set_next(&s, &next));
+                },
+            )));
+        }
+        let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
+        if let Some(text) = a.wait.clone().filter(|_| !waiting || !a.handoff_current) {
+            let s = p.slug.clone();
+            buttons = buttons.child(button("next-wait", format!("Wait on {text}")).on_click(
+                cx.listener(move |root, _, _, cx| root.set_wait_text(&s, text.clone(), cx)),
+            ));
+        } else if waiting && !a.handoff_current && a.waiting_on.is_empty() {
+            // Claude finds nothing to wait on, so the written wait is out of date.
+            let s = p.slug.clone();
+            buttons = buttons.child(button("next-clear", "Clear the wait").on_click(cx.listener(
+                move |root, _, _, cx| {
+                    let s = s.clone();
+                    root.run_op("clear the wait", cx, move |bridge| {
+                        ops::set_wait(bridge, &s, None)
+                    });
+                },
+            )));
+        }
+        let s = p.slug.clone();
+        let again = if behind {
+            dialogs::primary("next-again", "Check again")
+        } else {
+            button("next-again", "Check again")
+        };
+        buttons =
+            buttons.child(again.on_click(cx.listener(move |root, _, _, cx| root.assess(&s, cx))));
+        Some(section("What's next").child(card.child(buttons)))
+    }
+
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_open = !self.panel_open;
-        let open = self.panel_open;
-        for ws in self.workspaces.values() {
-            ws.update(cx, |ws, cx| {
-                ws.panel_open = open;
-                cx.notify();
-            });
-        }
         cx.notify();
     }
 
@@ -1260,13 +1835,13 @@ impl Root {
         } else {
             self.panel_body(p, now, cx).into_any_element()
         };
-        // A strip over the left border that resizes the panel when dragged.
+        // A strip over the right border that resizes the panel when dragged.
         let edge = div()
             .id("panel-edge")
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(-3.0))
+            .right(px(-3.0))
             .w(px(6.0))
             .cursor_col_resize()
             .on_drag(PanelResize, |r, _, _, cx| cx.new(|_| r.clone()));
@@ -1277,12 +1852,121 @@ impl Root {
             .flex()
             .flex_col()
             .bg(rgb(SURFACE))
-            .border_l_1()
+            .border_r_1()
             .border_color(rgb(BORDER))
             .child(edge)
             .child(header)
             .child(self.actions(p, cx))
             .child(body)
+    }
+
+    /// An item in the panel: its label and title, its state, and when it was added. A PR or MR
+    /// opens its review tab when clicked.
+    fn item_row(
+        &self,
+        entry: &ctx_core::store::Entry,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let item = &entry.item;
+        let state = self.snapshot.state(item);
+        let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
+        let (status, tone) = match (state, self.snapshot.cache.errors.get(&item.key())) {
+            (Some(s), _) => (s.status.clone(), s.tone),
+            (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
+            (None, None) if item.is_remote() => ("not fetched".to_string(), Tone::Muted),
+            (None, None) => (item.kind_label().to_string(), Tone::Neutral),
+        };
+        let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
+        // A file's name is its title, so the folder tells two files apart.
+        if let ItemRef::File { path } = item
+            && let Some(dir) = path.parent()
+        {
+            meta.insert(0, ctx_core::paths::tilde(dir));
+        }
+        if let Some(s) = state {
+            if s.replies_due > 0 {
+                meta.insert(0, format!("{} to reply to", s.replies_due));
+            }
+            if s.conflicts {
+                meta.insert(0, "conflicts".into());
+            }
+        }
+        self.item_base(item, cx)
+            .flex_col()
+            .gap(px(2.0))
+            .py(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    .child(pill(status, chip(tone))),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(rgb(SECONDARY))
+                    .child(meta.join(" · ")),
+            )
+    }
+
+    /// A merged or closed item on one line, dimmed: its label, title and state.
+    fn closed_item_row(
+        &self,
+        entry: &ctx_core::store::Entry,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let item = &entry.item;
+        let state = self.snapshot.state(item);
+        let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
+        self.item_base(item, cx)
+            .items_center()
+            .gap(px(8.0))
+            .py(px(4.0))
+            .text_size(px(12.0))
+            .text_color(rgb(SECONDARY))
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
+            .child(
+                div()
+                    .flex_none()
+                    .child(state.map(|s| s.status.clone()).unwrap_or_default()),
+            )
+    }
+
+    /// What an item row starts from. A PR or MR opens its review tab, and another item with a
+    /// web page, such as a work item, opens that page.
+    fn item_base(&self, item: &ItemRef, cx: &mut Context<Self>) -> Stateful<Div> {
+        let review = reviewable(item).then(|| item.clone());
+        let url = self
+            .snapshot
+            .state(item)
+            .and_then(|s| s.url.clone())
+            .filter(|u| !u.is_empty() && review.is_none());
+        let clickable = review.is_some() || url.is_some();
+        div()
+            .id(SharedString::from(format!("item-{}", item.key())))
+            .flex()
+            .px(px(10.0))
+            .rounded(px(6.0))
+            .when(clickable, |d| {
+                d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
+            })
+            .when_some(review, |d, item| {
+                d.on_click(cx.listener(move |root, _, window, cx| {
+                    root.open_review(item.clone(), window, cx)
+                }))
+            })
+            .when_some(url, |d, url| {
+                d.on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
+            })
     }
 
     fn panel_body(
@@ -1302,13 +1986,13 @@ impl Root {
             .flex_col()
             .gap(px(20.0));
 
+        if let Some(card) = self.whats_next(p, now, cx) {
+            body = body.child(card);
+        }
+
         // Handoff.
         let handoff = p.handoff.as_ref();
-        let next = if p.next.trim().is_empty() {
-            handoff.map(|h| h.next.clone()).unwrap_or_default()
-        } else {
-            p.next.clone()
-        };
+        let next = written_next(p);
         let mut fields = div().flex().flex_col().gap(px(6.0));
         let doing = handoff.map(|h| h.doing.clone()).unwrap_or_default();
         if !doing.trim().is_empty() {
@@ -1319,15 +2003,14 @@ impl Root {
         }
         match &p.wait {
             Some(w) if w.is_waiting() => {
-                fields = fields.child(colored_field("Waiting", &w.condition.describe(), WAIT))
+                fields = fields.child(field("Waiting", &w.condition.describe(), 72.0))
             }
             Some(w) => {
-                let reason = w
-                    .cleared
-                    .as_ref()
-                    .map(|c| c.reason.clone())
-                    .unwrap_or_default();
-                fields = fields.child(colored_field("Cleared", &reason, LIVE))
+                let text = match &w.cleared {
+                    Some(c) => format!("Cleared {}: {}", text::ago(c.at, now), c.reason),
+                    None => "Cleared".to_string(),
+                };
+                fields = fields.child(muted_field("Wait", &text))
             }
             None => {}
         }
@@ -1360,66 +2043,59 @@ impl Root {
         // Items.
         if !p.items.is_empty() {
             let mut items = section("Items").gap(px(2.0));
-            for entry in &p.items {
-                let item = &entry.item;
-                let state = self.snapshot.state(item);
-                let title = match state.map(|s| s.title.as_str()).filter(|t| !t.is_empty()) {
-                    Some(t) => format!("{} · {t}", item.label()),
-                    None => item.describe(),
-                };
-                let (status, tone) = match (state, self.snapshot.cache.errors.get(&item.key())) {
-                    (Some(s), _) => (s.status.clone(), s.tone),
-                    (None, Some(_)) => ("fetch failed".to_string(), Tone::Bad),
-                    (None, None) if item.is_remote() => ("not fetched".to_string(), Tone::Muted),
-                    (None, None) => (item.kind_label().to_string(), Tone::Neutral),
-                };
-                let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
-                if let Some(s) = state {
-                    if s.replies_due > 0 {
-                        meta.insert(0, format!("{} to reply to", s.replies_due));
-                    }
-                    if s.conflicts {
-                        meta.insert(0, "conflicts".into());
-                    }
-                }
-                let review = reviewable(item).then(|| item.clone());
+            let closed =
+                |e: &&ctx_core::store::Entry| self.snapshot.state(&e.item).is_some_and(|s| !s.open);
+            let (finished, open): (Vec<_>, Vec<_>) = p.items.iter().partition(closed);
+            // With nothing open, the finished items are all there is, so they show unfolded.
+            let fold = !open.is_empty() && !finished.is_empty();
+            for entry in open {
+                items = items.child(self.item_row(entry, now, cx));
+            }
+            if fold {
+                let shown = self.closed_items_open;
                 items = items.child(
                     div()
-                        .id(SharedString::from(format!("item-{}", item.key())))
+                        .id("closed-items")
                         .flex()
-                        .flex_col()
-                        .gap(px(2.0))
+                        .items_center()
+                        .gap(px(6.0))
                         .px(px(10.0))
-                        .py(px(8.0))
+                        .py(px(6.0))
                         .rounded(px(6.0))
-                        .when_some(review, |d, item| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(rgb(RAISED)))
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.open_review(item.clone(), window, cx)
-                                }))
+                        .text_size(px(12.0))
+                        .text_color(rgb(SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.closed_items_open = !root.closed_items_open;
+                            cx.notify();
+                        }))
+                        .child(if shown { "▾" } else { "▸" })
+                        .child(match finished.len() {
+                            1 => "1 merged or closed item".to_string(),
+                            n => format!("{n} merged or closed items"),
                         })
+                        // Naming them says where a merged PR went.
                         .child(
                             div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(rgb(MUTED))
                                 .child(
-                                    div()
-                                        .min_w(px(0.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(title),
-                                )
-                                .child(pill(status, chip(tone))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .text_color(rgb(SECONDARY))
-                                .child(meta.join(" · ")),
+                                    finished
+                                        .iter()
+                                        .map(|e| e.item.label())
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                ),
                         ),
                 );
+            }
+            if !fold || self.closed_items_open {
+                for entry in finished {
+                    items = items.child(self.closed_item_row(entry, cx));
+                }
             }
             body = body.child(items);
         }
@@ -1436,20 +2112,49 @@ impl Root {
             .iter()
             .filter(|s| s.frozen.is_some() && !running.iter().any(|(r, _)| r.id == s.id))
             .collect();
-        if !running.is_empty() || !frozen.is_empty() {
-            let mut sessions = section("Claude sessions").gap(px(4.0));
+        // Sessions that ended without being frozen, such as when the app quit, newest first and
+        // only from the last week, so they can still be resumed.
+        let mut ended: Vec<_> = p
+            .claude_sessions
+            .iter()
+            .filter(|s| s.frozen.is_none() && !running.iter().any(|(r, _)| r.id == s.id))
+            .filter(|s| now.signed_duration_since(s.started).num_days() < 7)
+            .filter(|s| has_transcript(s, self.claude.config_dir.as_deref()))
+            .collect();
+        ended.sort_by(|a, b| b.started.cmp(&a.started));
+        ended.truncate(3);
+        if !running.is_empty() || !frozen.is_empty() || !ended.is_empty() {
+            let mut sessions = section("Claude sessions").gap(px(2.0));
+            let workspace = self.workspaces.get(&p.slug).cloned();
             for (session, live) in &running {
                 let (state, color) = match live.status {
                     Status::Idle => ("waiting for you", SECONDARY),
                     _ => ("working", LIVE),
                 };
                 let started = text::ago(session.started, now);
-                sessions = sessions.child(session_row(
+                // A session in one of the app's tabs shows that tab when clicked.
+                let tab = session
+                    .terminal
+                    .clone()
+                    .or_else(|| live.terminal.clone())
+                    .filter(|t| {
+                        workspace
+                            .as_ref()
+                            .is_some_and(|ws| ws.read(cx).has_terminal(t))
+                    });
+                let row = session_row(
+                    format!("session-{}", session.id),
                     live.name.clone().unwrap_or_else(|| session.label()),
                     format!("{state} · started {started}"),
                     color,
-                    true,
-                ));
+                    tab.is_some().then_some("Show tab"),
+                );
+                sessions =
+                    sessions.child(row.when_some(tab, |d, tab| {
+                        d.on_click(cx.listener(move |root, _, window, cx| {
+                            root.show_terminal(&tab, window, cx)
+                        }))
+                    }));
             }
             for session in frozen {
                 let at = session
@@ -1457,12 +2162,30 @@ impl Root {
                     .as_ref()
                     .map(|f| f.at)
                     .unwrap_or(session.started);
-                sessions = sessions.child(session_row(
+                let row = session_row(
+                    format!("session-{}", session.id),
                     session.label(),
                     format!("frozen {}", text::ago(at, now)),
                     SECONDARY,
-                    false,
-                ));
+                    Some("Resume"),
+                );
+                let session = session.clone();
+                sessions = sessions.child(row.on_click(cx.listener(move |root, _, window, cx| {
+                    root.resume_session(&session, window, cx)
+                })));
+            }
+            for session in ended {
+                let row = session_row(
+                    format!("session-{}", session.id),
+                    session.label(),
+                    format!("ended · started {}", text::ago(session.started, now)),
+                    MUTED,
+                    Some("Resume"),
+                );
+                let session = session.clone();
+                sessions = sessions.child(row.on_click(cx.listener(move |root, _, window, cx| {
+                    root.resume_session(&session, window, cx)
+                })));
             }
             body = body.child(sessions);
         }
@@ -1492,8 +2215,13 @@ impl Root {
                                 .truncate()
                                 .child(note.title.clone()),
                         )
+                        // The time tells apart notes with the same title, such as two fix plans.
                         .child(div().text_size(px(12.0)).text_color(rgb(SECONDARY)).child(
-                            format!("{} · {}", note.source, text::ago(note.captured, now)),
+                            format!(
+                                "{} · {}",
+                                text::note_source(&note.source),
+                                text::day_time(note.captured)
+                            ),
                         )),
                 );
             }
@@ -1635,10 +2363,15 @@ impl Root {
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Utc::now();
-        let title = self
-            .selected_project()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "ctx".into());
+        let tab = self
+            .workspace_entity()
+            .and_then(|ws| ws.read(cx).active_name(cx));
+        let title = match (self.selected_project(), tab) {
+            (None, _) => "Home".to_string(),
+            (Some(p), None) => p.name.clone(),
+            (Some(_), Some(tab)) if self.panel_open => tab,
+            (Some(p), Some(tab)) => format!("{tab} — {}", p.name),
+        };
         if self.shown_title != title {
             window.set_window_title(&title);
             self.shown_title = title.clone();
@@ -1656,7 +2389,9 @@ impl Render for Root {
             .selected_project()
             .filter(|_| self.panel_open)
             .map(|p| {
-                let width = self.panel_width.min(most_panel_width(window));
+                let width = self
+                    .panel_width
+                    .min(most_panel_width(window, self.sidebar_open));
                 self.panel(p, width, now, cx).into_any_element()
             });
         div()
@@ -1671,7 +2406,13 @@ impl Render for Root {
             .track_focus(&self.focus)
             .relative()
             .on_action(cx.listener(|root, _: &TogglePanel, _, cx| root.toggle_panel(cx)))
+            .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
             .on_action(cx.listener(|root, _: &NewProject, window, cx| root.new_project(window, cx)))
+            .on_action(cx.listener(|root, _: &OpenPalette, window, cx| {
+                if root.dialog.is_none() {
+                    root.open_palette(window, cx);
+                }
+            }))
             .on_modifiers_changed(
                 cx.listener(|root, event: &ModifiersChangedEvent, window, cx| {
                     let m = event.modifiers;
@@ -1687,7 +2428,20 @@ impl Render for Root {
                     }
                 }),
             )
-            .capture_key_down(cx.listener(|root, _: &KeyDownEvent, _, _| root.double_shift.key()))
+            .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                root.double_shift.key();
+                // Escape closes any dialog, wherever focus is.
+                let k = &event.keystroke;
+                if root.dialog.is_some()
+                    && k.key == "escape"
+                    && !k.modifiers.platform
+                    && !k.modifiers.control
+                    && !k.modifiers.alt
+                {
+                    cx.stop_propagation();
+                    root.close_dialog(window, cx);
+                }
+            }))
             .on_drag_move(
                 cx.listener(|root, event: &DragMoveEvent<PanelResize>, window, cx| {
                     root.resize_panel(event.event.position.x, window, cx)
@@ -1705,14 +2459,16 @@ impl Render for Root {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .child(self.sidebar(now, cx))
-                    .child(main)
-                    .children(panel),
+                    .when(self.sidebar_open, |d| d.child(self.sidebar(now, cx)))
+                    .children(panel)
+                    .child(main),
             )
             .child(self.toasts())
             .children(self.dialog.as_ref().map(|(view, _)| {
                 div()
                     .id("dialog-layer")
+                    .track_focus(&self.dialog_focus)
+                    .key_context("Dialog")
                     .absolute()
                     .inset_0()
                     .flex()
@@ -1721,11 +2477,6 @@ impl Render for Root {
                     .justify_center()
                     .bg(hsla(0.0, 0.0, 0.0, 0.5))
                     .occlude()
-                    .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            root.close_dialog(window, cx);
-                        }
-                    }))
                     .child(view.clone())
             }))
     }
@@ -1737,6 +2488,24 @@ fn reviewable(item: &ctx_core::item::ItemRef) -> bool {
         item,
         ctx_core::item::ItemRef::AdoPr { .. } | ctx_core::item::ItemRef::GitlabMr { .. }
     )
+}
+
+/// A button in the title bar that shows or hides part of the window, highlighted while it shows.
+/// Its mouse down must stop there, so it does not start moving the window.
+fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb(CONTROL_BORDER))
+        .text_size(px(12.0))
+        .text_color(rgb(SECONDARY))
+        .when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+        .child(label)
 }
 
 fn group_heading(label: &str, count: usize) -> impl IntoElement + use<> {
@@ -1771,6 +2540,66 @@ fn field(label: &str, value: &str, width: f32) -> impl IntoElement + use<> {
         .child(div().flex_1().min_w(px(0.0)).child(text::plain(value)))
 }
 
+/// The next step the user wrote: the project's own, or the handoff's when it has none.
+fn written_next(p: &Project) -> String {
+    if p.next.trim().is_empty() {
+        p.handoff
+            .as_ref()
+            .map(|h| h.next.clone())
+            .unwrap_or_default()
+    } else {
+        p.next.clone()
+    }
+}
+
+/// Whether two texts say the same, ignoring case, spacing and a final full stop.
+fn same(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches('.')
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+/// A field whose value is a remark rather than content, in a quieter color.
+fn muted_field(label: &str, value: &str) -> impl IntoElement + use<> {
+    colored_field(label, value, SECONDARY)
+}
+
+/// Rows of what the user wrote beside what Claude says, under two headings.
+fn compare(rows: Vec<(&str, String, String)>) -> impl IntoElement + use<> {
+    let or_nothing = |s: String| {
+        if s.trim().is_empty() {
+            "Nothing".to_string()
+        } else {
+            text::plain(&s)
+        }
+    };
+    let row = |label: Div, wrote: Div, says: Div| {
+        div()
+            .flex()
+            .gap(px(10.0))
+            .child(label.w(px(72.0)).flex_none().text_color(rgb(SECONDARY)))
+            .child(wrote.flex_1().min_w(px(0.0)))
+            .child(says.flex_1().min_w(px(0.0)))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(row(div(), heading("You wrote"), heading("Claude says")))
+        .children(rows.into_iter().map(|(label, wrote, says)| {
+            row(
+                div().child(label.to_string()),
+                div().text_color(rgb(SECONDARY)).child(or_nothing(wrote)),
+                div().child(or_nothing(says)),
+            )
+        }))
+}
+
 fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use<> {
     div()
         .flex()
@@ -1791,26 +2620,90 @@ fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use
         )
 }
 
-fn session_row(name: String, detail: String, color: u32, running: bool) -> impl IntoElement {
+/// A Claude session in the panel: its name, its state, and what clicking it does, if anything.
+fn session_row(
+    id: String,
+    name: String,
+    detail: String,
+    color: u32,
+    action: Option<&'static str>,
+) -> Stateful<Div> {
     div()
+        .id(SharedString::from(id))
         .flex()
-        .flex_col()
-        .gap(px(2.0))
+        .items_center()
+        .gap(px(8.0))
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(6.0))
-        .when(running, |d| d.bg(rgb(RAISED)))
-        .child(div().font_weight(FontWeight::MEDIUM).child(name))
+        .when(action.is_some(), |d| {
+            d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
+        })
         .child(
             div()
-                .text_size(px(12.0))
-                .text_color(rgb(color))
-                .child(detail),
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().font_weight(FontWeight::MEDIUM).truncate().child(name))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(rgb(color))
+                        .child(detail),
+                ),
         )
+        .children(action.map(|a| {
+            div()
+                .flex_none()
+                .text_size(px(12.0))
+                .text_color(rgb(ACCENT))
+                .child(a)
+        }))
 }
 
 /// A journal entry's meta line and text. An entry with a body shows its heading in the meta
 /// line, such as `16:05 · frozen`, and an entry without one shows its heading as the text.
+/// Whether Claude saved the session's conversation, so `claude --resume` can open it. A session
+/// that ended before its first message has none. Claude keeps it under its config directory, in
+/// a folder named for the working directory with every character but letters and digits
+/// replaced by `-`.
+fn has_transcript(
+    session: &ctx_core::store::ClaudeSession,
+    default_config: Option<&std::path::Path>,
+) -> bool {
+    let Some(cwd) = session.cwd.as_ref() else {
+        return false;
+    };
+    let Some(config) = session
+        .config_dir
+        .clone()
+        .or_else(|| default_config.map(|p| p.to_path_buf()))
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude")))
+    else {
+        return false;
+    };
+    let folder: String = cwd
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    config
+        .join("projects")
+        .join(folder)
+        .join(format!("{}.jsonl", session.id))
+        .is_file()
+}
+
+/// An item's name in the panel. A file's chip already says it is a file.
+fn panel_name(item: &ItemRef) -> String {
+    match item {
+        ItemRef::File { .. } => item.label(),
+        _ => item.describe(),
+    }
+}
+
 fn entry_text(entry: &JournalEntry) -> (String, String) {
     let time = entry.time.map(|t| t.format("%H:%M").to_string());
     let body = text::plain(&entry.body);

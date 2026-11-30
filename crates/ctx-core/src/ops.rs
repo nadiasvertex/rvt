@@ -395,12 +395,15 @@ pub fn reopen(slug: &str) -> Result<()> {
     set_state(slug, State::Live, "reopened").map(|_| ())
 }
 
+/// Sets or removes the project's wait. A review or comment wait counts only what happens on the
+/// item after now.
 pub fn set_wait(terminals: &dyn Terminals, slug: &str, condition: Option<Condition>) -> Result<()> {
     let heading = match &condition {
         Some(c) => format!("waiting on {}", c.describe()),
         None => "wait removed".to_string(),
     };
     store::append_journal(slug, &heading, "")?;
+    let condition = condition.map(|c| c.starting_now(&cache::load().items));
     store::update(slug, |p| p.wait = condition.map(Wait::new))?;
     store::commit(&format!("Wait in {slug}"));
     evaluate(terminals, slug);

@@ -361,7 +361,6 @@ fn cmd_wait(mut args: Vec<String>) -> Result<i32> {
     let project = store::load(&slug)?;
     let mut condition = wait::parse_shell(&args, |arg| ops::find_item(&project, arg))
         .map_err(anyhow::Error::msg)?;
-    condition = condition.starting_now(&cache::load().items);
     if let wait::Condition::Claude { terminal } = &mut condition {
         *terminal = Cli
             .current_terminal()

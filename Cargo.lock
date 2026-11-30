@@ -1294,6 +1294,7 @@ dependencies = [
  "ctx-core",
  "gpui-kit",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

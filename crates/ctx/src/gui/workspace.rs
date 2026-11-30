@@ -24,11 +24,6 @@ actions!(
     [NewTerminal, NewClaude, CloseTab, NextTab, PreviousTab]
 );
 
-/// What the workspace asks of the window around it.
-pub enum WorkspaceEvent {
-    TogglePanel,
-}
-
 /// How a Claude tab starts Claude, from the config.
 #[derive(Clone)]
 pub struct ClaudeLaunch {
@@ -79,20 +74,16 @@ pub struct Workspace {
     renaming: Option<(String, String)>,
     rename_focus: FocusHandle,
     focus: FocusHandle,
-    pub panel_open: bool,
     error: Option<String>,
     /// Whether the user opened, closed or renamed a tab since the workspace was restored.
     changed: bool,
 }
-
-impl EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
     /// Opens the project's workspace from its saved layout, or with one shell.
     pub fn new(
         project: &Project,
         claude: ClaudeLaunch,
-        panel_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -106,7 +97,6 @@ impl Workspace {
             renaming: None,
             rename_focus: cx.focus_handle(),
             focus: cx.focus_handle(),
-            panel_open,
             error: None,
             changed: false,
         };
@@ -119,6 +109,10 @@ impl Workspace {
     }
 
     /// What takes the keyboard in the workspace: the active terminal, or the workspace itself.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
     pub fn focus_target(&self, cx: &App) -> FocusHandle {
         match self.tabs.get(self.active).map(|t| &t.content) {
             Some(Content::Terminal(_, view)) => view.read(cx).focus_handle(),
@@ -208,11 +202,64 @@ impl Workspace {
             Some(p) => (format!("exec {} \"$1\"", self.claude.command), vec![p]),
             None => (format!("exec {}", self.claude.command), Vec::new()),
         };
+        let config_dir = self.claude.config_dir.clone();
+        self.claude_run(dir, &script, &args, config_dir.as_deref(), window, cx);
+    }
+
+    /// Opens a Claude tab that resumes a session, in the directory and under the Claude account
+    /// it ran with.
+    pub fn resume_claude(
+        &mut self,
+        session: &ctx_core::store::ClaudeSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let script = format!("exec {} --resume \"$1\"", self.claude.command);
+        let dir = session.cwd.clone().unwrap_or_else(|| self.dir.clone());
+        let config_dir = session
+            .config_dir
+            .clone()
+            .or_else(|| self.claude.config_dir.clone());
+        self.claude_run(
+            dir,
+            &script,
+            &[session.id.clone()],
+            config_dir.as_deref(),
+            window,
+            cx,
+        );
+    }
+
+    /// Shows the tab of the terminal with this ID, such as `gui:4`. Returns whether it has one.
+    pub fn show_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.tabs.iter().position(|t| t.id == id) {
+            Some(i) => {
+                self.activate(i, window, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the workspace has a tab for the terminal with this ID.
+    pub fn has_terminal(&self, id: &str) -> bool {
+        self.tabs.iter().any(|t| t.id == id)
+    }
+
+    fn claude_run(
+        &mut self,
+        dir: PathBuf,
+        script: &str,
+        args: &[String],
+        config_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut launch = Launch {
-            command: shell_command(&script, &args),
+            command: shell_command(script, args),
             ..Launch::default()
         };
-        if let Some(dir) = &self.claude.config_dir {
+        if let Some(dir) = config_dir {
             launch.env.insert(
                 "CLAUDE_CONFIG_DIR".into(),
                 dir.to_string_lossy().into_owned(),
@@ -413,6 +460,11 @@ impl Workspace {
         (open, writers)
     }
 
+    /// The name the active tab shows, if a tab is open.
+    pub fn active_name(&self, cx: &App) -> Option<String> {
+        self.tabs.get(self.active).map(|t| self.shown_name(t, cx))
+    }
+
     /// The ID of the active tab's terminal, if the active tab is a terminal.
     pub fn active_terminal(&self) -> Option<String> {
         self.tabs
@@ -514,6 +566,7 @@ impl Workspace {
                 .text_color(rgb(TEXT))
                 .child(format!("{text}▏")),
             None => div()
+                .min_w(px(0.0))
                 .max_w(px(220.0))
                 .truncate()
                 .child(self.shown_name(tab, cx)),
@@ -521,7 +574,8 @@ impl Workspace {
         div()
             .id(SharedString::from(format!("tab-{}", tab.id)))
             .group("tab")
-            .flex_none()
+            .flex_shrink(1.0)
+            .min_w(px(96.0))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -554,7 +608,7 @@ impl Workspace {
                     }
                 }),
             )
-            .child(dot(color))
+            .child(div().flex_none().child(dot(color)))
             .child(label)
             .child(
                 div()
@@ -581,7 +635,6 @@ impl Workspace {
     }
 
     fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let panel_open = self.panel_open;
         let mut tabs = div()
             .id("tabs")
             .flex_1()
@@ -592,15 +645,21 @@ impl Workspace {
         for (i, tab) in self.tabs.iter().enumerate() {
             tabs = tabs.child(self.tab(i, tab, cx));
         }
-        tabs = tabs
+        // The add buttons sit outside the scrolling tabs, so they stay in view.
+        let add = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .border_l_1()
+            .border_color(rgb(BORDER))
             .child(
                 small_button("new-terminal", "+ Terminal")
-                    .ml(px(6.0))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_shell(window, cx))),
             )
             .child(
                 small_button("new-claude", "+ Claude")
-                    .ml(px(6.0))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
             );
         div()
@@ -612,19 +671,7 @@ impl Workspace {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(tabs)
-            .child(
-                small_button(
-                    "panel-toggle",
-                    if panel_open {
-                        "Hide panel ⌘I"
-                    } else {
-                        "Show panel ⌘I"
-                    },
-                )
-                .mx(px(8.0))
-                .when(panel_open, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkspaceEvent::TogglePanel))),
-            )
+            .child(add)
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {

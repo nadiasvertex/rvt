@@ -12,31 +12,61 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 ## The app
 
 The sidebar groups the projects as Live, Ready, Waiting and Unfiled. Drag a project to reorder it
-within its group; it keeps its place when it moves to another group. With no project selected,
-the app shows the home view: the ready projects with their handoffs, the waiting projects with
-what they wait on, and your PRs, MRs and work items that no project holds.
+within its group; it keeps its place when it moves to another group. Unfiled folds to one line
+with a count, and clicking it lists the items. With no project selected, the app shows the home
+view: the ready projects with their handoffs, the waiting projects with what they wait on, the
+newest journal entries across projects, and your PRs, MRs and work items that no project holds.
+Clicking a journal entry opens that project's journal, and clicking an item opens it in the
+browser.
 
-A selected project shows its workspace and the project panel, which ⌘I hides. The workspace is a
+The sidebar is the project list on the left, which ⌘B or Projects in the title bar hides. A
+selected project shows the project panel next to it, which ⌘I or Panel in the title bar hides,
+and its workspace to the right. Drag the panel's right edge to resize it. The title bar names the
+active tab, and the project too while the panel is hidden. The workspace is a
 set of tabs that keep running when you switch projects. It opens with one tab per window of the
 project's saved layout, or one shell in the project directory.
 
 | Keys | What they do |
 | ---- | ------------ |
-| ⇧ ⇧ | Open the command palette |
+| ⌘K or ⇧ ⇧ | Open the command palette |
 | ⌘N | Make a project |
 | ⌘T | Open a terminal in the current tab's directory |
 | ⌘⇧T | Open a Claude tab in the project directory |
 | ⌘W | Close the tab |
 | ⌘⇧[ and ⌘⇧] | Move between tabs |
 | ⌘I | Show or hide the panel |
+| ⌘B | Show or hide the project list |
 
 A tab is named after its program and directory, such as `zsh · rvt`. Double-click a tab to rename
 it, and clear the name to go back. Every terminal has `CTX_PROJECT` and `CTX_TERMINAL` set, so the
 Claude hooks and the commands below know which project and terminal they run in.
 
 The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
-journal, with buttons to freeze, thaw, set a wait on, or finish the project. A note opens in a tab
-as rendered Markdown and reloads when the file changes.
+journal, with buttons to freeze, thaw, set a wait on, or finish the project. Merged and closed
+items fold into one line under the open ones, which names them. Clicking a PR or MR opens it in a
+tab, and clicking another item with a web page, such as a work item, opens it in the browser. Each note shows who wrote it, Claude or you, and
+when. A note opens in a tab as rendered Markdown and reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
+frozen one resumes it in a new Claude tab. The three newest sessions of the last week that ended
+without being frozen, such as when the app quit, are listed too and resume the same way.
+
+The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment
+on or the end of each open work item, a Claude session stopping, and a few times. Claude's
+suggestion from What's next? comes first when there is one. The last row takes any text in the
+form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
+be set, and you remove the wait yourself.
+
+Done asks first, since it closes the project's tabs and ends what runs in them. In any dialog,
+Escape cancels and ⌘↩ runs the main button.
+
+What's next? in the panel, or in the palette, asks Claude where the project stands. ctx first
+refetches the project's items that it has not fetched in the last two minutes, then hands Claude
+those states with the handoff, the recent journal, the newest notes and the running Claude
+sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel
+shows where the work stands, what it waits on, the next step, and whether the handoff you wrote
+still matches. You can use the answer as the next step, wait on what Claude suggests, or clear a
+wait that no longer applies. The answer is kept until you check again. When one of the items
+changes state after the check, or an item is added, the panel names the change and dims the
+answer until you check again. It uses the `next_model` setting, Sonnet unless you change it.
 
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
@@ -53,8 +83,9 @@ post it or hand it to Claude.
 Freezing opens a dialog where Claude drafts Doing, Next and what the project waits on, from the
 journal, the items and the project's running Claude sessions. You can change all three, write them
 yourself, or freeze without waiting for the draft, and choose whether to close the project's tabs.
+Choose from a list, beside Waits on, offers the same waits as the wait dialog.
 
-The command palette opens when you press Shift twice, or from Search in the title bar. It finds
+The command palette opens with ⌘K, when you press Shift twice, or from Search in the title bar. It finds
 projects, notes, items and journal entries, and runs the app's actions. Typing `>` limits it to
 actions.
 
