@@ -1,7 +1,7 @@
 //! The app's window: a header, the project sidebar, the home view or the selected project's
 //! workspace, and the project panel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -131,6 +131,8 @@ pub struct Root {
     sidebar_open: bool,
     /// The projects whose "What's next?" check is running, with its stage.
     assessing: HashMap<String, Check>,
+    /// The projects whose folded "What's next?" answer the user opened to read.
+    next_open: HashSet<String>,
     panel_open: bool,
     /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
@@ -278,6 +280,7 @@ impl Root {
             selected,
             sidebar_open: !sidebar_hidden_path().exists(),
             assessing: HashMap::new(),
+            next_open: HashSet::new(),
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
@@ -1873,6 +1876,7 @@ impl Root {
                         }
                         Assessing::Done(result) => {
                             root.assessing.remove(&s);
+                            root.next_open.remove(&s);
                             match result {
                                 Ok(a) => {
                                     root.snapshot.assessments.insert(s.clone(), a);
@@ -1994,6 +1998,61 @@ impl Root {
         // Once the user takes Claude's Doing, Next and wait, the handoff matches, whatever the
         // check found. An answer without Doing cannot tell, since its note may be about Doing.
         let settled = !a.doing.is_empty() && rows.is_empty();
+        let next_differs = !a.next.is_empty() && !same(&a.next, &written_next);
+        let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
+        let suggested_wait = a.wait.clone().filter(|_| !waiting || !a.handoff_current);
+        // Claude finds nothing to wait on, so the written wait is out of date.
+        let stale_wait = waiting && !a.handoff_current && a.waiting_on.is_empty();
+        let matches = (a.handoff_current || settled)
+            && !doing_differs
+            && !next_differs
+            && suggested_wait.is_none()
+            && !stale_wait;
+        // An answer that matches the handoff, or that the user kept their own over, folds to one
+        // line until its items change or the user opens it.
+        let folds = !behind && (matches || a.kept);
+        let open = self.next_open.contains(&p.slug);
+        if folds && !open {
+            let verdict = if matches {
+                "matches your handoff"
+            } else {
+                "you kept your handoff"
+            };
+            let (s, t) = (p.slug.clone(), p.slug.clone());
+            return Some(
+                section("What's next").child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(RAISED))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(SIZE_SM))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_color(rgb(MUTED))
+                                .child(format!(
+                                    "Claude checked {} · {verdict}",
+                                    text::ago(a.time, now)
+                                )),
+                        )
+                        .child(button("next-show", "Show").on_click(cx.listener(
+                            move |root, _, _, cx| {
+                                root.next_open.insert(s.clone());
+                                cx.notify();
+                            },
+                        )))
+                        .child(
+                            button("next-again", "Check again")
+                                .on_click(cx.listener(move |root, _, _, cx| root.assess(&t, cx))),
+                        ),
+                ),
+            );
+        }
         if a.handoff_current || settled {
             if !a.waiting_on.is_empty() {
                 fields = fields.child(field("Waiting on", &a.waiting_on));
@@ -2030,7 +2089,6 @@ impl Root {
         }
         card = card.child(fields);
         let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(SIZE_SM));
-        let next_differs = !a.next.is_empty() && !same(&a.next, &written_next);
         if doing_differs || next_differs {
             // Takes Claude's Doing and Next together, keeping what the user wrote where Claude
             // says nothing.
@@ -2054,14 +2112,12 @@ impl Root {
                 }),
             ));
         }
-        let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
-        if let Some(text) = a.wait.clone().filter(|_| !waiting || !a.handoff_current) {
+        if let Some(text) = suggested_wait {
             let s = p.slug.clone();
             buttons = buttons.child(button("next-wait", format!("Wait on {text}")).on_click(
                 cx.listener(move |root, _, _, cx| root.set_wait_text(&s, text.clone(), cx)),
             ));
-        } else if waiting && !a.handoff_current && a.waiting_on.is_empty() {
-            // Claude finds nothing to wait on, so the written wait is out of date.
+        } else if stale_wait {
             let s = p.slug.clone();
             buttons = buttons.child(button("next-clear", "Clear the wait").on_click(cx.listener(
                 move |root, _, _, cx| {
@@ -2069,6 +2125,29 @@ impl Root {
                     root.run_op("clear the wait", cx, move |bridge| {
                         ops::set_wait(bridge, &s, None)
                     });
+                },
+            )));
+        }
+        if folds {
+            let s = p.slug.clone();
+            buttons = buttons.child(button("next-hide", "Hide").on_click(cx.listener(
+                move |root, _, _, cx| {
+                    root.next_open.remove(&s);
+                    cx.notify();
+                },
+            )));
+        } else if !behind {
+            let s = p.slug.clone();
+            buttons = buttons.child(button("next-keep", "Keep mine").on_click(cx.listener(
+                move |root, _, _, cx| {
+                    match brief::keep_handoff(&s) {
+                        Ok(a) => {
+                            root.snapshot.assessments.insert(s.clone(), a);
+                            root.next_open.remove(&s);
+                        }
+                        Err(e) => root.toast(format!("Could not keep your handoff: {e:#}"), cx),
+                    }
+                    cx.notify();
                 },
             )));
         }

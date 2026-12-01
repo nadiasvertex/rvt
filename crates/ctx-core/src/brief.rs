@@ -503,6 +503,9 @@ pub struct Assessment {
     /// the answer has fallen behind. Empty in answers saved before ctx kept it.
     #[serde(default)]
     pub seen: BTreeMap<String, String>,
+    /// Whether the user chose to keep their handoff over this answer, so the panel folds it.
+    #[serde(default)]
+    pub kept: bool,
 }
 
 impl Assessment {
@@ -537,6 +540,22 @@ fn assessment_path(slug: &str) -> std::path::PathBuf {
 
 pub fn load_assessment(slug: &str) -> Option<Assessment> {
     serde_json::from_slice(&std::fs::read(assessment_path(slug)).ok()?).ok()
+}
+
+fn save_assessment(slug: &str, assessment: &Assessment) -> Result<()> {
+    store::write_atomic(
+        &assessment_path(slug),
+        &serde_json::to_vec_pretty(assessment)?,
+    )
+}
+
+/// Marks the project's last answer as one the user read and kept their own handoff over, and
+/// returns it.
+pub fn keep_handoff(slug: &str) -> Result<Assessment> {
+    let mut assessment = load_assessment(slug).context("Claude has not checked this project")?;
+    assessment.kept = true;
+    save_assessment(slug, &assessment)?;
+    Ok(assessment)
 }
 
 /// How recently an item must have been fetched for `assess` to use the cached state as is.
@@ -611,10 +630,7 @@ pub fn assess(cfg: &Config, slug: &str, check: &dyn Fn(Check)) -> Result<Assessm
     if assessment.next.is_empty() && assessment.status.is_empty() {
         anyhow::bail!("Claude gave no answer");
     }
-    store::write_atomic(
-        &assessment_path(slug),
-        &serde_json::to_vec_pretty(&assessment)?,
-    )?;
+    save_assessment(slug, &assessment)?;
     Ok(assessment)
 }
 
@@ -686,6 +702,7 @@ fn read_assessment(
         },
         wait: checked_wait(project, &field("wait")),
         seen: BTreeMap::new(),
+        kept: false,
     }
 }
 
@@ -875,5 +892,28 @@ mod tests {
         let prompt = assess_prompt(&project, "", "", "", "", Utc::now());
         assert!(prompt.contains("Written wait: "));
         assert!(!prompt.contains("Written wait: none"));
+    }
+
+    #[test]
+    fn keeping_the_handoff_marks_the_saved_answer_and_survives_a_reload() {
+        let _home = crate::store::testing::TempHome::new("keep-handoff");
+        assert!(keep_handoff("demo").is_err());
+        let a = Assessment {
+            next: "Ask about the retry limit.".into(),
+            ..Assessment::default()
+        };
+        save_assessment("demo", &a).unwrap();
+        assert!(!load_assessment("demo").unwrap().kept);
+        assert!(keep_handoff("demo").unwrap().kept);
+        let reloaded = load_assessment("demo").unwrap();
+        assert!(reloaded.kept);
+        assert_eq!(reloaded.next, a.next);
+    }
+
+    #[test]
+    fn an_answer_saved_before_ctx_kept_the_flag_is_not_kept() {
+        let old = r#"{"time":"2026-11-01T00:00:00Z","status":"","waiting_on":"","next":"x",
+            "handoff_current":true,"handoff_note":"","wait":null}"#;
+        assert!(!serde_json::from_str::<Assessment>(old).unwrap().kept);
     }
 }

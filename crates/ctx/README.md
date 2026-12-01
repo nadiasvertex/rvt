@@ -81,9 +81,11 @@ those states with the handoff, the recent journal, the newest notes and the runn
 sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel
 shows where the work stands, what it waits on, what you are doing, the next step, and whether the
 handoff you wrote still matches. Update the handoff takes Claude's Doing and Next together. You can
-also wait on what Claude suggests, or clear a wait that no longer applies. The answer is kept until you check again. When one of the items
-changes state after the check, or an item is added, the panel names the change and dims the
-answer until you check again. It uses the `next_model` setting, Sonnet unless you change it.
+also wait on what Claude suggests, or clear a wait that no longer applies, or choose Keep mine to
+leave your handoff as it is. The answer is kept until you check again. Once the handoff matches
+the answer, or you keep yours, the card folds to one line with when Claude checked, and Show
+opens it again. When one of the items changes state after the check, or an item is added, the
+card opens, names the change and dims the answer until you check again. It uses the `next_model` setting, Sonnet unless you change it.
 
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
