@@ -435,6 +435,12 @@ impl Root {
                 root.close_dialog(window, cx);
                 root.send_to_claude(&slug, prompt, window, cx);
             }
+            DialogEvent::Home(note) => {
+                let note = note.clone();
+                root.close_dialog(window, cx);
+                root.select(None, window, cx);
+                root.toast(note, cx);
+            }
         });
         self.dialog = Some((dialog.into(), events));
         self.focus_dialog(window, cx);

@@ -67,7 +67,8 @@ The wait dialog lists what ctx can watch: any activity, CI or a merge on each op
 activity on or the end of each open work item, a Claude session stopping, and a few times. Claude's
 suggestion from What's next? comes first when there is one. The last row takes any text in the
 form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
-be set, and you remove the wait yourself.
+be set, and you remove the wait yourself. Setting a wait returns to the home view, where the
+project now shows under Waiting, and a note names what it waits on.
 
 Mark done… asks first, since it closes the project's tabs and ends what runs in them. In any
 dialog, Escape cancels and ⌘↩ runs the main button, which shows ⌘↩.
@@ -98,6 +99,7 @@ Freezing opens a dialog where Claude drafts Doing, Next and what the project wai
 journal, the items and the project's running Claude sessions. You can change all three, write them
 yourself, or freeze without waiting for the draft, and choose whether to close the project's tabs.
 Choose from a list, beside Waits on, offers the same waits as the wait dialog.
+Freezing returns to the home view, with a note that names the project and what it waits on.
 
 The command palette opens with ⌘K, when you press Shift twice, or from Search in the title bar. It finds
 projects, notes, items and journal entries, and runs the app's actions. Typing `>` limits it to

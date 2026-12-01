@@ -39,6 +39,8 @@ pub enum DialogEvent {
         slug: String,
         prompt: String,
     },
+    /// The dialog finished its work on a project; the window goes home and shows this note.
+    Home(String),
 }
 
 /// The wait condition the user typed, in the form `ctx wait` takes.
@@ -380,23 +382,33 @@ impl WaitDialog {
         self.busy = true;
         let bridge = self.bridge.clone();
         let slug = self.project.slug.clone();
+        let note = condition
+            .as_ref()
+            .map(|c| format!("{} waits on {}.", self.project.name, c.describe()));
         let task = run(cx, move || {
             ops::set_wait(&bridge, &slug, condition)?;
             Ok(None)
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |d, cx| d.finish(result, cx));
+            let _ = this.update(cx, |d, cx| d.finish(result, note, cx));
         })
         .detach();
         cx.notify();
     }
 
-    fn finish(&mut self, result: Result<Option<String>>, cx: &mut Context<Self>) {
+    /// Setting a wait goes home, so the project is seen moving to Waiting; clearing one stays.
+    fn finish(
+        &mut self,
+        result: Result<Option<String>>,
+        note: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = false;
-        match result {
-            Ok(_) => cx.emit(DialogEvent::Close),
-            Err(e) => self.error = Some(format!("{e:#}")),
+        match (result, note) {
+            (Ok(_), Some(note)) => cx.emit(DialogEvent::Home(note)),
+            (Ok(_), None) => cx.emit(DialogEvent::Close),
+            (Err(e), _) => self.error = Some(format!("{e:#}")),
         }
         cx.notify();
     }
@@ -1135,6 +1147,10 @@ impl FreezeDialog {
         let bridge = self.bridge.clone();
         let slug = self.project.slug.clone();
         let close = self.close_tabs;
+        let note = match &condition {
+            Some(c) => format!("Froze {}, waiting on {}.", self.project.name, c.describe()),
+            None => format!("Froze {}.", self.project.name),
+        };
         let task = run(cx, move || {
             ops::freeze(&config, &bridge, &slug, handoff, condition, close)?;
             Ok(None)
@@ -1144,7 +1160,7 @@ impl FreezeDialog {
             let _ = this.update(cx, |d, cx| {
                 d.busy = false;
                 match result {
-                    Ok(_) => cx.emit(DialogEvent::Close),
+                    Ok(_) => cx.emit(DialogEvent::Home(note)),
                     Err(e) => d.error = Some(format!("{e:#}")),
                 }
                 cx.notify();
