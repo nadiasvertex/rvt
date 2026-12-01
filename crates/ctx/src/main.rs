@@ -117,6 +117,14 @@ fn take_value(args: &mut Vec<String>, name: &str) -> Option<String> {
     Some(value)
 }
 
+/// Whether a command's arguments ask for help. What follows `--`, such as the command `ctx run`
+/// starts, is left alone.
+fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "-h" || a == "--help")
+}
+
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
     match args.iter().position(|a| a == name) {
         Some(i) => {
@@ -146,7 +154,7 @@ fn run(mut args: Vec<String>) -> Result<i32> {
     } else {
         Some(args.remove(0))
     };
-    if matches!(command.as_deref(), Some("-h" | "--help" | "help")) {
+    if matches!(command.as_deref(), Some("-h" | "--help" | "help")) || wants_help(&args) {
         println!("{USAGE}");
         return Ok(0);
     }
@@ -358,6 +366,10 @@ fn cmd_wait(mut args: Vec<String>) -> Result<i32> {
         ops::set_wait(&Cli, &slug, None)?;
         println!("{slug} no longer waits");
         return Ok(0);
+    }
+    // A mistyped option would otherwise become a free-text wait.
+    if let Some(option) = args.first().filter(|a| a.starts_with('-')) {
+        bail!("unknown option {option}; ctx --help lists the wait conditions");
     }
     let project = store::load(&slug)?;
     let mut condition = wait::parse_shell(&args, |arg| ops::find_item(&project, arg))
@@ -721,5 +733,19 @@ mod update_tests {
             SKILL.starts_with("---\nname: ctx\ndescription: "),
             "{SKILL}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_help;
+
+    #[test]
+    fn help_after_a_command_shows_the_usage_but_not_after_a_double_dash() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert!(wants_help(&args(&["--help"])));
+        assert!(wants_help(&args(&["activity", "-h"])));
+        assert!(!wants_help(&args(&["activity", "pr:4711"])));
+        assert!(!wants_help(&args(&["--", "cargo", "--help"])));
     }
 }

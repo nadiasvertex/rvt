@@ -688,9 +688,14 @@ pub fn suggestions(
     found
 }
 
-/// Finds a project item by its label, key, or the number in it, and returns its key and
+/// Finds a project item by any form `ctx link` takes without a repository, such as `pr:123` or
+/// its URL, or by its label, key, or the number in it, and returns its key and
 /// label.
 pub fn find_item(project: &Project, arg: &str) -> Option<(String, String)> {
+    let named = crate::item::parse_ref(arg).map(|r| r.key());
+    if let Some(r) = project.refs().find(|r| Some(r.key()) == named) {
+        return Some((r.key(), r.label()));
+    }
     let arg = arg.trim().to_lowercase();
     let digits: String = arg.chars().filter(|c| c.is_ascii_digit()).collect();
     project
@@ -794,6 +799,41 @@ mod tests {
             freeze_body(&handoff, Some(&watched)),
             "**Doing:** a meeting\n**Waiting on:** an answer from jdoe\n"
         );
+    }
+
+    #[test]
+    fn a_wait_finds_an_item_by_every_form_ctx_link_takes() {
+        let mr = ItemRef::GitlabMr {
+            project: "tools/parser".into(),
+            iid: 78,
+        };
+        let p = project(
+            "p",
+            State::Live,
+            &[pr(192627), ItemRef::WorkItem { id: 729969 }, mr],
+        );
+        let key = |arg: &str| find_item(&p, arg).map(|(key, _)| key);
+        for arg in [
+            "pr:192627",
+            "PR 192627",
+            "ado-pr:192627",
+            "!192627",
+            "192627",
+            "https://dev.azure.com/whqmeps/MEPS/_git/mfn-tools-filebroker/pullrequest/192627",
+        ] {
+            assert_eq!(key(arg).as_deref(), Some("pr-192627"), "{arg}");
+        }
+        for arg in ["wi:729969", "#729969", "work-item:729969"] {
+            assert_eq!(key(arg).as_deref(), Some("wi-729969"), "{arg}");
+        }
+        for arg in [
+            "tools/parser!78",
+            "parser!78",
+            "https://gitlab.example.com/tools/parser/-/merge_requests/78",
+        ] {
+            assert_eq!(key(arg).as_deref(), Some("mr-tools/parser!78"), "{arg}");
+        }
+        assert_eq!(key("pr:4711"), None);
     }
 
     fn project(slug: &str, state: State, items: &[ItemRef]) -> Project {

@@ -163,6 +163,39 @@ pub fn parse(input: &str, ctx: &ParseContext) -> Result<ItemRef> {
     bail!("not a PR, work item, MR, branch, URL or existing path: {input}")
 }
 
+/// Reads an item that names itself fully, with no repository or config to look in: a PR, work
+/// item or MR URL, `pr:123`, `pr 123`, `wi:456`, `#456`, `group/project!78`, or the kind names
+/// in `project.toml`, such as `ado-pr:123` and `work-item:456`.
+pub fn parse_ref(input: &str) -> Option<ItemRef> {
+    let input = input.trim();
+    if let Some(found) = parse_url(input, None) {
+        return (!matches!(found, ItemRef::Url { .. })).then_some(found);
+    }
+    let lower = input.to_lowercase();
+    let id = |prefixes: &[&str]| {
+        prefixes.iter().find_map(|p| {
+            lower
+                .strip_prefix(p)
+                .and_then(|r| r.trim().parse::<u64>().ok())
+        })
+    };
+    if let Some(id) = id(&["ado-pr:", "pr:", "pr "]) {
+        return Some(ItemRef::AdoPr { id });
+    }
+    if let Some(id) = id(&["work-item:", "wi:", "wi ", "#"]) {
+        return Some(ItemRef::WorkItem { id });
+    }
+    let (project, iid) = input.rsplit_once('!')?;
+    let project = project.trim().trim_start_matches("gitlab-mr:");
+    match iid.trim().parse() {
+        Ok(iid) if project.contains('/') => Some(ItemRef::GitlabMr {
+            project: project.to_string(),
+            iid,
+        }),
+        _ => None,
+    }
+}
+
 fn current_gitlab_project(cwd: &Path) -> Result<String> {
     match git::parse_remote(&git::remote_url(cwd)?) {
         git::Remote::GitLab { project, .. } => Ok(project),
