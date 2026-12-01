@@ -15,6 +15,9 @@ chrono.workspace = true
 async-channel = "2.5.0"
 gpui-kit = "=0.11.0"
 libc = "0.2.191"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData"] }
 
 [dev-dependencies]
 serde_json.workspace = true

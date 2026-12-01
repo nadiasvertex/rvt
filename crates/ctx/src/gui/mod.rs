@@ -20,6 +20,9 @@ mod workspace;
 use anyhow::Result;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+use objc2::{AnyThread, MainThreadMarker};
+use objc2_app_kit::{NSApplication, NSImage};
+use objc2_foundation::NSData;
 
 use root::{NewProject, OpenPalette, Root, TogglePanel, ToggleSidebar};
 use workspace::{CloseTab, NewClaude, NewTerminal, NextTab, PreviousTab};
@@ -38,6 +41,7 @@ pub fn run() -> Result<i32> {
     let mut config = Some(config);
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        set_dock_icon();
         // Programs in the terminals and the watcher keep running at full speed while the window
         // is hidden. The Mac may still sleep when idle. The activity lasts until the app quits.
         std::mem::forget(
@@ -92,4 +96,17 @@ pub fn run() -> Result<i32> {
         cx.activate(true);
     });
     Ok(0)
+}
+
+/// Sets the Dock icon when ctx runs as a standalone executable.
+fn set_dock_icon() {
+    let main_thread = MainThreadMarker::new().expect("GPUI starts the app on the main thread");
+    let data = NSData::with_bytes(include_bytes!("../../assets/ctx-gathered-threads.png"));
+    let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        eprintln!("ctx: could not load the embedded Dock icon");
+        return;
+    };
+    let application = NSApplication::sharedApplication(main_thread);
+    // SAFETY: AppKit receives a non-null image on the main thread.
+    unsafe { application.setApplicationIconImage(Some(&icon)) };
 }
