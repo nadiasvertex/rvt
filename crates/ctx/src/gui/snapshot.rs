@@ -13,7 +13,7 @@ use ctx_core::cache::{self, Cache};
 use ctx_core::config::Config;
 use ctx_core::inbox;
 use ctx_core::item::{ItemRef, ItemState};
-use ctx_core::live::{self, LiveSession};
+use ctx_core::live::{self, LiveSession, Status};
 use ctx_core::ops::{self, Since};
 use ctx_core::order::{self, Group};
 use ctx_core::store::{self, ClaudeSession, Note, Project, State};
@@ -111,6 +111,31 @@ impl Snapshot {
     pub fn state(&self, item: &ItemRef) -> Option<&ItemState> {
         self.cache.items.get(&item.key())
     }
+
+    /// Whether Claude works now in one of the project's sessions.
+    pub fn claude_busy(&self, slug: &str) -> bool {
+        self.claude
+            .get(slug)
+            .is_some_and(|c| c.iter().any(|(_, l)| l.status != Status::Idle))
+    }
+
+    /// The projects the home view offers as ready for you: the live ones that wait on nothing
+    /// while Claude works in none of their sessions, then the frozen ones whose wait cleared or
+    /// that wait on nothing. Each part keeps the sidebar order.
+    pub fn ready(&self) -> Vec<&Project> {
+        let groups = self.groups();
+        let members = |g: Group| {
+            groups
+                .iter()
+                .find(|(group, _)| *group == g)
+                .map(|(_, ps)| ps.clone())
+                .unwrap_or_default()
+        };
+        let live = members(Group::Live)
+            .into_iter()
+            .filter(|p| !p.waiting() && !self.claude_busy(&p.slug));
+        live.chain(members(Group::Ready)).collect()
+    }
 }
 
 /// Journal entries from the text of `journal.md`, whose headings start with the local time.
@@ -176,6 +201,87 @@ fn stamp(path: &Path, hasher: &mut DefaultHasher) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
+    use ctx_core::store::Entry;
+    use ctx_core::wait::{Condition, Wait};
+    use std::path::PathBuf;
+
+    fn project(slug: &str, state: State, wait: Option<Wait>) -> Project {
+        Project {
+            name: slug.into(),
+            slug: slug.into(),
+            state,
+            created: Utc::now(),
+            workspace: slug.into(),
+            dir: None,
+            doing: String::new(),
+            next: String::new(),
+            handoff: None,
+            wait,
+            claude_sessions: Vec::new(),
+            dismissed: Vec::new(),
+            layout: Vec::new(),
+            items: Vec::<Entry>::new(),
+        }
+    }
+
+    fn session(status: Status) -> (ClaudeSession, LiveSession) {
+        (
+            ClaudeSession {
+                id: "s".into(),
+                started: Utc::now(),
+                cwd: None,
+                terminal: None,
+                config_dir: None,
+                name: None,
+                frozen: None,
+            },
+            LiveSession {
+                id: "s".into(),
+                pid: 1,
+                status,
+                terminal: None,
+                name: None,
+                file: PathBuf::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn ready_lists_live_projects_free_to_work_on_before_frozen_ones() {
+        let waits = || Some(Wait::new(Condition::Manual { text: "Bob".into() }));
+        let mut cleared = Wait::new(Condition::Manual { text: "Bob".into() });
+        cleared.cleared = Some(ctx_core::wait::Cleared {
+            at: Utc::now(),
+            reason: "Bob answered".into(),
+        });
+        let snapshot = Snapshot {
+            projects: vec![
+                project("frozen-ready", State::Frozen, Some(cleared)),
+                project("live-free", State::Live, None),
+                project("live-waiting", State::Live, waits()),
+                project("live-claude-busy", State::Live, None),
+                project("live-claude-idle", State::Live, None),
+                project("frozen-waiting", State::Frozen, waits()),
+                project("done", State::Done, None),
+            ],
+            order: [
+                "frozen-ready",
+                "live-free",
+                "live-claude-busy",
+                "live-claude-idle",
+            ]
+            .map(String::from)
+            .to_vec(),
+            claude: HashMap::from([
+                ("live-claude-busy".to_string(), vec![session(Status::Busy)]),
+                ("live-claude-idle".to_string(), vec![session(Status::Idle)]),
+            ]),
+            ..Snapshot::default()
+        };
+        let slugs: Vec<&str> = snapshot.ready().iter().map(|p| p.slug.as_str()).collect();
+        assert_eq!(slugs, ["live-free", "live-claude-idle", "frozen-ready"]);
+    }
 
     #[test]
     fn journal_headings_split_into_time_and_text() {

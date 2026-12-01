@@ -14,9 +14,11 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 The sidebar groups the projects as Live, Ready, Waiting and Unfiled. Drag a project to reorder it
 within its group; it keeps its place when it moves to another group. Unfiled folds to one line
 with a count, and clicking it lists the items. With no project selected, the app shows the home
-view: the ready projects with their handoffs, the waiting projects with what they wait on, the
-newest journal entries across projects, and your PRs, MRs and work items that no project holds.
-Clicking a journal entry opens that project's journal, and clicking an item opens it in the
+view: the projects ready for you, the waiting projects with what they wait on, the newest
+journal entries across projects, and your PRs, MRs and work items that no project holds.
+Ready for you lists the live projects that wait on nothing while Claude works in none of
+their tabs, with the line the sidebar shows, and then the frozen projects that are ready, with
+their handoffs. Clicking a journal entry opens that project's journal, and clicking an item opens it in the
 browser. Add to project… on an unfiled item, or + beside it in the sidebar, adds it to a project
 you pick and shows that project. In a project, "Add an unfiled item to the project" in the
 palette does the same from the other side.

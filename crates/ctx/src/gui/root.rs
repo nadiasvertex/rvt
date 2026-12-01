@@ -1394,7 +1394,7 @@ impl Root {
                 .map(|(_, ps)| ps.clone())
                 .unwrap_or_default()
         };
-        let ready = members(Group::Ready);
+        let ready = self.snapshot.ready();
         let waiting = members(Group::Waiting);
         let unfiled = &self.snapshot.unfiled;
         let mut page = div()
@@ -1681,8 +1681,15 @@ impl Root {
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let reason = p.cleared().unwrap_or("ready").to_string();
-        let handoff = p.handoff.as_ref();
+        // A live project's tagline is the one the sidebar shows; a frozen one's says why it is
+        // ready.
+        let live = p.state == State::Live;
+        let (reason, tone) = if live {
+            (text::status(&self.snapshot, p, now), Tone::Good)
+        } else {
+            (p.cleared().unwrap_or("ready").to_string(), Tone::Busy)
+        };
+        let handoff = p.handoff.as_ref().filter(|_| !live);
         let next = p.written_next();
         let doing = Some(p.written_doing()).filter(|d| !d.trim().is_empty());
         let written = doing.is_some() || !next.trim().is_empty();
@@ -1736,7 +1743,7 @@ impl Root {
                         div()
                             .max_w_full()
                             .truncate()
-                            .child(pill(reason, chip(Tone::Busy))),
+                            .child(pill(reason, chip(tone))),
                     ),
             )
             .child(
@@ -1769,17 +1776,29 @@ impl Root {
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(
-                        primary(SharedString::from(format!("thaw-{}", p.slug)), "Thaw").on_click(
-                            cx.listener(move |root, _, window, cx| root.thaw(&thaw, window, cx)),
-                        ),
-                    )
-                    .child(
-                        button(SharedString::from(format!("look-{}", p.slug)), "Look first")
-                            .on_click(cx.listener(move |root, _, window, cx| {
-                                root.select(Some(slug.clone()), window, cx)
-                            })),
-                    ),
+                    .when(live, |d| {
+                        let slug = slug.clone();
+                        d.child(
+                            primary(SharedString::from(format!("open-{}", p.slug)), "Open")
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.select(Some(slug.clone()), window, cx)
+                                })),
+                        )
+                    })
+                    .when(!live, |d| {
+                        d.child(
+                            primary(SharedString::from(format!("thaw-{}", p.slug)), "Thaw")
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.thaw(&thaw, window, cx)
+                                })),
+                        )
+                        .child(
+                            button(SharedString::from(format!("look-{}", p.slug)), "Look first")
+                                .on_click(cx.listener(move |root, _, window, cx| {
+                                    root.select(Some(slug.clone()), window, cx)
+                                })),
+                        )
+                    }),
             )
     }
 

@@ -3,7 +3,6 @@
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ctx_core::changes::Change;
 use ctx_core::item::{ItemRef, ItemState};
-use ctx_core::live::Status;
 use ctx_core::order::Group;
 use ctx_core::store::Project;
 
@@ -109,8 +108,7 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
     match Group::of(project) {
         Group::Live => {
             let claude = snapshot.claude.get(&project.slug);
-            let busy = claude.is_some_and(|c| c.iter().any(|(_, l)| l.status != Status::Idle));
-            if busy {
+            if snapshot.claude_busy(&project.slug) {
                 "Claude working".into()
             } else if claude.is_some_and(|c| !c.is_empty()) {
                 "Claude waiting for you".into()
