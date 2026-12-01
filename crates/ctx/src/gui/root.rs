@@ -22,7 +22,7 @@ use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
     self, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog, Pick,
-    PickDialog, WaitDialog,
+    PickDialog, PromptDialog, WaitDialog,
 };
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
@@ -430,6 +430,11 @@ impl Root {
                     run(root, i, window, cx);
                 }
             }
+            DialogEvent::SendToClaude { slug, prompt } => {
+                let (slug, prompt) = (slug.clone(), prompt.clone());
+                root.close_dialog(window, cx);
+                root.send_to_claude(&slug, prompt, window, cx);
+            }
         });
         self.dialog = Some((dialog.into(), events));
         self.focus_dialog(window, cx);
@@ -730,6 +735,31 @@ impl Root {
         };
         let dialog = cx.new(|cx| HandoffDialog::new(project, window, cx));
         self.show_dialog(dialog, window, cx);
+    }
+
+    /// Shows the prompt that hands the project's next step to Claude, for the user to check.
+    fn ask_claude(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.load(slug, cx) else {
+            return;
+        };
+        let step = project.written_next();
+        let dialog = cx.new(|cx| PromptDialog::new(project, &step, window, cx));
+        self.show_dialog(dialog, window, cx);
+    }
+
+    /// Starts Claude with the prompt in a new tab of the project's workspace.
+    fn send_to_claude(
+        &mut self,
+        slug: &str,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workspace_of(slug, window, cx);
+        if let Some(ws) = self.workspaces.get(slug).cloned() {
+            ws.update(cx, |ws, cx| ws.ask_claude(prompt, window, cx));
+            ws.read(cx).focus_target(cx).focus(window, cx);
+        }
     }
 
     fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2242,6 +2272,23 @@ impl Root {
         }
         if !next.trim().is_empty() {
             fields = fields.child(field("Next", &next));
+            // Claude can only start in a live project's workspace.
+            if p.state == State::Live {
+                let s = p.slug.clone();
+                fields = fields.child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .child(div().w(px(LABEL_WIDTH)).flex_none())
+                        .child(
+                            link("handoff-ask-claude", "Ask Claude to do this…").on_click(
+                                cx.listener(move |root, _, window, cx| {
+                                    root.ask_claude(&s, window, cx)
+                                }),
+                            ),
+                        ),
+                );
+            }
         }
         match &p.wait {
             Some(w) if w.is_waiting() => {

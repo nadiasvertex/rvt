@@ -34,6 +34,11 @@ pub enum DialogEvent {
     Confirmed,
     /// The user picked the option at this index in a `PickDialog`.
     Picked(usize),
+    /// The user sent this prompt to a new Claude session in the project from a `PromptDialog`.
+    SendToClaude {
+        slug: String,
+        prompt: String,
+    },
 }
 
 /// The wait condition the user typed, in the form `ctx wait` takes.
@@ -805,6 +810,81 @@ impl Render for HandoffDialog {
             520.0,
         )
         .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
+    }
+}
+
+/// Shows the prompt that hands a project's next step to Claude, for the user to change before
+/// sending it to a new Claude tab.
+pub struct PromptDialog {
+    project: Project,
+    prompt: Entity<TextareaState>,
+    error: Option<String>,
+}
+
+impl EventEmitter<DialogEvent> for PromptDialog {}
+
+impl PromptDialog {
+    pub fn new(project: Project, step: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let text = ctx_core::prompt::next_step(&project, step);
+        let prompt = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(10, 24)
+                .default_value(text)
+        });
+        prompt.update(cx, |i, cx| i.focus(window, cx));
+        PromptDialog {
+            project,
+            prompt,
+            error: None,
+        }
+    }
+
+    fn send(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.prompt.read(cx).value().trim().to_string();
+        if prompt.is_empty() {
+            self.error = Some("Write a prompt to send.".into());
+            cx.notify();
+            return;
+        }
+        cx.emit(DialogEvent::SendToClaude {
+            slug: self.project.slug.clone(),
+            prompt,
+        });
+    }
+}
+
+impl Render for PromptDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_color(rgb(SECONDARY))
+                    .child("Claude starts in a new tab with this prompt. Change it as you like."),
+            )
+            .child(Textarea::new(&self.prompt));
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("prompt-cancel", "Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            )
+            .child(
+                primary("prompt-send", "Send to Claude")
+                    .child(keys("⌘↩"))
+                    .on_click(cx.listener(|d, _, _, cx| d.send(cx))),
+            );
+        frame(
+            &format!("Ask Claude to take the next step on {}", self.project.name),
+            body,
+            self.error.as_deref(),
+            buttons,
+            680.0,
+        )
+        .on_action(cx.listener(|d, _: &Confirm, _, cx| d.send(cx)))
     }
 }
 

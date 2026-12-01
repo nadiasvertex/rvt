@@ -42,7 +42,8 @@ usage:
   ctx refresh [project]   fetch items now
   ctx reindex             rebuild the search index
   ctx hooks               print the Claude Code hooks that report to ctx
-  ctx skill               print the Claude skill that runs ctx update [--write]
+  ctx skill               print the Claude skill for reading and updating projects
+        [--write]         install it, replacing the ctx-update skill
   ctx summarize <project> ask Claude for a summary of the project's last handoff
   ctx brief <project>     ask Claude for a brief on picking the project back up
 
@@ -654,6 +655,15 @@ fn cmd_skill(cfg: &Config, mut args: Vec<String>) -> Result<i32> {
     }
     store::write_atomic(&path, SKILL.as_bytes())?;
     println!("wrote {}", path.display());
+    let old = cfg.claude.old_skill_dir().join("SKILL.md");
+    let ours =
+        std::fs::read_to_string(&old).is_ok_and(|t| t.starts_with("---\nname: ctx-update\n"));
+    if ours {
+        std::fs::remove_file(&old)
+            .with_context(|| format!("could not remove {}", old.display()))?;
+        let _ = std::fs::remove_dir(cfg.claude.old_skill_dir());
+        println!("removed the old ctx-update skill at {}", old.display());
+    }
     Ok(0)
 }
 
@@ -706,9 +716,9 @@ mod update_tests {
     }
 
     #[test]
-    fn the_skill_names_itself_ctx_update() {
+    fn the_skill_names_itself_ctx() {
         assert!(
-            SKILL.starts_with("---\nname: ctx-update\ndescription: "),
+            SKILL.starts_with("---\nname: ctx\ndescription: "),
             "{SKILL}"
         );
     }

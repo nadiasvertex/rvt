@@ -186,15 +186,22 @@ impl ClaudeConfig {
         optional_path(&self.config_dir)
     }
 
-    /// Where `ctx skill --write` installs the ctx-update skill: under the configured Claude
-    /// config directory, or the one Claude itself uses when none is configured.
+    /// Where `ctx skill --write` installs the ctx skill: under the configured Claude config
+    /// directory, or the one Claude itself uses when none is configured.
     pub fn skill_path(&self) -> PathBuf {
+        self.skills_dir().join("ctx").join("SKILL.md")
+    }
+
+    /// Where ctx before 0.6 installed its skill, under the name `ctx-update`.
+    pub fn old_skill_dir(&self) -> PathBuf {
+        self.skills_dir().join("ctx-update")
+    }
+
+    fn skills_dir(&self) -> PathBuf {
         self.config_path()
             .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".claude"))
             .join("skills")
-            .join("ctx-update")
-            .join("SKILL.md")
     }
 }
 
@@ -344,7 +351,11 @@ done_states = ["Closed"]
         .unwrap();
         assert_eq!(
             cfg.claude.skill_path(),
-            forge::config::expand_home("~/.claude-work/skills/ctx-update/SKILL.md")
+            forge::config::expand_home("~/.claude-work/skills/ctx/SKILL.md")
+        );
+        assert_eq!(
+            cfg.claude.old_skill_dir(),
+            forge::config::expand_home("~/.claude-work/skills/ctx-update")
         );
     }
 }

@@ -229,6 +229,12 @@ impl Workspace {
         self.claude_with(dir, None, window, cx);
     }
 
+    /// Opens a Claude tab in the project directory that starts with `prompt`.
+    pub fn ask_claude(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.dir.clone();
+        self.claude_with(dir, Some(prompt), window, cx);
+    }
+
     /// Opens a Claude tab in `dir`, starting with `prompt` when there is one.
     fn claude_with(
         &mut self,

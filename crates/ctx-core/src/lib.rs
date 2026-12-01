@@ -12,6 +12,7 @@ pub mod live;
 pub mod ops;
 pub mod order;
 pub mod paths;
+pub mod prompt;
 pub mod refresh;
 pub mod respond;
 pub mod search;

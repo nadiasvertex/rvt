@@ -58,6 +58,11 @@ without being frozen, such as when the app quit, are listed too and resume the s
 Edit beside the handoff, or Edit the handoff in the palette, changes what you are doing and the
 next step without freezing the project.
 
+Ask Claude to do this…, under the next step of a live project, shows a prompt that asks Claude
+to take that step. The prompt lists the project's items and files and tells Claude to use the
+`ctx` skill (see Setup) to find out more. You can change it before Send to Claude starts Claude
+with it in a new tab of the project.
+
 The wait dialog lists what ctx can watch: any activity, CI or a merge on each open PR or MR, any
 activity on or the end of each open work item, a Claude session stopping, and a few times. Claude's
 suggestion from What's next? comes first when there is one. The last row takes any text in the
@@ -123,9 +128,10 @@ To let Claude Code sessions clear waits, merge the output of `ctx hooks` into th
 `settings.json` of each Claude config directory you use, such as `~/.claude/settings.json`. The
 hooks do nothing outside a terminal of the ctx app.
 
-To have Claude record its finished work in project journals, run `ctx skill --write`. It installs
-the `ctx-update` skill under the Claude config directory set by `config_dir` in the `[claude]`
-section, or under `~/.claude` when that is empty.
+To let Claude read your projects and record its finished work in their journals, run
+`ctx skill --write`. It installs the `ctx` skill under the Claude config directory set by
+`config_dir` in the `[claude]` section, or under `~/.claude` when that is empty. It removes the
+`ctx-update` skill that earlier versions installed.
 
 ## Commands
 
@@ -185,7 +191,7 @@ end of each turn, and skips a branch the project already holds and a detached HE
 
 ### Updates from Claude
 
-`ctx update` adds a summary of finished work to a project's journal. With the `ctx-update` skill
+`ctx update` adds a summary of finished work to a project's journal. With the `ctx` skill
 installed, Claude runs it at the end of work on a PR, MR, work item or branch, and the journal
 entry is headed `Claude:` and the items' labels.
 
