@@ -24,7 +24,7 @@ usage:
   ctx reopen <project>    make a done project live again
   ctx list                projects and their state
   ctx wait <condition>    set a wait condition; --clear removes it
-        claude | cmd [label] | review <item> | closed <item> | ci <item>
+        claude | cmd [label] | activity <item> | closed <item> | ci <item>
         state <item> <state> | until <30m|2h|3d|thu|2026-11-20> | <free text>
   ctx note [title]        write a note in $EDITOR
   ctx clip                save the clipboard (or stdin) as a note

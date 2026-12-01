@@ -364,7 +364,7 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
          Using only the facts below, write what they were doing, in one or two plain sentences, \
          and the next step, in one sentence. If the project is clearly waiting on something, \
          suggest a wait condition in one of these forms, using an item label from the list: \
-         `review <item>`, `closed <item>`, `ci <item>`, `state <item> <state>`, `until <30m, 2h, \
+         `activity <item>` (any comment, vote or change of state), `closed <item>`, `ci <item>`, `state <item> <state>`, `until <30m, 2h, \
          3d, a weekday or YYYY-MM-DD>`, or a short free-text description. Otherwise leave wait \
          empty. Do not invent details.\n\n{}\nRecent journal:\n{}\n{}",
         context(&project, None),
@@ -654,7 +654,7 @@ fn assess_prompt(
          - handoff_note: when handoff_current is false, what changed, in one sentence; \
          otherwise an empty string.\n\
          - wait: if the project waits on something, a wait condition in one of these forms, \
-         using an item label from the list: `review <item>`, `closed <item>`, `ci <item>`, \
+         using an item label from the list: `activity <item>` (any comment, vote or change of state), `closed <item>`, `ci <item>`, \
          `state <item> <state>`, `until <30m, 2h, 3d, a weekday or YYYY-MM-DD>`, or a short \
          free-text description. Otherwise an empty string.\n\n\
          Use only the facts below and do not invent details. If they do not say, say so.\n\n\

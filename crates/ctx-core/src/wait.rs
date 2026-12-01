@@ -11,10 +11,11 @@ use crate::item::{Ci, ItemState};
 pub enum Condition {
     /// Free text with no check, such as "answer from jdoe".
     Manual { text: String },
-    /// A reviewer responds to a PR or MR in any way: approves it, votes for changes, comments,
-    /// or closes it. `after` and `status` are the comment count and status when the wait was set.
-    /// Waits saved as `approved` by older versions have neither, so any comment dated after the
-    /// wait, and any vote for changes, clears them.
+    /// Any activity on an item. On a PR or MR that is an approval, a vote for changes, a comment
+    /// or a close; on a work item, a comment, a change of state or a close. `after` and `status`
+    /// are the comment count and status when the wait was set. Waits saved as `approved` by older
+    /// versions have neither, so any comment dated after the wait, and any vote for changes,
+    /// clears them.
     #[serde(alias = "approved")]
     Review {
         item: String,
@@ -28,7 +29,8 @@ pub enum Condition {
     Closed { item: String, label: String },
     /// CI on a PR or MR passes or fails after the wait was set.
     CiDone { item: String, label: String },
-    /// Someone comments on an item.
+    /// Someone comments on an item. The wait dialog and `ctx wait` now set `Review` instead,
+    /// which also counts a change of state; this kind remains for waits saved before.
     Comment {
         item: String,
         label: String,
@@ -71,11 +73,11 @@ impl Condition {
         }
     }
 
-    /// A short description for the home screen, such as `Claude` or `review on !1422`.
+    /// A short description for the home screen, such as `Claude` or `activity on !1422`.
     pub fn describe(&self) -> String {
         match self {
             Condition::Manual { text } => text.clone(),
-            Condition::Review { label, .. } => format!("review on {label}"),
+            Condition::Review { label, .. } => format!("activity on {label}"),
             Condition::Closed { label, .. } => format!("{label} to close"),
             Condition::CiDone { label, .. } => format!("CI on {label}"),
             Condition::Comment { label, .. } => format!("comment on {label}"),
@@ -214,6 +216,8 @@ pub fn check(
                     Some(c) => format!("{} commented on {label}", c.author),
                     None => format!("new comment on {label}"),
                 })
+            } else if voted && status.is_some() && !is_review(item) {
+                Some(format!("{label} is now {}", s.status))
             } else {
                 None
             }
@@ -268,9 +272,9 @@ pub fn check(
 }
 
 /// Parses the shell form of a wait condition, as `ctx wait` takes it: `claude`, `cmd`,
-/// `review <item>`, `closed <item>`, `ci <item>`, `state <item> <state>`, `until <date or
-/// duration>`, or any other text as a manual wait. `approved`, `comment` and `reply` are other
-/// names for `review`, which on a work item waits for a comment.
+/// `activity <item>`, `closed <item>`, `ci <item>`, `state <item> <state>`, `until <date or
+/// duration>`, or any other text as a manual wait. `review`, `approved`, `comment` and `reply`
+/// are other names for `activity`.
 pub fn parse_shell(
     args: &[String],
     resolve: impl Fn(&str) -> Option<(String, String)>,
@@ -286,22 +290,12 @@ pub fn parse_shell(
         Some("cmd" | "command") => Ok(Condition::Command {
             label: words[1..].join(" "),
         }),
-        Some("review" | "approved" | "approval" | "comment" | "reply") => {
-            item(1).map(|(item, label)| {
-                if is_review(&item) {
-                    Condition::Review {
-                        item,
-                        label,
-                        after: None,
-                        status: None,
-                    }
-                } else {
-                    Condition::Comment {
-                        item,
-                        label,
-                        after: 0,
-                    }
-                }
+        Some("activity" | "review" | "approved" | "approval" | "comment" | "reply") => {
+            item(1).map(|(item, label)| Condition::Review {
+                item,
+                label,
+                after: None,
+                status: None,
             })
         }
         Some("closed" | "merged" | "done") => {
@@ -589,6 +583,68 @@ mod tests {
     }
 
     #[test]
+    fn an_activity_wait_on_a_work_item_clears_on_a_comment_or_a_change_of_state() {
+        let set = Utc::now();
+        let later = set + Duration::minutes(5);
+        let activity = |status: &str| {
+            wait(
+                Condition::Review {
+                    item: "wi-5".into(),
+                    label: "#5".into(),
+                    after: Some(2),
+                    status: Some(status.into()),
+                },
+                set,
+            )
+        };
+        let reason = |w: &Wait, s: &ItemState| {
+            check(
+                w,
+                &BTreeMap::from([("wi-5".to_string(), s.clone())]),
+                &[],
+                later,
+            )
+        };
+        let quiet = state(later);
+        assert_eq!(reason(&activity("Active"), &quiet), None);
+
+        let mut resolved = quiet.clone();
+        resolved.status = "Resolved".into();
+        assert_eq!(
+            reason(&activity("Active"), &resolved).as_deref(),
+            Some("#5 is now Resolved")
+        );
+
+        let mut commented = quiet.clone();
+        commented.comments = 3;
+        assert_eq!(
+            reason(&activity("Active"), &commented).as_deref(),
+            Some("new comment on #5")
+        );
+
+        let older = wait(
+            Condition::Review {
+                item: "wi-5".into(),
+                label: "#5".into(),
+                after: None,
+                status: None,
+            },
+            set,
+        );
+        assert_eq!(reason(&older, &quiet), None, "a wait with no status saved");
+    }
+
+    #[test]
+    fn a_pr_status_change_alone_does_not_count_as_activity() {
+        let set = Utc::now();
+        let later = set + Duration::minutes(5);
+        let mut s = state(later);
+        s.status = "CI failing".into();
+        let items = BTreeMap::from([("pr-1".to_string(), s)]);
+        assert_eq!(check(&review(2, "Active", set), &items, &[], later), None);
+    }
+
+    #[test]
     fn starting_now_takes_the_comment_count_and_status_of_the_item() {
         let mut s = state(Utc::now());
         s.comments = 4;
@@ -806,7 +862,7 @@ mod tests {
             })
         );
         assert!(parse_shell(&words("ci !2"), resolve).is_err());
-        for word in ["review", "approved", "comment"] {
+        for word in ["activity", "review", "approved", "comment"] {
             assert_eq!(
                 parse_shell(&words(&format!("{word} !1")), resolve),
                 Ok(Condition::Review {
@@ -820,10 +876,11 @@ mod tests {
         }
         assert_eq!(
             parse_shell(&words("comment #5"), work_item),
-            Ok(Condition::Comment {
+            Ok(Condition::Review {
                 item: "wi-5".into(),
                 label: "#5".into(),
-                after: 0,
+                after: None,
+                status: None,
             })
         );
         assert_eq!(

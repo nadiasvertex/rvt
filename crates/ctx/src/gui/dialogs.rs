@@ -142,11 +142,11 @@ pub struct Choice {
     pub detail: String,
 }
 
-/// A wait condition in words for the wait dialog's list, such as `A review on PR 4711`.
+/// A wait condition in words for the wait dialog's list, such as `Any activity on PR 4711`.
 pub fn choice_title(condition: &Condition) -> String {
     match condition {
         Condition::Manual { text } => text.clone(),
-        Condition::Review { label, .. } => format!("A review on {label}"),
+        Condition::Review { label, .. } => format!("Any activity on {label}"),
         Condition::Closed { item, label } if item.starts_with("wi-") => {
             format!("{label} to be done or closed")
         }
@@ -201,10 +201,11 @@ pub fn wait_choices(
                 Condition::Closed { item: key, label },
             ],
             ItemRef::WorkItem { .. } => vec![
-                Condition::Comment {
+                Condition::Review {
                     item: key.clone(),
                     label: label.clone(),
-                    after: 0,
+                    after: None,
+                    status: None,
                 },
                 Condition::Closed { item: key, label },
             ],
@@ -1356,9 +1357,9 @@ mod tests {
             &titles[..6],
             [
                 "CI to finish on PR 4711",
-                "A review on PR 4711",
+                "Any activity on PR 4711",
                 "PR 4711 to merge or close",
-                "A comment on #99",
+                "Any activity on #99",
                 "#99 to be done or closed",
                 "Claude to stop or ask for input",
             ]

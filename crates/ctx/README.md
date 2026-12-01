@@ -58,8 +58,8 @@ without being frozen, such as when the app quit, are listed too and resume the s
 Edit beside the handoff, or Edit the handoff in the palette, changes what you are doing and the
 next step without freezing the project.
 
-The wait dialog lists what ctx can watch: a review, CI or a merge on each open PR or MR, a comment
-on or the end of each open work item, a Claude session stopping, and a few times. Claude's
+The wait dialog lists what ctx can watch: any activity, CI or a merge on each open PR or MR, any
+activity on or the end of each open work item, a Claude session stopping, and a few times. Claude's
 suggestion from What's next? comes first when there is one. The last row takes any text in the
 form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
 be set, and you remove the wait yourself.
@@ -151,9 +151,10 @@ A wait condition says what a project waits on. It can be:
 
 - Claude finishing or asking for input, in any terminal of the project or only in this one
 - a `ctx run` command exiting
-- a review on a PR or MR: an approval, a vote for changes, or a comment, whichever comes first
+- any activity on a PR, MR or work item, whichever comes first: on a PR or MR an approval, a vote
+  for changes, a comment or a close; on a work item a comment, a change of state or a close
+  (`ctx wait activity <item>`)
 - a PR or MR merged or closed, or its CI finishing
-- a new comment on a work item
 - a work item reaching a state
 - a date passing
 - free text that ctx shows but cannot check
