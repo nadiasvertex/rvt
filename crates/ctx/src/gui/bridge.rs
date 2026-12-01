@@ -195,6 +195,7 @@ mod tests {
             created: chrono::Utc::now(),
             workspace: format!("ws-{slug}"),
             dir: None,
+            doing: String::new(),
             next: String::new(),
             handoff: None,
             wait: None,

@@ -1,5 +1,5 @@
-//! The dialogs for actions that need input: setting a wait, making a project, freezing one and
-//! picking from a list.
+//! The dialogs for actions that need input: setting a wait, making a project, freezing one,
+//! editing its handoff and picking from a list.
 //! Each runs its ctx operation on a background thread and closes when it succeeds.
 
 use std::collections::BTreeMap;
@@ -709,6 +709,104 @@ impl Render for NewProjectDialog {
     }
 }
 
+/// Edits what the user is doing and the next step, without freezing the project.
+pub struct HandoffDialog {
+    project: Project,
+    doing: Entity<TextareaState>,
+    next: Entity<TextareaState>,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl EventEmitter<DialogEvent> for HandoffDialog {}
+
+impl HandoffDialog {
+    pub fn new(project: Project, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut field = |value: String, placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .auto_grow(2, 6)
+                    .placeholder(placeholder)
+                    .default_value(value)
+            })
+        };
+        let doing = field(project.written_doing(), "What you are doing", cx);
+        let next = field(project.written_next(), "The next step", cx);
+        doing.update(cx, |i, cx| i.focus(window, cx));
+        HandoffDialog {
+            project,
+            doing,
+            next,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let slug = self.project.slug.clone();
+        let doing = self.doing.read(cx).value().to_string();
+        let next = self.next.read(cx).value().to_string();
+        self.busy = true;
+        self.error = None;
+        let task = run(cx, move || {
+            ops::set_handoff(&slug, &doing, &next)?;
+            Ok(None)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |d, cx| {
+                d.busy = false;
+                match result {
+                    Ok(_) => cx.emit(DialogEvent::Close),
+                    Err(e) => d.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl Render for HandoffDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(label("Doing"))
+            .child(Textarea::new(&self.doing))
+            .child(label("Next"))
+            .child(Textarea::new(&self.next))
+            .child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(MUTED))
+                    .child("To change what the project waits on, use Wait…"),
+            );
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("handoff-cancel", "Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            )
+            .child(
+                primary("handoff-save", if self.busy { "Saving…" } else { "Save" })
+                    .child(keys("⌘↩"))
+                    .on_click(cx.listener(|d, _, _, cx| d.save(cx))),
+            );
+        frame(
+            &format!("Handoff for {}", self.project.name),
+            body,
+            self.error.as_deref(),
+            buttons,
+            520.0,
+        )
+        .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
+    }
+}
+
 /// Where the freeze dialog's draft stands.
 #[derive(Clone, PartialEq)]
 enum DraftState {
@@ -1189,6 +1287,7 @@ mod tests {
             created: chrono::Utc::now(),
             workspace: "p".into(),
             dir: None,
+            doing: String::new(),
             next: String::new(),
             handoff: None,
             wait: None,
@@ -1227,6 +1326,7 @@ mod tests {
             created: chrono::Utc::now(),
             workspace: "p".into(),
             dir: None,
+            doing: String::new(),
             next: String::new(),
             handoff: None,
             wait: None,

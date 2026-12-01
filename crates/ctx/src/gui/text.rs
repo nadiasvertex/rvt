@@ -120,7 +120,7 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
                     .iter()
                     .filter(|e| snapshot.state(&e.item).is_none_or(|s| s.open))
                     .count();
-                first_change.unwrap_or_else(|| quiet_status(&written_next(project), open_items))
+                first_change.unwrap_or_else(|| quiet_status(&project.written_next(), open_items))
             }
         }
         _ => first_change.unwrap_or_else(|| match &project.handoff {
@@ -144,18 +144,6 @@ fn quiet_status(next: &str, open_items: usize) -> String {
             0 => "no open items".into(),
             n => count(n, "open item", "open items"),
         },
-    }
-}
-
-/// The next step the user wrote: the project's own, or the handoff's when it has none.
-pub fn written_next(p: &Project) -> String {
-    if p.next.trim().is_empty() {
-        p.handoff
-            .as_ref()
-            .map(|h| h.next.clone())
-            .unwrap_or_default()
-    } else {
-        p.next.clone()
     }
 }
 

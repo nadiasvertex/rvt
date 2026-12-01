@@ -177,6 +177,7 @@ pub fn freeze(
     store::append_journal(slug, "frozen", &body)?;
     let project = store::update(slug, |p| {
         p.state = State::Frozen;
+        p.doing = handoff.doing.clone();
         p.next = handoff.next.clone();
         p.handoff = Some(handoff);
         p.wait = wait;
@@ -475,8 +476,19 @@ pub fn dismiss(slug: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn set_next(slug: &str, next: &str) -> Result<()> {
-    store::update(slug, |p| p.next = next.trim().to_string())?;
+/// Rewrites what the user is doing and the next step. The last handoff takes the same text, so
+/// a field cleared here stays clear rather than showing the handoff's text again.
+pub fn set_handoff(slug: &str, doing: &str, next: &str) -> Result<()> {
+    let (doing, next) = (doing.trim().to_string(), next.trim().to_string());
+    store::update(slug, |p| {
+        if let Some(h) = p.handoff.as_mut() {
+            h.doing = doing.clone();
+            h.next = next.clone();
+        }
+        p.doing = doing;
+        p.next = next;
+    })?;
+    store::commit(&format!("Edit the handoff of {slug}"));
     reindex_project(slug);
     Ok(())
 }
@@ -792,6 +804,7 @@ mod tests {
             created: Utc::now(),
             workspace: slug.into(),
             dir: None,
+            doing: String::new(),
             next: String::new(),
             handoff: None,
             wait: None,
@@ -994,6 +1007,31 @@ mod tests {
         assert_eq!(track_worktree(&done, &tree).unwrap(), None);
         assert_eq!(store::load(&done).unwrap().refs().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_edited_handoff_replaces_the_frozen_one_and_can_be_cleared() {
+        let _home = TempHome::new("set-handoff");
+        let slug = store::create("Tables", None).unwrap().slug;
+        store::update(&slug, |p| {
+            p.handoff = Some(Handoff {
+                time: Utc::now(),
+                doing: "table tests".into(),
+                next: "write the round-trip test".into(),
+                waiting: String::new(),
+            });
+        })
+        .unwrap();
+        // A project frozen before ctx kept Doing on the project shows the handoff's.
+        let p = store::load(&slug).unwrap();
+        assert_eq!(p.written_doing(), "table tests");
+        assert_eq!(p.written_next(), "write the round-trip test");
+
+        set_handoff(&slug, " merging PR 4711 ", "").unwrap();
+        let p = store::load(&slug).unwrap();
+        assert_eq!(p.written_doing(), "merging PR 4711");
+        assert_eq!(p.written_next(), "");
+        assert_eq!(p.handoff.unwrap().doing, "merging PR 4711");
     }
 
     #[test]

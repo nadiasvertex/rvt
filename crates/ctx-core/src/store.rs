@@ -154,6 +154,9 @@ pub struct Project {
     /// Where new terminals in the project start.
     #[serde(default)]
     pub dir: Option<PathBuf>,
+    /// What the user is in the middle of, kept between handoffs.
+    #[serde(default)]
+    pub doing: String,
     /// The next step, kept between handoffs.
     #[serde(default)]
     pub next: String,
@@ -179,6 +182,25 @@ impl Project {
 
     pub fn has(&self, item: &ItemRef) -> bool {
         self.refs().any(|r| r.key() == item.key())
+    }
+
+    /// What the user wrote they are doing: the project's own, or the handoff's for a project
+    /// frozen before ctx kept it on the project.
+    pub fn written_doing(&self) -> String {
+        Self::or_handoff(&self.doing, self.handoff.as_ref().map(|h| &h.doing))
+    }
+
+    /// The next step the user wrote: the project's own, or the handoff's when it has none.
+    pub fn written_next(&self) -> String {
+        Self::or_handoff(&self.next, self.handoff.as_ref().map(|h| &h.next))
+    }
+
+    fn or_handoff(own: &str, handoff: Option<&String>) -> String {
+        if own.trim().is_empty() {
+            handoff.cloned().unwrap_or_default()
+        } else {
+            own.to_string()
+        }
     }
 
     pub fn waiting(&self) -> bool {
@@ -353,6 +375,7 @@ pub fn create(name: &str, dir: Option<PathBuf>) -> Result<Project> {
         created: Utc::now(),
         workspace: slug.clone(),
         dir,
+        doing: String::new(),
         next: String::new(),
         handoff: None,
         wait: None,
@@ -847,6 +870,7 @@ mod tests {
             created: Utc::now(),
             workspace: slugify(name),
             dir: None,
+            doing: String::new(),
             next: String::new(),
             handoff: None,
             wait: None,

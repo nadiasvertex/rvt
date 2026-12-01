@@ -70,6 +70,7 @@ pub enum Action {
     ToggleSidebar,
     ShowJournal,
     WhatsNext,
+    EditHandoff,
     AddItem,
 }
 
@@ -90,6 +91,7 @@ impl Action {
             Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
             Action::WhatsNext => "What's next?",
+            Action::EditHandoff => "Edit the handoff",
             Action::AddItem => "Add an unfiled item to the project",
         }
     }
@@ -126,6 +128,7 @@ pub fn actions(query: &str, state: Option<State>) -> Vec<Action> {
             Action::TogglePanel,
             Action::ShowJournal,
             Action::WhatsNext,
+            Action::EditHandoff,
             Action::AddItem,
         ]);
     }

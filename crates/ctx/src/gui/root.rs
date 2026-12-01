@@ -21,7 +21,8 @@ use gpui_kit::*;
 use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
-    self, ConfirmDialog, DialogEvent, FreezeDialog, NewProjectDialog, Pick, PickDialog, WaitDialog,
+    self, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog, Pick,
+    PickDialog, WaitDialog,
 };
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
@@ -625,6 +626,7 @@ impl Root {
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
             (Action::Done, Some(s)) => self.done(&s, window, cx),
             (Action::AddItem, Some(s)) => self.add_unfiled(s, window, cx),
+            (Action::EditHandoff, Some(s)) => self.edit_handoff(&s, window, cx),
             (Action::ShowJournal, Some(_)) => {
                 self.journal_open = true;
                 if !self.panel_open {
@@ -719,6 +721,14 @@ impl Root {
         let bridge = self.bridge.clone();
         let choices = self.wait_choices(&project);
         let dialog = cx.new(|cx| WaitDialog::new(project, choices, bridge, window, cx));
+        self.show_dialog(dialog, window, cx);
+    }
+
+    fn edit_handoff(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.load(slug, cx) else {
+            return;
+        };
+        let dialog = cx.new(|cx| HandoffDialog::new(project, window, cx));
         self.show_dialog(dialog, window, cx);
     }
 
@@ -1637,10 +1647,8 @@ impl Root {
     ) -> impl IntoElement {
         let reason = p.cleared().unwrap_or("ready").to_string();
         let handoff = p.handoff.as_ref();
-        let next = text::written_next(p);
-        let doing = handoff
-            .map(|h| h.doing.clone())
-            .filter(|d| !d.trim().is_empty());
+        let next = p.written_next();
+        let doing = Some(p.written_doing()).filter(|d| !d.trim().is_empty());
         let written = doing.is_some() || !next.trim().is_empty();
         let changes = self
             .snapshot
@@ -1907,16 +1915,36 @@ impl Root {
             .flex_col()
             .gap(px(6.0))
             .when(behind, |d| d.opacity(0.6));
-        let written_next = text::written_next(p);
+        let written_doing = p.written_doing();
+        let written_next = p.written_next();
+        // An answer saved before ctx asked about Doing has none, and says nothing about it.
+        let doing_differs = !a.doing.is_empty() && !same(&a.doing, &written_doing);
         let written_wait = p
             .wait
             .as_ref()
             .filter(|w| w.is_waiting())
             .map(|w| w.condition.describe())
             .unwrap_or_default();
-        if a.handoff_current {
+        // What the user wrote beside what Claude finds, for the rows that differ.
+        let mut rows = Vec::new();
+        if doing_differs {
+            rows.push(("Doing", written_doing.clone(), a.doing.clone()));
+        }
+        rows.push(("Next", written_next.clone(), a.next.clone()));
+        rows.push(("Waiting on", written_wait.clone(), a.waiting_on.clone()));
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|(_, wrote, says)| !same(wrote, says))
+            .collect();
+        // Once the user takes Claude's Doing, Next and wait, the handoff matches, whatever the
+        // check found. An answer without Doing cannot tell, since its note may be about Doing.
+        let settled = !a.doing.is_empty() && rows.is_empty();
+        if a.handoff_current || settled {
             if !a.waiting_on.is_empty() {
                 fields = fields.child(field("Waiting on", &a.waiting_on));
+            }
+            if doing_differs {
+                fields = fields.child(field("Doing", &a.doing));
             }
             if same(&a.next, &written_next) {
                 fields = fields.child(muted_field("Next", "Same as your handoff, below."));
@@ -1924,19 +1952,12 @@ impl Root {
                 fields = fields.child(field("Next", &a.next));
             }
         } else {
-            // What the user wrote beside what Claude finds, for the rows that differ.
             fields = fields.child(
                 div()
                     .text_color(rgb(WAIT))
                     .child("Your handoff no longer matches."),
             );
-            let mut rows = vec![("Next", written_next.clone(), a.next.clone())];
-            rows.push(("Waiting on", written_wait.clone(), a.waiting_on.clone()));
-            let rows: Vec<_> = rows
-                .into_iter()
-                .filter(|(_, wrote, says)| !same(wrote, says))
-                .collect();
-            // When the next step and wait both match, only Claude's note says what differs.
+            // When every row matches, only Claude's note says what differs.
             if !rows.is_empty() {
                 fields = fields.child(compare(rows));
             }
@@ -1954,14 +1975,29 @@ impl Root {
         }
         card = card.child(fields);
         let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(SIZE_SM));
-        if !a.next.is_empty() && a.next != p.next {
-            let (s, next) = (p.slug.clone(), a.next.clone());
-            buttons = buttons.child(button("next-use", "Use as next step").on_click(cx.listener(
-                move |root, _, _, cx| {
-                    let (s, next) = (s.clone(), next.clone());
-                    root.run_op("set the next step", cx, move |_| ops::set_next(&s, &next));
-                },
-            )));
+        let next_differs = !a.next.is_empty() && !same(&a.next, &written_next);
+        if doing_differs || next_differs {
+            // Takes Claude's Doing and Next together, keeping what the user wrote where Claude
+            // says nothing.
+            let s = p.slug.clone();
+            let doing = if a.doing.is_empty() {
+                written_doing.clone()
+            } else {
+                a.doing.clone()
+            };
+            let next = if a.next.is_empty() {
+                written_next.clone()
+            } else {
+                a.next.clone()
+            };
+            buttons = buttons.child(button("next-use", "Update the handoff").on_click(
+                cx.listener(move |root, _, _, cx| {
+                    let (s, doing, next) = (s.clone(), doing.clone(), next.clone());
+                    root.run_op("update the handoff", cx, move |_| {
+                        ops::set_handoff(&s, &doing, &next)
+                    });
+                }),
+            ));
         }
         let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
         if let Some(text) = a.wait.clone().filter(|_| !waiting || !a.handoff_current) {
@@ -2198,10 +2234,9 @@ impl Root {
         }
 
         // Handoff.
-        let handoff = p.handoff.as_ref();
-        let next = text::written_next(p);
+        let next = p.written_next();
+        let doing = p.written_doing();
         let mut fields = div().flex().flex_col().gap(px(6.0));
-        let doing = handoff.map(|h| h.doing.clone()).unwrap_or_default();
         if !doing.trim().is_empty() {
             fields = fields.child(field("Doing", &doing));
         }
@@ -2228,7 +2263,10 @@ impl Root {
         if doing.trim().is_empty() && next.trim().is_empty() && p.wait.is_none() {
             fields = fields.child(div().text_color(rgb(SECONDARY)).child("No handoff yet."));
         }
-        body = body.child(section("Handoff").child(fields));
+        let s = p.slug.clone();
+        let edit = link("handoff-edit", "Edit")
+            .on_click(cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)));
+        body = body.child(section_with("Handoff", edit).child(fields));
 
         // Since you left.
         if let Some(since) = self
@@ -2743,6 +2781,18 @@ fn section(title: &str) -> Div {
         .flex_col()
         .gap(px(8.0))
         .child(heading(title.to_string()))
+}
+
+/// A section with a control, such as an Edit link, at the right of its heading.
+fn section_with(title: &str, control: impl IntoElement) -> Div {
+    div().flex().flex_col().gap(px(8.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(heading(title.to_string()))
+            .child(control),
+    )
 }
 
 fn field(label: &str, value: &str) -> impl IntoElement + use<> {

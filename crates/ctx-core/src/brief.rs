@@ -62,8 +62,12 @@ fn context(project: &Project, since: Option<DateTime<Utc>>) -> String {
         project.name,
         project.state.label()
     );
-    if !project.next.is_empty() {
-        let _ = writeln!(out, "Next step: {}", project.next);
+    let (doing, next) = (project.written_doing(), project.written_next());
+    if !doing.trim().is_empty() {
+        let _ = writeln!(out, "Doing: {}", doing.trim());
+    }
+    if !next.trim().is_empty() {
+        let _ = writeln!(out, "Next step: {}", next.trim());
     }
     if let Some(h) = &project.handoff {
         let _ = writeln!(
@@ -484,6 +488,9 @@ pub struct Assessment {
     pub status: String,
     /// What or whom the project waits on, or empty when it waits on nothing.
     pub waiting_on: String,
+    /// What the user is in the middle of. Empty in answers saved before ctx asked for it.
+    #[serde(default)]
+    pub doing: String,
     /// The one thing to do next.
     pub next: String,
     /// Whether the written next step and wait still match the facts.
@@ -575,12 +582,15 @@ pub fn assess(cfg: &Config, slug: &str, check: &dyn Fn(Check)) -> Result<Assessm
         "properties": {
             "status": { "type": "string" },
             "waiting_on": { "type": "string" },
+            "doing": { "type": "string" },
             "next": { "type": "string" },
             "handoff_current": { "type": "boolean" },
             "handoff_note": { "type": "string" },
             "wait": { "type": "string" }
         },
-        "required": ["status", "waiting_on", "next", "handoff_current", "handoff_note", "wait"]
+        "required": [
+            "status", "waiting_on", "doing", "next", "handoff_current", "handoff_note", "wait"
+        ]
     });
     check(Check::Thinking);
     let value = ask(
@@ -628,17 +638,19 @@ fn assess_prompt(
         None => "Written wait: none".to_string(),
     };
     format!(
-        "The user is coming back to this project and cannot tell what the next step is. The \
-         next step and wait they wrote down may be out of date. The item states, comments, \
+        "The user is coming back to this project and cannot tell what the next step is. What \
+         they wrote they were doing, the next step and the wait may be out of date. The item states, comments, \
          builds and commits below are current; the handoff and journal are what they wrote \
          earlier. Where the two disagree, trust the current facts.\n\n\
          Answer with:\n\
          - status: where the work stands now, in two or three plain sentences.\n\
          - waiting_on: what or whom the project waits on right now, naming the item and the \
          person when the facts say, or an empty string if it waits on nothing.\n\
+         - doing: what the user is in the middle of now, in one plain sentence.\n\
          - next: the one thing the user should do next, concrete enough to start on, in one \
          sentence.\n\
-         - handoff_current: true if the written next step and wait still match the facts.\n\
+         - handoff_current: true if what they wrote they were doing, the written next step and \
+         the wait still match the facts.\n\
          - handoff_note: when handoff_current is false, what changed, in one sentence; \
          otherwise an empty string.\n\
          - wait: if the project waits on something, a wait condition in one of these forms, \
@@ -664,6 +676,7 @@ fn read_assessment(
         time,
         status: field("status"),
         waiting_on: field("waiting_on"),
+        doing: field("doing"),
         next: field("next"),
         handoff_current,
         handoff_note: if handoff_current {
@@ -760,6 +773,7 @@ mod tests {
             created: Utc::now(),
             workspace: "p".into(),
             dir: None,
+            doing: String::new(),
             next: String::new(),
             handoff: None,
             wait: None,
@@ -795,6 +809,7 @@ mod tests {
         let value = json!({
             "status": " PR 4711 is approved. ",
             "waiting_on": "the build on PR 4711",
+            "doing": " Getting PR 4711 merged. ",
             "next": "Merge PR 4711.",
             "handoff_current": true,
             "handoff_note": "ignored",
@@ -802,6 +817,7 @@ mod tests {
         });
         let a = read_assessment(&project, &value, Utc::now());
         assert_eq!(a.status, "PR 4711 is approved.");
+        assert_eq!(a.doing, "Getting PR 4711 merged.");
         assert_eq!(a.next, "Merge PR 4711.");
         assert!(a.handoff_current && a.handoff_note.is_empty());
         assert_eq!(a.wait.as_deref(), Some("ci 4711"));
