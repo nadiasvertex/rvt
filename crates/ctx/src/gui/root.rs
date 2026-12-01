@@ -715,17 +715,17 @@ impl Root {
 
     /// What the project can wait on, with Claude's suggestion first when there is one.
     fn wait_choices(&self, project: &Project) -> Vec<dialogs::Choice> {
-        let suggested = self
-            .snapshot
-            .assessments
-            .get(&project.slug)
-            .and_then(|a| a.wait.clone());
         dialogs::wait_choices(
             project,
             &self.snapshot.cache.items,
-            suggested.as_deref(),
+            self.suggested_wait(&project.slug),
             Utc::now(),
         )
+    }
+
+    /// The wait Claude suggested when it last checked the project.
+    fn suggested_wait(&self, slug: &str) -> Option<&str> {
+        self.snapshot.assessments.get(slug)?.wait.as_deref()
     }
 
     fn wait(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -734,7 +734,31 @@ impl Root {
         };
         let bridge = self.bridge.clone();
         let choices = self.wait_choices(&project);
-        let dialog = cx.new(|cx| WaitDialog::new(project, choices, bridge, window, cx));
+        let title = format!("Wait in {}", project.name);
+        let dialog = cx.new(|cx| WaitDialog::new(project, title, choices, bridge, window, cx));
+        self.show_dialog(dialog, window, cx);
+    }
+
+    /// Opens the wait dialog with only what ctx can watch on one of the project's items.
+    fn wait_on_item(
+        &mut self,
+        slug: &str,
+        item: &ItemRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.load(slug, cx) else {
+            return;
+        };
+        let bridge = self.bridge.clone();
+        let choices = dialogs::item_wait_choices(
+            &project,
+            item,
+            &self.snapshot.cache.items,
+            self.suggested_wait(slug),
+        );
+        let title = format!("Wait on {} in {}", item.label(), project.name);
+        let dialog = cx.new(|cx| WaitDialog::new(project, title, choices, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
     }
 
@@ -2230,9 +2254,11 @@ impl Root {
     }
 
     /// An item in the panel: its label and title, its state, and when it was added. A PR or MR
-    /// opens its review tab when clicked.
+    /// opens its review tab when clicked. A PR, MR or work item has a Wait button, shown on hover,
+    /// and always while the project waits on the item.
     fn item_row(
         &self,
+        p: &Project,
         entry: &ctx_core::store::Entry,
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
@@ -2256,7 +2282,32 @@ impl Root {
                 meta.insert(0, "conflicts".into());
             }
         }
+        let watchable = matches!(
+            item,
+            ItemRef::AdoPr { .. } | ItemRef::GitlabMr { .. } | ItemRef::WorkItem { .. }
+        );
+        let waited_on = p
+            .wait
+            .as_ref()
+            .filter(|w| w.is_waiting())
+            .is_some_and(|w| w.condition.item() == Some(item.key().as_str()));
+        let wait = watchable.then(|| {
+            let (slug, watched) = (p.slug.clone(), item.clone());
+            small_button(
+                SharedString::from(format!("item-wait-{}", item.key())),
+                if waited_on { "Waiting…" } else { "Wait…" },
+            )
+            .py(px(0.0))
+            .when(!waited_on, |b| {
+                b.invisible().group_hover("item-row", |s| s.visible())
+            })
+            .on_click(cx.listener(move |root, _, window, cx| {
+                cx.stop_propagation();
+                root.wait_on_item(&slug, &watched, window, cx);
+            }))
+        });
         self.item_base(item, cx)
+            .group("item-row")
             .flex_col()
             .gap(px(2.0))
             .py(px(8.0))
@@ -2276,9 +2327,14 @@ impl Root {
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
-                    .child(meta.join(" · ")),
+                    .child(div().min_w(px(0.0)).child(meta.join(" · ")))
+                    .children(wait),
             )
     }
 
@@ -2449,7 +2505,7 @@ impl Root {
             // With nothing open, the finished items are all there is, so they show unfolded.
             let fold = !open.is_empty() && !finished.is_empty();
             for entry in open {
-                items = items.child(self.item_row(entry, now, cx));
+                items = items.child(self.item_row(p, entry, now, cx));
             }
             if fold {
                 let shown = self.closed_items_open;

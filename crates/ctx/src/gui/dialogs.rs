@@ -179,49 +179,13 @@ pub fn wait_choices(
     suggested: Option<&str>,
     now: DateTime<Utc>,
 ) -> Vec<Choice> {
-    let mut choices = Vec::new();
-    if let Some(Ok(Some(condition))) = suggested.map(|s| parse_wait(project, s)) {
-        choices.push(Choice {
-            condition,
-            detail: "Claude suggested this when it last checked the project.".into(),
-        });
-    }
+    let mut choices = suggestion(project, suggested, |_| true);
     for item in project.refs() {
         let state = items.get(&item.key());
         if state.is_some_and(|s| !s.open) {
             continue;
         }
-        let (key, label) = (item.key(), item.label());
-        let detail = state.map(|s| s.title.clone()).unwrap_or_default();
-        let conditions = match item {
-            ItemRef::AdoPr { .. } | ItemRef::GitlabMr { .. } => vec![
-                Condition::Review {
-                    item: key.clone(),
-                    label: label.clone(),
-                    after: None,
-                    status: None,
-                },
-                Condition::CiDone {
-                    item: key.clone(),
-                    label: label.clone(),
-                },
-                Condition::Closed { item: key, label },
-            ],
-            ItemRef::WorkItem { .. } => vec![
-                Condition::Review {
-                    item: key.clone(),
-                    label: label.clone(),
-                    after: None,
-                    status: None,
-                },
-                Condition::Closed { item: key, label },
-            ],
-            _ => Vec::new(),
-        };
-        choices.extend(conditions.into_iter().map(|condition| Choice {
-            condition,
-            detail: detail.clone(),
-        }));
+        choices.extend(item_choices(item, state));
     }
     choices.push(Choice {
         condition: Condition::Claude { terminal: None },
@@ -238,7 +202,71 @@ pub fn wait_choices(
             });
         }
     }
-    // Claude's suggestion may also be one of the item waits; keep only the first.
+    first_of_each(choices)
+}
+
+/// The waits the dialog offers for one item: Claude's suggestion when it watches this item, then
+/// what ctx can watch on it.
+pub fn item_wait_choices(
+    project: &Project,
+    item: &ItemRef,
+    items: &BTreeMap<String, ItemState>,
+    suggested: Option<&str>,
+) -> Vec<Choice> {
+    let key = item.key();
+    let mut choices = suggestion(project, suggested, |c| c.item() == Some(key.as_str()));
+    choices.extend(item_choices(item, items.get(&key)));
+    first_of_each(choices)
+}
+
+/// Claude's suggested wait as a choice, when it parses and `keep` accepts it.
+fn suggestion(
+    project: &Project,
+    suggested: Option<&str>,
+    keep: impl Fn(&Condition) -> bool,
+) -> Vec<Choice> {
+    match suggested.map(|s| parse_wait(project, s)) {
+        Some(Ok(Some(condition))) if keep(&condition) => vec![Choice {
+            condition,
+            detail: "Claude suggested this when it last checked the project.".into(),
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// What ctx can watch on an item: activity, CI on a PR or MR, and the item closing.
+fn item_choices(item: &ItemRef, state: Option<&ItemState>) -> Vec<Choice> {
+    let (key, label) = (item.key(), item.label());
+    let activity = Condition::Review {
+        item: key.clone(),
+        label: label.clone(),
+        after: None,
+        status: None,
+    };
+    let conditions = match item {
+        ItemRef::AdoPr { .. } | ItemRef::GitlabMr { .. } => vec![
+            activity,
+            Condition::CiDone {
+                item: key.clone(),
+                label: label.clone(),
+            },
+            Condition::Closed { item: key, label },
+        ],
+        ItemRef::WorkItem { .. } => vec![activity, Condition::Closed { item: key, label }],
+        _ => Vec::new(),
+    };
+    let detail = state.map(|s| s.title.clone()).unwrap_or_default();
+    conditions
+        .into_iter()
+        .map(|condition| Choice {
+            condition,
+            detail: detail.clone(),
+        })
+        .collect()
+}
+
+/// Claude's suggestion may also be one of the item waits; keep only the first.
+fn first_of_each(mut choices: Vec<Choice>) -> Vec<Choice> {
     let mut seen = std::collections::HashSet::new();
     choices.retain(|c| seen.insert(c.condition.describe()));
     choices
@@ -302,6 +330,7 @@ enum Picked {
 /// Sets or removes the project's wait condition, picked from a list or typed.
 pub struct WaitDialog {
     project: Project,
+    title: String,
     bridge: Bridge,
     choices: Vec<Choice>,
     picked: Picked,
@@ -316,6 +345,7 @@ impl EventEmitter<DialogEvent> for WaitDialog {}
 impl WaitDialog {
     pub fn new(
         project: Project,
+        title: String,
         choices: Vec<Choice>,
         bridge: Bridge,
         window: &mut Window,
@@ -345,6 +375,7 @@ impl WaitDialog {
             .map_or(Picked::Nothing, Picked::Choice);
         WaitDialog {
             project,
+            title,
             bridge,
             choices,
             picked,
@@ -516,14 +547,8 @@ impl Render for WaitDialog {
                     .child(keys("⌘↩"))
                     .on_click(cx.listener(|d, _, _, cx| d.save(cx))),
             );
-        frame(
-            &format!("Wait in {}", self.project.name),
-            body,
-            self.error.as_deref(),
-            buttons,
-            520.0,
-        )
-        .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
+        frame(&self.title, body, self.error.as_deref(), buttons, 520.0)
+            .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
     }
 }
 
@@ -1369,7 +1394,7 @@ pub fn load(slug: &str) -> Result<Project> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{choice_title, parse_wait, wait_choices};
+    use super::{choice_title, item_wait_choices, parse_wait, wait_choices};
     use ctx_core::item::ItemRef;
     use ctx_core::item::ItemState;
     use ctx_core::store::{Entry, Project, State};
@@ -1463,5 +1488,25 @@ mod tests {
         assert_eq!(choices[1].detail, "Fix the parser");
         assert_eq!(choices.len(), 9);
         assert!(titles[6..].iter().all(|t| t.starts_with("Until ")));
+
+        let titles = |item: ItemRef, suggested: Option<&str>| -> Vec<String> {
+            item_wait_choices(&project, &item, &items, suggested)
+                .iter()
+                .map(|c| choice_title(&c.condition))
+                .collect()
+        };
+        assert_eq!(
+            titles(ItemRef::AdoPr { id: 4711 }, Some("closed 4711")),
+            [
+                "PR 4711 to merge or close",
+                "Any activity on PR 4711",
+                "CI to finish on PR 4711",
+            ]
+        );
+        // A suggestion about another item stays out of this item's list.
+        assert_eq!(
+            titles(ItemRef::WorkItem { id: 99 }, Some("ci 4711")),
+            ["Any activity on #99", "#99 to be done or closed"]
+        );
     }
 }

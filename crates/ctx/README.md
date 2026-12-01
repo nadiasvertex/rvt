@@ -91,6 +91,11 @@ Clicking a PR or MR in the panel opens it in a tab with its title, state, branch
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
 PR in the browser. You can reply to any open thread, resolve it, or add a comment on the PR.
 
+Hovering over an open PR, MR or work item in the panel shows a Wait button. It opens the wait
+dialog with only what ctx can watch on that item: any activity, CI finishing on a PR or MR, and
+the item closing, with Claude's suggestion first when it is about the item. The button stays in
+view, as Waiting, while the project waits on the item.
+
 Ask Claude reads the open threads that wait on you, judges each comment against the code in a
 checkout of the branch, plans a fix and drafts a reply. You edit the drafts and check the ones to
 act on. Post checked replies sends them now, resolving the threads you chose. Have Claude fix and
