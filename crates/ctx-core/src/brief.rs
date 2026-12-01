@@ -506,6 +506,10 @@ pub struct Assessment {
     /// Whether the user chose to keep their handoff over this answer, so the panel folds it.
     #[serde(default)]
     pub kept: bool,
+    /// Whether the user took something from this answer, such as its handoff or its wait, so
+    /// the panel folds it once nothing is left to take.
+    #[serde(default)]
+    pub acted: bool,
 }
 
 impl Assessment {
@@ -552,8 +556,17 @@ fn save_assessment(slug: &str, assessment: &Assessment) -> Result<()> {
 /// Marks the project's last answer as one the user read and kept their own handoff over, and
 /// returns it.
 pub fn keep_handoff(slug: &str) -> Result<Assessment> {
+    mark_assessment(slug, |a| a.kept = true)
+}
+
+/// Marks the project's last answer as one the user took something from, and returns it.
+pub fn act_on_answer(slug: &str) -> Result<Assessment> {
+    mark_assessment(slug, |a| a.acted = true)
+}
+
+fn mark_assessment(slug: &str, mark: impl FnOnce(&mut Assessment)) -> Result<Assessment> {
     let mut assessment = load_assessment(slug).context("Claude has not checked this project")?;
-    assessment.kept = true;
+    mark(&mut assessment);
     save_assessment(slug, &assessment)?;
     Ok(assessment)
 }
@@ -703,6 +716,7 @@ fn read_assessment(
         wait: checked_wait(project, &field("wait")),
         seen: BTreeMap::new(),
         kept: false,
+        acted: false,
     }
 }
 
@@ -905,8 +919,10 @@ mod tests {
         save_assessment("demo", &a).unwrap();
         assert!(!load_assessment("demo").unwrap().kept);
         assert!(keep_handoff("demo").unwrap().kept);
+        assert!(!load_assessment("demo").unwrap().acted);
+        assert!(act_on_answer("demo").unwrap().acted);
         let reloaded = load_assessment("demo").unwrap();
-        assert!(reloaded.kept);
+        assert!(reloaded.kept && reloaded.acted);
         assert_eq!(reloaded.next, a.next);
     }
 
@@ -914,6 +930,7 @@ mod tests {
     fn an_answer_saved_before_ctx_kept_the_flag_is_not_kept() {
         let old = r#"{"time":"2026-11-01T00:00:00Z","status":"","waiting_on":"","next":"x",
             "handoff_current":true,"handoff_note":"","wait":null}"#;
-        assert!(!serde_json::from_str::<Assessment>(old).unwrap().kept);
+        let a = serde_json::from_str::<Assessment>(old).unwrap();
+        assert!(!a.kept && !a.acted);
     }
 }

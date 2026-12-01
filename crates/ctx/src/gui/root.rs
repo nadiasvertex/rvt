@@ -1922,15 +1922,51 @@ impl Root {
     }
 
     /// Sets the project's wait condition from its shell form, as `ctx wait` takes it.
-    fn set_wait_text(&mut self, slug: &str, text: String, cx: &mut Context<Self>) {
-        let s = slug.to_string();
-        self.run_op("set the wait", cx, move |bridge| {
+    /// Goes home once the wait is set, as the wait dialog does, so the project is seen moving
+    /// to Waiting.
+    fn set_wait_text(
+        &mut self,
+        slug: &str,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (s, bridge) = (slug.to_string(), self.bridge.clone());
+        let task = cx.background_spawn(async move {
             let project = ctx_core::store::load(&s)?;
             let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
             let condition = wait::parse_shell(&words, |arg| ops::find_item(&project, arg))
                 .map_err(anyhow::Error::msg)?;
-            ops::set_wait(bridge, &s, Some(condition))
+            let note = format!("{} waits on {}.", project.name, condition.describe());
+            ops::set_wait(&bridge, &s, Some(condition))?;
+            anyhow::Ok(note)
         });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |root, window, cx| match result {
+                Ok(note) => {
+                    root.select(None, window, cx);
+                    root.toast(note, cx);
+                }
+                Err(e) => root.toast(format!("Could not set the wait: {e:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Records that the user took something from the project's last "What's next?" answer.
+    fn act_on_answer(&mut self, slug: &str, cx: &mut Context<Self>) {
+        match brief::act_on_answer(slug) {
+            Ok(a) => {
+                self.snapshot.assessments.insert(slug.to_string(), a);
+                self.next_open.remove(slug);
+            }
+            Err(e) => self.toast(
+                format!("Could not save that you used the answer: {e:#}"),
+                cx,
+            ),
+        }
+        cx.notify();
     }
 
     /// The "What's next?" card at the top of the panel: the running check's stage, or the
@@ -2024,14 +2060,26 @@ impl Root {
         let settled = !a.doing.is_empty() && rows.is_empty();
         let next_differs = !a.next.is_empty() && !same(&a.next, &written_next);
         let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
-        let suggested_wait = a.wait.clone().filter(|_| !waiting || !a.handoff_current);
+        let current_wait = p
+            .wait
+            .as_ref()
+            .filter(|w| w.is_waiting())
+            .map(|w| w.condition.describe());
+        // The suggested wait is offered until the project waits on it.
+        let suggested_wait = a.wait.clone().filter(|text| {
+            let already = dialogs::parse_wait(p, text)
+                .ok()
+                .flatten()
+                .is_some_and(|c| Some(c.describe()) == current_wait);
+            !already && (!waiting || !a.handoff_current)
+        });
         // Claude finds nothing to wait on, so the written wait is out of date.
         let stale_wait = waiting && !a.handoff_current && a.waiting_on.is_empty();
-        let matches = (a.handoff_current || settled)
-            && !doing_differs
-            && !next_differs
-            && suggested_wait.is_none()
-            && !stale_wait;
+        let nothing_to_take =
+            !doing_differs && !next_differs && suggested_wait.is_none() && !stale_wait;
+        // Once the user takes what the answer offers, the handoff matches it, even where Claude's
+        // words for the wait differ from how ctx describes it.
+        let matches = nothing_to_take && (a.handoff_current || settled || a.acted);
         // An answer that matches the handoff, or that the user kept their own over, folds to one
         // line until its items change or the user opens it.
         let folds = !behind && (matches || a.kept);
@@ -2077,7 +2125,7 @@ impl Root {
                 ),
             );
         }
-        if a.handoff_current || settled {
+        if a.handoff_current || settled || matches {
             if !a.waiting_on.is_empty() {
                 fields = fields.child(field("Waiting on", &a.waiting_on));
             }
@@ -2129,6 +2177,7 @@ impl Root {
             };
             buttons = buttons.child(button("next-use", "Update the handoff").on_click(
                 cx.listener(move |root, _, _, cx| {
+                    root.act_on_answer(&s, cx);
                     let (s, doing, next) = (s.clone(), doing.clone(), next.clone());
                     root.run_op("update the handoff", cx, move |_| {
                         ops::set_handoff(&s, &doing, &next)
@@ -2139,12 +2188,16 @@ impl Root {
         if let Some(text) = suggested_wait {
             let s = p.slug.clone();
             buttons = buttons.child(button("next-wait", format!("Wait on {text}")).on_click(
-                cx.listener(move |root, _, _, cx| root.set_wait_text(&s, text.clone(), cx)),
+                cx.listener(move |root, _, window, cx| {
+                    root.act_on_answer(&s, cx);
+                    root.set_wait_text(&s, text.clone(), window, cx)
+                }),
             ));
         } else if stale_wait {
             let s = p.slug.clone();
             buttons = buttons.child(button("next-clear", "Clear the wait").on_click(cx.listener(
                 move |root, _, _, cx| {
+                    root.act_on_answer(&s, cx);
                     let s = s.clone();
                     root.run_op("clear the wait", cx, move |bridge| {
                         ops::set_wait(bridge, &s, None)
