@@ -24,6 +24,10 @@ pub const LINK_HOVER: u32 = 0xa9cbff;
 pub const LIVE: u32 = 0x7fd6c2;
 pub const WAIT: u32 = 0xe3a857;
 pub const BAD: u32 = 0xe5767b;
+/// Claude's own entries and sessions.
+pub const CLAUDE: u32 = 0xb9a3f5;
+/// Freezing.
+pub const ICE: u32 = 0x8ccfee;
 
 /// The type scale. Every text size in the app is one of these.
 /// Section headings, chips and key hints.
@@ -65,6 +69,20 @@ pub fn heading(text: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(MUTED))
         .child(text.into().to_uppercase())
+}
+
+/// A section heading with an icon before it.
+pub fn icon_heading(
+    name: gpui_kit::assets::IconName,
+    color: u32,
+    text: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(super::icons::icon(name, 12.0, color))
+        .child(heading(text))
 }
 
 /// The arrow beside a section that folds, pointing down while it is open.

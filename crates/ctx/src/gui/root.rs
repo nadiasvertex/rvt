@@ -24,10 +24,12 @@ use super::dialogs::{
     self, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog, Pick,
     PickDialog, PromptDialog, WaitDialog,
 };
+use super::icons::{self, icon};
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
 use super::theme::*;
 use super::workspace::{ClaudeLaunch, Workspace};
+use gpui_kit::assets::IconName;
 
 actions!(ctx, [TogglePanel, ToggleSidebar, NewProject, OpenPalette]);
 
@@ -1183,7 +1185,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(group_heading(group.label(), projects.len()));
+                .child(group_heading(group, projects.len()));
             for project in projects {
                 section = section.child(self.project_row(project, group, now, cx));
             }
@@ -1217,7 +1219,7 @@ impl Root {
                                     .items_center()
                                     .gap(px(4.0))
                                     .child(disclosure(open))
-                                    .child(heading("Unfiled")),
+                                    .child(icon_heading(icons::UNFILED, MUTED, "Unfiled")),
                             )
                             .child(count_badge(self.snapshot.unfiled.len())),
                     ),
@@ -1370,7 +1372,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(dot(MUTED))
+                    .child(icon(icons::item(item), 12.0, chip(tone).1))
                     .child(
                         div()
                             .flex_1()
@@ -1409,7 +1411,7 @@ impl Root {
                         )
                     }),
             )
-            .child(div().pl(px(16.0)).flex().child(pill(status, chip(tone))))
+            .child(div().pl(px(20.0)).flex().child(pill(status, chip(tone))))
     }
 
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1468,7 +1470,11 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(heading("Ready for you"))
+                    .child(icon_heading(
+                        icons::group(Group::Ready).0,
+                        ACCENT,
+                        "Ready for you",
+                    ))
                     .child(grid),
             );
         }
@@ -1483,53 +1489,62 @@ impl Root {
             for (i, p) in waiting.iter().enumerate() {
                 let slug = p.slug.clone();
                 let wait = p.wait.as_ref();
-                rows =
-                    rows.child(
-                        div()
-                            .id(SharedString::from(format!("waiting-{}", p.slug)))
-                            .flex()
-                            .items_center()
-                            .gap(px(14.0))
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .bg(rgb(CARD))
-                            .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(RAISED)))
-                            .on_click(cx.listener(move |root, _, window, cx| {
-                                root.select(Some(slug.clone()), window, cx)
-                            }))
-                            .child(
-                                div()
-                                    .w(px(180.0))
-                                    .flex_none()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(p.name.clone()),
-                            )
-                            .child(
-                                div().flex_1().min_w(px(0.0)).truncate().child(
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("waiting-{}", p.slug)))
+                        .flex()
+                        .items_center()
+                        .gap(px(14.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .bg(rgb(CARD))
+                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(RAISED)))
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            root.select(Some(slug.clone()), window, cx)
+                        }))
+                        .child(
+                            div()
+                                .w(px(180.0))
+                                .flex_none()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(p.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .children(wait.map(|w| icon(icons::wait(&w.condition), 14.0, WAIT)))
+                                .child(div().min_w(px(0.0)).truncate().child(
                                     wait.map(|w| w.condition.describe()).unwrap_or_default(),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(SIZE_SM))
+                                .text_color(rgb(SECONDARY))
+                                .child(
+                                    wait.map(|w| format!("set {}", text::ago(w.set, now)))
+                                        .unwrap_or_default(),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_size(px(SIZE_SM))
-                                    .text_color(rgb(SECONDARY))
-                                    .child(
-                                        wait.map(|w| format!("set {}", text::ago(w.set, now)))
-                                            .unwrap_or_default(),
-                                    ),
-                            ),
-                    );
+                        ),
+                );
             }
             page = page.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(heading("Waiting"))
+                    .child({
+                        let (name, color) = icons::group(Group::Waiting);
+                        icon_heading(name, color, "Waiting")
+                    })
                     .child(rows),
             );
         }
@@ -1603,13 +1618,7 @@ impl Root {
                                 .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(SIZE_SM))
-                                        .text_color(rgb(SECONDARY))
-                                        .truncate()
-                                        .child(when),
-                                )
+                                .child(entry_meta(entry, when).truncate())
                                 .child(
                                     div()
                                         .line_clamp(2)
@@ -1624,7 +1633,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(heading("Recent activity"))
+                    .child(icon_heading(icons::RECENT, MUTED, "Recent activity"))
                     .child(rows),
             );
         }
@@ -1659,6 +1668,7 @@ impl Root {
                                 cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)),
                             )
                         })
+                        .child(icon(icons::item(item), 16.0, chip(tone).1))
                         .child(
                             div()
                                 .flex_1()
@@ -1695,7 +1705,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .child(heading("Unfiled"))
+                    .child(icon_heading(icons::UNFILED, MUTED, "Unfiled"))
                     .child(rows),
             );
         }
@@ -2373,8 +2383,16 @@ impl Root {
                     .child(
                         div()
                             .min_w(px(0.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(icon(icons::item(item), 14.0, chip(tone).1).mt(px(2.0)))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            ),
                     )
                     .child(pill(status, chip(tone))),
             )
@@ -2384,6 +2402,7 @@ impl Root {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .pl(px(22.0))
                     .text_size(px(SIZE_SM))
                     .text_color(rgb(SECONDARY))
                     .child(div().min_w(px(0.0)).child(meta.join(" · ")))
@@ -2419,6 +2438,7 @@ impl Root {
             .py(px(4.0))
             .text_size(px(SIZE_SM))
             .text_color(rgb(SECONDARY))
+            .child(icon(icons::item(item), 12.0, MUTED))
             .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
             .child(
                 div()
@@ -2658,6 +2678,10 @@ impl Root {
                         .unwrap_or_else(|| self.session_name(session)),
                     format!("{state} · started {started}"),
                     color,
+                    (
+                        icons::CLAUDE_SESSION,
+                        if color == SECONDARY { CLAUDE } else { color },
+                    ),
                     tab.is_some().then_some("Show tab"),
                 );
                 sessions =
@@ -2678,6 +2702,7 @@ impl Root {
                     self.session_name(session),
                     format!("frozen {}", text::ago(at, now)),
                     SECONDARY,
+                    (IconName::Snowflake, ICE),
                     Some("Resume"),
                 );
                 let session = session.clone();
@@ -2691,6 +2716,7 @@ impl Root {
                     self.session_name(session),
                     format!("ended · started {}", text::ago(session.started, now)),
                     MUTED,
+                    (icons::CLAUDE_SESSION, MUTED),
                     Some("Resume"),
                 );
                 let session = session.clone();
@@ -2722,9 +2748,17 @@ impl Root {
                         }))
                         .child(
                             div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .child(note.title.clone()),
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon(icons::NOTE, 14.0, WAIT))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .truncate()
+                                        .child(note.title.clone()),
+                                ),
                         )
                         // The time tells apart notes with the same title, such as two fix plans.
                         .child(
@@ -2757,12 +2791,7 @@ impl Root {
                     div()
                         .flex()
                         .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(SIZE_SM))
-                                .text_color(rgb(SECONDARY))
-                                .child(when),
-                        )
+                        .child(entry_meta(entry, when))
                         .child(
                             div()
                                 .line_clamp(3)
@@ -2871,12 +2900,7 @@ impl Root {
                     .pl(px(10.0))
                     .border_l_2()
                     .border_color(rgb(CONTROL_BORDER))
-                    .child(
-                        div()
-                            .text_size(px(SIZE_SM))
-                            .text_color(rgb(SECONDARY))
-                            .child(meta),
-                    )
+                    .child(entry_meta(entry, meta))
                     .child(div().child(text));
                 *section = std::mem::replace(section, div()).child(row);
             }
@@ -3024,14 +3048,16 @@ fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Di
     small_button(id, label).when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
 }
 
-fn group_heading(label: &str, count: usize) -> Div {
+fn group_heading(group: Group, count: usize) -> Div {
+    let (name, color) = icons::group(group);
+    let label = group.label();
     div()
         .flex()
         .items_center()
         .justify_between()
         .px(px(8.0))
         .pb(px(4.0))
-        .child(heading(label.to_string()))
+        .child(icon_heading(name, color, label.to_string()))
         .child(count_badge(count))
 }
 
@@ -3148,6 +3174,7 @@ fn session_row(
     name: String,
     detail: String,
     color: u32,
+    (glyph, tint): (IconName, u32),
     action: Option<&'static str>,
 ) -> Stateful<Div> {
     let action_id = SharedString::from(format!("{id}-action"));
@@ -3162,6 +3189,7 @@ fn session_row(
         .when(action.is_some(), |d| {
             d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
         })
+        .child(icon(glyph, 14.0, tint))
         .child(
             div()
                 .flex_1()
@@ -3220,6 +3248,19 @@ fn panel_name(item: &ItemRef) -> String {
         ItemRef::File { .. } => item.label(),
         _ => item.describe(),
     }
+}
+
+/// A journal entry's meta line, with the icon for its kind before it.
+fn entry_meta(entry: &JournalEntry, meta: String) -> Div {
+    let (name, color) = icons::entry(&entry.heading);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(SIZE_SM))
+        .text_color(rgb(SECONDARY))
+        .child(icon(name, 12.0, color))
+        .child(div().min_w(px(0.0)).truncate().child(meta))
 }
 
 fn entry_text(entry: &JournalEntry) -> (String, String) {

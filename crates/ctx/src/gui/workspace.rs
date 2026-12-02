@@ -14,6 +14,7 @@ use gpui_kit::*;
 use alacritty_terminal::event_loop::EventLoopSender;
 
 use super::bridge::OpenWorkspace;
+use super::icons::{self, icon};
 use super::note::{NoteEvent, NoteView};
 use super::pty::{GridSize, Launch, Pty};
 use super::review::{ReviewEvent, ReviewView};
@@ -593,10 +594,15 @@ impl Workspace {
             .as_ref()
             .filter(|(id, _)| *id == tab.id)
             .map(|(_, text)| text.clone());
-        // Teal means Claude is working, as it does in the panel; every other tab is quiet.
-        let color = match &tab.content {
-            Content::Terminal(Kind::Claude, _) if self.working.contains(&tab.id) => LIVE,
-            _ => FAINT,
+        // Teal means Claude is working, as it does in the panel.
+        let (glyph, color) = match &tab.content {
+            Content::Terminal(Kind::Claude, _) if self.working.contains(&tab.id) => {
+                (icons::CLAUDE_SESSION, LIVE)
+            }
+            Content::Terminal(Kind::Claude, _) => (icons::CLAUDE_SESSION, CLAUDE),
+            Content::Terminal(Kind::Shell, _) => (icons::TERMINAL, MUTED),
+            Content::Note(_) => (icons::NOTE, WAIT),
+            Content::Review(_) => (icons::REVIEW, ACCENT),
         };
         let id = tab.id.clone();
         let label = match renaming {
@@ -653,7 +659,7 @@ impl Workspace {
                     }
                 }),
             )
-            .child(div().flex_none().child(dot(color)))
+            .child(icon(glyph, 13.0, color))
             .child(label)
             .child(
                 div()
