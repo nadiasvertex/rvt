@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "ctx"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "ctx-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1938,7 +1938,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "forge"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6524,7 +6524,7 @@ dependencies = [
 
 [[package]]
 name = "rvt"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8002,7 +8002,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "view"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "forge",
