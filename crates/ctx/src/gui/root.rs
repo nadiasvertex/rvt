@@ -31,7 +31,16 @@ use super::theme::*;
 use super::workspace::{ClaudeLaunch, Workspace};
 use gpui_kit::assets::IconName;
 
-actions!(ctx, [TogglePanel, ToggleSidebar, NewProject, OpenPalette]);
+actions!(
+    ctx,
+    [
+        TogglePanel,
+        ToggleSidebar,
+        NewProject,
+        OpenPalette,
+        WaitOnTab
+    ]
+);
 
 /// The width of the labels beside values in the panel, such as Next and Waiting on.
 const LABEL_WIDTH: f32 = 84.0;
@@ -640,6 +649,7 @@ impl Root {
             (Action::Freeze, Some(s)) => self.freeze(&s, window, cx),
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
+            (Action::WaitOnTab, Some(s)) => self.wait_on_tab(&s, window, cx),
             (Action::Done, Some(s)) => self.done(&s, window, cx),
             (Action::AddItem, Some(s)) => self.add_unfiled(s, window, cx),
             (Action::EditHandoff, Some(s)) => self.edit_handoff(&s, window, cx),
@@ -739,6 +749,47 @@ impl Root {
         let title = format!("Wait in {}", project.name);
         let dialog = cx.new(|cx| WaitDialog::new(project, title, choices, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
+    }
+
+    /// Sets the project to wait on what the active tab shows: its Claude session or its PR. A
+    /// shell or note tab has nothing of its own to wait on, so the wait dialog opens instead.
+    fn wait_on_tab(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .workspaces
+            .get(slug)
+            .and_then(|ws| ws.read(cx).active_wait(cx));
+        let Some(target) = target else {
+            self.wait(slug, window, cx);
+            return;
+        };
+        let (s, bridge) = (slug.to_string(), self.bridge.clone());
+        let task = cx.background_spawn(async move {
+            let project = ctx_core::store::load(&s)?;
+            ops::set_wait(&bridge, &s, Some(target.condition()))?;
+            anyhow::Ok(format!("{} waits on {}.", project.name, target.describe()))
+        });
+        self.finish_wait(task, window, cx);
+    }
+
+    /// Goes home once a wait is set, as the wait dialog does, so the project is seen moving to
+    /// Waiting, and says what it waits on.
+    fn finish_wait(
+        &mut self,
+        task: Task<anyhow::Result<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |root, window, cx| match result {
+                Ok(note) => {
+                    root.select(None, window, cx);
+                    root.toast(note, cx);
+                }
+                Err(e) => root.toast(format!("Could not set the wait: {e:#}"), cx),
+            });
+        })
+        .detach();
     }
 
     /// Opens the wait dialog with only what ctx can watch on one of the project's items.
@@ -1951,17 +2002,7 @@ impl Root {
             ops::set_wait(&bridge, &s, Some(condition))?;
             anyhow::Ok(note)
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |root, window, cx| match result {
-                Ok(note) => {
-                    root.select(None, window, cx);
-                    root.toast(note, cx);
-                }
-                Err(e) => root.toast(format!("Could not set the wait: {e:#}"), cx),
-            });
-        })
-        .detach();
+        self.finish_wait(task, window, cx);
     }
 
     /// Records that the user took something from the project's last "What's next?" answer.
@@ -2958,6 +2999,11 @@ impl Render for Root {
             .track_focus(&self.focus)
             .relative()
             .on_action(cx.listener(|root, _: &TogglePanel, _, cx| root.toggle_panel(cx)))
+            .on_action(cx.listener(|root, _: &WaitOnTab, window, cx| {
+                if let Some(slug) = root.selected.clone() {
+                    root.wait_on_tab(&slug, window, cx);
+                }
+            }))
             .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
             .on_action(cx.listener(|root, _: &NewProject, window, cx| root.new_project(window, cx)))
             .on_action(cx.listener(|root, _: &OpenPalette, window, cx| {

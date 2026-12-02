@@ -25,7 +25,7 @@ use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
-use root::{NewProject, OpenPalette, Root, TogglePanel, ToggleSidebar};
+use root::{NewProject, OpenPalette, Root, TogglePanel, ToggleSidebar, WaitOnTab};
 use workspace::{CloseTab, NewClaude, NewTerminal, NextTab, PreviousTab};
 
 actions!(ctx, [Quit]);
@@ -62,6 +62,7 @@ pub fn run() -> Result<i32> {
                 KeyBinding::new("cmd-t", NewTerminal, None),
                 KeyBinding::new("cmd-shift-t", NewClaude, None),
                 KeyBinding::new("cmd-w", CloseTab, None),
+                KeyBinding::new("cmd-shift-w", WaitOnTab, None),
                 KeyBinding::new("cmd-shift-]", NextTab, None),
                 KeyBinding::new("cmd-shift-[", PreviousTab, None),
                 KeyBinding::new("cmd-enter", dialogs::Confirm, Some("Dialog")),

@@ -61,6 +61,7 @@ pub enum Action {
     Freeze,
     Thaw,
     Wait,
+    WaitOnTab,
     Done,
     NewTerminal,
     NewClaude,
@@ -82,6 +83,7 @@ impl Action {
             Action::Freeze => "Freeze the project",
             Action::Thaw => "Thaw the project",
             Action::Wait => "Wait on something",
+            Action::WaitOnTab => "Wait on this tab's Claude session or PR",
             Action::Done => "Mark the project done",
             Action::NewTerminal => "New terminal",
             Action::NewClaude => "New Claude tab",
@@ -102,6 +104,7 @@ impl Action {
             Action::NewTerminal => "⌘T",
             Action::NewClaude => "⌘⇧T",
             Action::CloseTab => "⌘W",
+            Action::WaitOnTab => "⌘⇧W",
             Action::TogglePanel => "⌘I",
             Action::ToggleSidebar => "⌘B",
             _ => "",
@@ -120,6 +123,7 @@ pub fn actions(query: &str, state: Option<State>) -> Vec<Action> {
         }
         all.extend([
             Action::Wait,
+            Action::WaitOnTab,
             Action::Done,
             Action::NewTerminal,
             Action::NewClaude,

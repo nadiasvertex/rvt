@@ -39,6 +39,7 @@ them without thawing. Notes and PRs still open in tabs, and the saved layout sta
 | ⌘T | Open a terminal in the current tab's directory |
 | ⌘⇧T | Open a Claude tab in the project directory |
 | ⌘W | Close the tab |
+| ⌘⇧W | Wait on the current tab: a Claude tab waits for that session to stop or ask for input, and a PR or MR tab waits for any activity on it. A terminal or note tab opens the wait dialog. |
 | ⌘⇧[ and ⌘⇧] | Move between tabs |
 | ⌘I | Show or hide the panel |
 | ⌘B | Show or hide the project list |

@@ -109,6 +109,10 @@ impl ReviewView {
         view
     }
 
+    pub fn item(&self) -> &ItemRef {
+        &self.item
+    }
+
     pub fn title(&self) -> String {
         self.item.label()
     }

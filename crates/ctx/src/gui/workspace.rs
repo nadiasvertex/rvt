@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ctx_core::config::Config;
+use ctx_core::item::ItemRef;
 use ctx_core::store::{Project, Window as SavedWindow};
+use ctx_core::wait::Condition;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -26,6 +28,41 @@ actions!(
     ctx,
     [NewTerminal, NewClaude, CloseTab, NextTab, PreviousTab]
 );
+
+/// What a tab offers to wait on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabWait {
+    /// The Claude session in a Claude tab, by the tab's terminal ID and the name it shows.
+    Claude { terminal: String, name: String },
+    /// The PR or MR a review tab shows.
+    Item(ItemRef),
+}
+
+impl TabWait {
+    /// The wait the tab stands for: its Claude session stopping or asking for input, or any
+    /// activity on its PR or MR.
+    pub fn condition(&self) -> Condition {
+        match self {
+            TabWait::Claude { terminal, .. } => Condition::Claude {
+                terminal: Some(terminal.clone()),
+            },
+            TabWait::Item(item) => Condition::Review {
+                item: item.key(),
+                label: item.label(),
+                after: None,
+                status: None,
+            },
+        }
+    }
+
+    /// What the project waits on, for the note the app shows once the wait is set.
+    pub fn describe(&self) -> String {
+        match self {
+            TabWait::Claude { name, .. } => format!("Claude in {name}"),
+            TabWait::Item(_) => self.condition().describe(),
+        }
+    }
+}
 
 /// How a Claude tab starts Claude, from the config.
 #[derive(Clone)]
@@ -512,6 +549,20 @@ impl Workspace {
         self.tabs.get(self.active).map(|t| self.shown_name(t, cx))
     }
 
+    /// What the active tab can be waited on: its Claude session or its PR. `None` for a shell,
+    /// a note or no tab.
+    pub fn active_wait(&self, cx: &App) -> Option<TabWait> {
+        let tab = self.tabs.get(self.active)?;
+        match &tab.content {
+            Content::Terminal(Kind::Claude, _) => Some(TabWait::Claude {
+                terminal: tab.id.clone(),
+                name: self.shown_name(tab, cx),
+            }),
+            Content::Review(view) => Some(TabWait::Item(view.read(cx).item().clone())),
+            Content::Terminal(Kind::Shell, _) | Content::Note(_) => None,
+        }
+    }
+
     /// The ID of the active tab's terminal, if the active tab is a terminal.
     pub fn active_terminal(&self) -> Option<String> {
         self.tabs
@@ -828,7 +879,36 @@ fn shell_command(script: &str, args: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob brings its own `test` attribute.
-    use super::shell_command;
+    use super::{TabWait, shell_command};
+    use ctx_core::item::ItemRef;
+    use ctx_core::wait::Condition;
+
+    #[test]
+    fn a_claude_tab_waits_on_its_own_session_and_a_pr_tab_on_any_activity() {
+        let claude = TabWait::Claude {
+            terminal: "gui:3".into(),
+            name: "fix CI".into(),
+        };
+        assert_eq!(
+            claude.condition(),
+            Condition::Claude {
+                terminal: Some("gui:3".into())
+            }
+        );
+        assert_eq!(claude.describe(), "Claude in fix CI");
+
+        let pr = TabWait::Item(ItemRef::AdoPr { id: 4711 });
+        assert_eq!(
+            pr.condition(),
+            Condition::Review {
+                item: "pr-4711".into(),
+                label: "PR 4711".into(),
+                after: None,
+                status: None,
+            }
+        );
+        assert_eq!(pr.describe(), "activity on PR 4711");
+    }
 
     #[test]
     fn a_shell_command_passes_its_arguments_as_positional_parameters() {
