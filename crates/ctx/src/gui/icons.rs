@@ -68,6 +68,7 @@ impl AssetSource for AppAssets {
 pub const TERMINAL: IconName = IconName::SquareTerminal;
 pub const CLAUDE_SESSION: IconName = IconName::Bot;
 pub const NOTE: IconName = IconName::StickyNote;
+pub const FILE: IconName = IconName::FileText;
 pub const REVIEW: IconName = IconName::GitPullRequest;
 /// The home view's Recent activity section.
 pub const RECENT: IconName = IconName::Clock;
@@ -90,7 +91,7 @@ pub fn item(item: &ItemRef) -> IconName {
         ItemRef::GitlabMr { .. } => IconName::GitMerge,
         ItemRef::WorkItem { .. } => IconName::ClipboardList,
         ItemRef::Branch { .. } => IconName::GitBranch,
-        ItemRef::File { .. } => IconName::FileText,
+        ItemRef::File { .. } => FILE,
         ItemRef::Url { .. } => IconName::Link,
     }
 }

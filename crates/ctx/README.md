@@ -52,7 +52,8 @@ Claude hooks and the commands below know which project and terminal they run in.
 The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. Merged and closed
 items fold into one line under the open ones, which names them. Clicking a PR or MR opens it in a
-tab, and clicking another item with a web page, such as a work item, opens it in the browser. Each note shows who wrote it, Claude or you, and
+tab, clicking a file shows it in a tab, with Markdown rendered and other text shown as code, and
+clicking another item with a web page, such as a work item, opens it in the browser. Each note shows who wrote it, Claude or you, and
 when. A note opens in a tab as rendered Markdown and reloads when the file changes. Clicking a running Claude session shows its tab, and clicking a
 frozen one resumes it in a new Claude tab. A session is listed by the name you gave it, the title
 Claude gave it, or its first prompt. The three newest sessions of the last week that ended

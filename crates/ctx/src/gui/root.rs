@@ -1002,6 +1002,12 @@ impl Root {
         }
     }
 
+    fn open_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace_entity().cloned() {
+            ws.update(cx, |ws, cx| ws.open_file(path, window, cx));
+        }
+    }
+
     /// Shows the selected project's tab for the terminal with this ID.
     fn show_terminal(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ws) = self.workspace_entity().cloned() {
@@ -2488,16 +2494,20 @@ impl Root {
             )
     }
 
-    /// What an item row starts from. A PR or MR opens its review tab, and another item with a
-    /// web page, such as a work item, opens that page.
+    /// What an item row starts from. A PR or MR opens its review tab, a file opens in a tab, and
+    /// another item with a web page, such as a work item, opens that page.
     fn item_base(&self, item: &ItemRef, cx: &mut Context<Self>) -> Stateful<Div> {
         let review = reviewable(item).then(|| item.clone());
+        let file = match item {
+            ItemRef::File { path } => Some(path.clone()),
+            _ => None,
+        };
         let url = self
             .snapshot
             .state(item)
             .and_then(|s| s.url.clone())
-            .filter(|u| !u.is_empty() && review.is_none());
-        let clickable = review.is_some() || url.is_some();
+            .filter(|u| !u.is_empty() && review.is_none() && file.is_none());
+        let clickable = review.is_some() || file.is_some() || url.is_some();
         div()
             .id(SharedString::from(format!("item-{}", item.key())))
             .flex()
@@ -2510,6 +2520,13 @@ impl Root {
                 d.on_click(cx.listener(move |root, _, window, cx| {
                     root.open_review(item.clone(), window, cx)
                 }))
+            })
+            .when_some(file, |d, path| {
+                d.on_click(
+                    cx.listener(move |root, _, window, cx| {
+                        root.open_file(path.clone(), window, cx)
+                    }),
+                )
             })
             .when_some(url, |d, url| {
                 d.on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))

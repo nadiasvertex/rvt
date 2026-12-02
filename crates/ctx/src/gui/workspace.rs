@@ -1,4 +1,4 @@
-//! A project's workspace: its tabs, each a terminal or a note, and the tab strip above them.
+//! A project's workspace: its tabs, each a terminal, a note, a file or a review, and the tab strip above them.
 //! Each project keeps its own workspace while the app runs, so switching projects leaves the
 //! other projects' programs running.
 
@@ -16,6 +16,7 @@ use gpui_kit::*;
 use alacritty_terminal::event_loop::EventLoopSender;
 
 use super::bridge::OpenWorkspace;
+use super::file::{FileEvent, FileView};
 use super::icons::{self, icon};
 use super::note::{NoteEvent, NoteView};
 use super::pty::{GridSize, Launch, Pty};
@@ -92,6 +93,7 @@ enum Kind {
 enum Content {
     Terminal(Kind, Entity<TerminalView>),
     Note(Entity<NoteView>),
+    File(Entity<FileView>),
     Review(Entity<ReviewView>),
 }
 
@@ -411,6 +413,26 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
+    /// Shows a file in a tab, reusing the file's tab when it is open.
+    pub fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let id = format!("file:{}", path.display());
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.activate(i, window, cx);
+            return;
+        }
+        let view = cx.new(|cx| FileView::new(path, cx));
+        let events = cx.subscribe_in(&view, window, |ws, _, event, window, cx| match event {
+            FileEvent::Edit(path) => ws.edit(path, window, cx),
+        });
+        self.tabs.push(Tab {
+            id,
+            content: Content::File(view),
+            name: None,
+            _events: events,
+        });
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
     /// Opens a file in `$VISUAL` or `$EDITOR` in a new tab, or in the default text editor.
     fn edit(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let has_editor = ["VISUAL", "EDITOR"]
@@ -513,6 +535,7 @@ impl Workspace {
                 tabs::auto_name(&program, dir, home.as_deref())
             }
             Content::Note(view) => view.read(cx).title(),
+            Content::File(view) => view.read(cx).title(),
             Content::Review(view) => view.read(cx).title(),
         }
     }
@@ -532,7 +555,7 @@ impl Workspace {
             .iter()
             .filter_map(|t| match &t.content {
                 Content::Terminal(_, view) => Some((t.id.clone(), view.read(cx).writer())),
-                Content::Note(_) | Content::Review(_) => None,
+                Content::Note(_) | Content::File(_) | Content::Review(_) => None,
             })
             .collect();
         let open = OpenWorkspace {
@@ -559,7 +582,7 @@ impl Workspace {
                 name: self.shown_name(tab, cx),
             }),
             Content::Review(view) => Some(TabWait::Item(view.read(cx).item().clone())),
-            Content::Terminal(Kind::Shell, _) | Content::Note(_) => None,
+            Content::Terminal(Kind::Shell, _) | Content::Note(_) | Content::File(_) => None,
         }
     }
 
@@ -653,6 +676,7 @@ impl Workspace {
             Content::Terminal(Kind::Claude, _) => (icons::CLAUDE_SESSION, CLAUDE),
             Content::Terminal(Kind::Shell, _) => (icons::TERMINAL, MUTED),
             Content::Note(_) => (icons::NOTE, WAIT),
+            Content::File(_) => (icons::FILE, SECONDARY),
             Content::Review(_) => (icons::REVIEW, ACCENT),
         };
         let id = tab.id.clone();
@@ -837,6 +861,7 @@ impl Render for Workspace {
         let content = match self.tabs.get(self.active).map(|t| &t.content) {
             Some(Content::Terminal(_, view)) => view.clone().into_any_element(),
             Some(Content::Note(view)) => view.clone().into_any_element(),
+            Some(Content::File(view)) => view.clone().into_any_element(),
             Some(Content::Review(view)) => view.clone().into_any_element(),
             None => self.empty(cx).into_any_element(),
         };

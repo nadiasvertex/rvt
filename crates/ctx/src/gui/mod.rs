@@ -4,6 +4,7 @@
 mod bridge;
 mod commands;
 mod dialogs;
+mod file;
 mod icons;
 mod keys;
 mod note;
