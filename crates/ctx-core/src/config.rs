@@ -1,12 +1,15 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use forge::config::{AdoConfig, GitLabConfig, optional_path, require, require_a_forge};
+use forge::config::{
+    AdoConfig, ForgejoConfig, GitHubConfig, GitLabConfig, check_forgejo, optional_path, require,
+    require_a_forge,
+};
 use serde::Deserialize;
 
-const DEFAULT_CONFIG: &str = r#"# Fill in [ado], [gitlab], or both. ctx follows PRs, MRs and work items from the ones that
-# are set.
+const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab], [github] and [[forgejo]]. ctx follows PRs, MRs and work
+# items from the ones that are set.
 
 # [ado]
 # organization = "https://dev.azure.com/your-org"
@@ -19,6 +22,22 @@ const DEFAULT_CONFIG: &str = r#"# Fill in [ado], [gitlab], or both. ctx follows 
 # [gitlab]
 # host = "gitlab.example.com"
 # group = "your-group"
+
+# [github]
+# # Leave out for github.com. Set it for GitHub Enterprise, and sign in with gh auth login --hostname.
+# host = "github.com"
+# # PRs in these organizations' or users' repositories show the repository without its owner.
+# owners = ["your-org"]
+
+# # One [[forgejo]] section for each Forgejo instance, such as Codeberg.
+# [[forgejo]]
+# # The instance's name in item references such as Codeberg:org/app#12.
+# name = "Codeberg"
+# host = "codeberg.org"
+# # An access token, in an environment variable or printed by a command that asks for no input.
+# # Without one, ctx reads public repositories only and cannot post replies.
+# token_env = "CODEBERG_TOKEN"
+# # token_command = "security find-generic-password -s codeberg.org -w"
 
 [workspace]
 # Whether the freeze dialog starts with "close the project's terminals" checked.
@@ -75,6 +94,10 @@ pub struct Config {
     #[serde(default)]
     pub gitlab: Option<GitLabConfig>,
     #[serde(default)]
+    pub github: Option<GitHubConfig>,
+    #[serde(default)]
+    pub forgejo: Vec<ForgejoConfig>,
+    #[serde(default)]
     /// Read from `[workspace]`, or from `[tmux]` in configs written before the ctx app.
     #[serde(alias = "tmux")]
     pub workspace: WorkspaceConfig,
@@ -98,6 +121,18 @@ impl Config {
 
     pub fn gitlab(&self) -> Result<&GitLabConfig> {
         require(&self.gitlab, "gitlab", &self.path)
+    }
+
+    pub fn github(&self) -> Result<&GitHubConfig> {
+        require(&self.github, "github", &self.path)
+    }
+
+    /// The Forgejo instance called `name`.
+    pub fn forgejo(&self, name: &str) -> Result<&ForgejoConfig> {
+        self.forgejo
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))
+            .with_context(|| format!("no [[forgejo]] named {name:?} in {}", self.path.display()))
     }
 
     /// The tools `ctx import` may use, or an error when import is turned off.
@@ -254,13 +289,23 @@ pub fn load() -> Result<Config> {
     let text =
         fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
     let mut cfg = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
-    require_a_forge(
-        cfg.ado.is_some() || cfg.gitlab.is_some(),
-        "[ado] or [gitlab]",
-        &path,
-    )?;
+    check(&cfg, &path)?;
     cfg.path = path;
     Ok(cfg)
+}
+
+/// Fails when the config names no forge or a [[forgejo]] section is incomplete. ctx follows
+/// the items you add, so a Forgejo instance needs no owners.
+fn check(cfg: &Config, path: &Path) -> Result<()> {
+    require_a_forge(
+        cfg.ado.is_some()
+            || cfg.gitlab.is_some()
+            || cfg.github.is_some()
+            || !cfg.forgejo.is_empty(),
+        "[ado], [gitlab], [github] or [[forgejo]]",
+        path,
+    )?;
+    check_forgejo(&cfg.forgejo, false, path)
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -290,6 +335,30 @@ group = "group"
         assert_eq!(cfg.claude.summary_model, "haiku");
         assert_eq!(cfg.claude.import_model, "sonnet");
         assert_eq!(cfg.claude.respond_model, "opus");
+    }
+
+    #[test]
+    fn github_and_forgejo_sections_need_no_owners() {
+        let path = Path::new("/c/config.toml");
+        let err = check(&parse(DEFAULT_CONFIG).unwrap(), path)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "/c/config.toml has no [ado], [gitlab], [github] or [[forgejo]] section. Fill in at \
+             least one of them."
+        );
+        let cfg = parse("[github]\n").unwrap();
+        assert!(check(&cfg, path).is_ok());
+        assert_eq!(cfg.github().unwrap().host, "github.com");
+
+        let forgejo = "[[forgejo]]\nname = \"Codeberg\"\nhost = \"codeberg.org\"\n";
+        let cfg = parse(forgejo).unwrap();
+        assert!(check(&cfg, path).is_ok());
+        assert_eq!(cfg.forgejo("codeberg").unwrap().host, "codeberg.org");
+        assert!(cfg.forgejo("Other").is_err());
+        let twice = parse(&format!("{forgejo}{forgejo}")).unwrap();
+        assert!(check(&twice, path).is_err());
     }
 
     #[test]

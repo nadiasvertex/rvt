@@ -244,7 +244,7 @@ fn item_choices(item: &ItemRef, state: Option<&ItemState>) -> Vec<Choice> {
         status: None,
     };
     let conditions = match item {
-        ItemRef::AdoPr { .. } | ItemRef::GitlabMr { .. } => vec![
+        item if item.is_review() => vec![
             activity,
             Condition::CiDone {
                 item: key.clone(),

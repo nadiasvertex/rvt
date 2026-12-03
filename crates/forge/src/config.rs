@@ -79,8 +79,8 @@ pub struct ForgejoConfig {
 }
 
 /// Fails when two instances share a name, or one has a name that cannot go in a key, no host, no
-/// owners, or two sources for its token.
-pub fn check_forgejo(instances: &[ForgejoConfig], file: &Path) -> Result<()> {
+/// owners when `need_owners` is set, or two sources for its token.
+pub fn check_forgejo(instances: &[ForgejoConfig], need_owners: bool, file: &Path) -> Result<()> {
     for (n, cfg) in instances.iter().enumerate() {
         let name = &cfg.name;
         let fail = |why: &str| Err(anyhow!("[[forgejo]] {name:?} in {} {why}", file.display()));
@@ -91,13 +91,16 @@ pub fn check_forgejo(instances: &[ForgejoConfig], file: &Path) -> Result<()> {
         {
             return fail("needs a name of letters, digits, '-', '_' or '.'");
         }
-        if instances[..n].iter().any(|other| other.name == *name) {
+        if instances[..n]
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(name))
+        {
             return fail("shares its name with another instance");
         }
         if cfg.host.is_empty() {
             return fail("has no host");
         }
-        if cfg.owners.is_empty() {
+        if need_owners && cfg.owners.is_empty() {
             return fail("lists no owners");
         }
         if cfg.token_env.is_some() && cfg.token_command.is_some() {
@@ -210,15 +213,19 @@ host = "codeberg.org"
 owners = ["org"]
 token_env = "CODEBERG_TOKEN"
 "#;
-        assert!(check_forgejo(&forgejo(one), file).is_ok());
+        assert!(check_forgejo(&forgejo(one), true, file).is_ok());
         let err = |text: String| {
-            check_forgejo(&forgejo(&text), file)
+            check_forgejo(&forgejo(&text), true, file)
                 .unwrap_err()
                 .to_string()
         };
         assert_eq!(
             err(format!("{one}{one}")),
             "[[forgejo]] \"Codeberg\" in /c/config.toml shares its name with another instance"
+        );
+        assert_eq!(
+            err(format!("{one}{}", one.replace("Codeberg", "codeberg"))),
+            "[[forgejo]] \"codeberg\" in /c/config.toml shares its name with another instance"
         );
         assert!(
             err(one.replace("Codeberg", "Code berg"))

@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use forge::model::{Comment, Discussion, Status, ThreadStatus, comments_of, short_title};
-use forge::{ado, git, gitlab};
+use forge::{ado, forgejo, git, github, gitlab};
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -13,12 +14,38 @@ use crate::config::Config;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ItemRef {
-    AdoPr { id: u64 },
-    WorkItem { id: u64 },
-    GitlabMr { project: String, iid: u64 },
-    Branch { repo: PathBuf, branch: String },
-    File { path: PathBuf },
-    Url { url: String, title: String },
+    AdoPr {
+        id: u64,
+    },
+    WorkItem {
+        id: u64,
+    },
+    GitlabMr {
+        project: String,
+        iid: u64,
+    },
+    /// A GitHub PR, with its repository as `owner/name`.
+    GithubPr {
+        repo: String,
+        number: u64,
+    },
+    /// A PR on the Forgejo instance that the config names `instance`.
+    ForgejoPr {
+        instance: String,
+        repo: String,
+        number: u64,
+    },
+    Branch {
+        repo: PathBuf,
+        branch: String,
+    },
+    File {
+        path: PathBuf,
+    },
+    Url {
+        url: String,
+        title: String,
+    },
 }
 
 impl ItemRef {
@@ -28,19 +55,28 @@ impl ItemRef {
             ItemRef::AdoPr { id } => format!("pr-{id}"),
             ItemRef::WorkItem { id } => format!("wi-{id}"),
             ItemRef::GitlabMr { project, iid } => format!("mr-{project}!{iid}"),
+            ItemRef::GithubPr { repo, number } => format!("gh-{repo}#{number}"),
+            ItemRef::ForgejoPr {
+                instance,
+                repo,
+                number,
+            } => format!("fj-{instance}:{repo}#{number}"),
             ItemRef::Branch { repo, branch } => format!("branch-{}@{branch}", repo.display()),
             ItemRef::File { path } => format!("file-{}", path.display()),
             ItemRef::Url { url, .. } => format!("url-{url}"),
         }
     }
 
-    /// A short name such as `PR 123`, `#456` or `parser!78`.
+    /// A short name such as `PR 123`, `#456`, `parser!78` or `app#12`.
     pub fn label(&self) -> String {
         match self {
             ItemRef::AdoPr { id } => format!("PR {id}"),
             ItemRef::WorkItem { id } => format!("#{id}"),
             ItemRef::GitlabMr { project, iid } => {
                 format!("{}!{iid}", project.rsplit('/').next().unwrap_or(project))
+            }
+            ItemRef::GithubPr { repo, number } | ItemRef::ForgejoPr { repo, number, .. } => {
+                format!("{}#{number}", repo.rsplit('/').next().unwrap_or(repo))
             }
             ItemRef::Branch { branch, .. } => branch.clone(),
             ItemRef::File { path } => path
@@ -67,7 +103,7 @@ impl ItemRef {
 
     pub fn kind_label(&self) -> &'static str {
         match self {
-            ItemRef::AdoPr { .. } => "PR",
+            ItemRef::AdoPr { .. } | ItemRef::GithubPr { .. } | ItemRef::ForgejoPr { .. } => "PR",
             ItemRef::WorkItem { .. } => "work item",
             ItemRef::GitlabMr { .. } => "MR",
             ItemRef::Branch { .. } => "branch",
@@ -78,9 +114,17 @@ impl ItemRef {
 
     /// Items that change on a server and are worth refreshing.
     pub fn is_remote(&self) -> bool {
+        self.is_review() || matches!(self, ItemRef::WorkItem { .. })
+    }
+
+    /// PRs and MRs: items with review threads, CI and a merge.
+    pub fn is_review(&self) -> bool {
         matches!(
             self,
-            ItemRef::AdoPr { .. } | ItemRef::WorkItem { .. } | ItemRef::GitlabMr { .. }
+            ItemRef::AdoPr { .. }
+                | ItemRef::GitlabMr { .. }
+                | ItemRef::GithubPr { .. }
+                | ItemRef::ForgejoPr { .. }
         )
     }
 
@@ -96,18 +140,103 @@ pub struct ParseContext<'a> {
     /// `None` when the config has no `[gitlab]` section.
     pub gitlab_host: Option<&'a str>,
     pub gitlab_group: Option<&'a str>,
+    pub hosts: Hosts,
+}
+
+/// The hosts whose PR URLs ctx recognizes, beyond Azure DevOps and GitLab's URL forms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hosts {
+    pub github: String,
+    /// Each Forgejo instance's name and host, the host with any path it is served under.
+    pub forgejo: Vec<(String, String)>,
+}
+
+impl Default for Hosts {
+    fn default() -> Self {
+        Hosts {
+            github: "github.com".into(),
+            forgejo: Vec::new(),
+        }
+    }
+}
+
+impl Hosts {
+    pub fn of(cfg: &Config) -> Self {
+        Hosts {
+            github: cfg
+                .github
+                .as_ref()
+                .map_or("github.com".into(), |g| bare_host(&g.host).into()),
+            forgejo: cfg
+                .forgejo
+                .iter()
+                .map(|f| (f.name.clone(), web_root(&f.host)))
+                .collect(),
+        }
+    }
+
+    fn forgejo_instance(&self, name: &str) -> Option<&str> {
+        self.forgejo
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(n, _)| n.as_str())
+    }
+}
+
+/// `https://forge.example.org/git/` becomes `forge.example.org/git`.
+fn web_root(host: &str) -> String {
+    host.trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The host alone, without a scheme, port or path.
+fn bare_host(host: &str) -> &str {
+    let host = host
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = host.split('/').next().unwrap_or(host);
+    host.split(':').next().unwrap_or(host)
+}
+
+/// `owner/repo#12` gives the repository and number.
+fn repo_number(input: &str) -> Option<(String, u64)> {
+    let (repo, number) = input.trim().rsplit_once('#')?;
+    let number = number.trim().parse().ok()?;
+    let parts: Vec<&str> = repo.split('/').collect();
+    match parts[..] {
+        [owner, name] if !owner.is_empty() && !name.is_empty() && !repo.contains([' ', ':']) => {
+            Some((repo.to_string(), number))
+        }
+        _ => None,
+    }
 }
 
 /// Reads an item from a URL, a path, or a short form: `pr 123`, `#456`, `wi 456`,
-/// `project!78`, `!78` (in the current GitLab repository), `branch` (the current one) or
-/// `branch:name`.
+/// `project!78`, `!78` (in the current GitLab repository), `owner/repo#12` (a GitHub PR),
+/// `Codeberg:owner/repo#12` (a PR on the Forgejo instance named Codeberg), `branch` (the current
+/// one) or `branch:name`.
 pub fn parse(input: &str, ctx: &ParseContext) -> Result<ItemRef> {
     let input = input.trim();
     if input.is_empty() {
         bail!("nothing to add");
     }
-    if let Some(found) = parse_url(input, ctx.gitlab_host) {
+    if let Some(found) = parse_url(input, ctx.gitlab_host, &ctx.hosts) {
         return Ok(found);
+    }
+    if let Some((name, rest)) = input.split_once(':')
+        && let Some(instance) = ctx.hosts.forgejo_instance(name.trim())
+        && let Some((repo, number)) = repo_number(rest)
+    {
+        return Ok(ItemRef::ForgejoPr {
+            instance: instance.to_string(),
+            repo,
+            number,
+        });
+    }
+    if let Some((repo, number)) = repo_number(input) {
+        return Ok(ItemRef::GithubPr { repo, number });
     }
     let lower = input.to_lowercase();
     for prefix in ["pr:", "pr ", "pr"] {
@@ -164,12 +293,31 @@ pub fn parse(input: &str, ctx: &ParseContext) -> Result<ItemRef> {
 }
 
 /// Reads an item that names itself fully, with no repository or config to look in: a PR, work
-/// item or MR URL, `pr:123`, `pr 123`, `wi:456`, `#456`, `group/project!78`, or the kind names
-/// in `project.toml`, such as `ado-pr:123` and `work-item:456`.
+/// item or MR URL, `pr:123`, `pr 123`, `wi:456`, `#456`, `group/project!78`, `owner/repo#12`,
+/// `Codeberg:owner/repo#12`, or the kind names in `project.toml`, such as `ado-pr:123`,
+/// `work-item:456`, `github-pr:owner/repo#12` and `forgejo-pr:Codeberg:owner/repo#12`.
 pub fn parse_ref(input: &str) -> Option<ItemRef> {
     let input = input.trim();
-    if let Some(found) = parse_url(input, None) {
+    if let Some(found) = parse_url(input, None, &Hosts::default()) {
         return (!matches!(found, ItemRef::Url { .. })).then_some(found);
+    }
+    let named = input
+        .strip_prefix("forgejo-pr:")
+        .or(input.strip_prefix("github-pr:"))
+        .unwrap_or(input);
+    if let Some((instance, rest)) = named.split_once(':')
+        && !instance.is_empty()
+        && !instance.contains('/')
+        && let Some((repo, number)) = repo_number(rest)
+    {
+        return Some(ItemRef::ForgejoPr {
+            instance: instance.to_string(),
+            repo,
+            number,
+        });
+    }
+    if let Some((repo, number)) = repo_number(named) {
+        return Some(ItemRef::GithubPr { repo, number });
     }
     let lower = input.to_lowercase();
     let id = |prefixes: &[&str]| {
@@ -203,7 +351,7 @@ fn current_gitlab_project(cwd: &Path) -> Result<String> {
     }
 }
 
-fn parse_url(input: &str, gitlab_host: Option<&str>) -> Option<ItemRef> {
+fn parse_url(input: &str, gitlab_host: Option<&str>, hosts: &Hosts) -> Option<ItemRef> {
     if !input.starts_with("http://") && !input.starts_with("https://") {
         return None;
     }
@@ -212,6 +360,37 @@ fn parse_url(input: &str, gitlab_host: Option<&str>) -> Option<ItemRef> {
         .next()
         .unwrap_or(input)
         .trim_end_matches('/');
+    let address = clean.split_once("://").map_or(clean, |(_, rest)| rest);
+    for (instance, root) in &hosts.forgejo {
+        let Some(path) = address
+            .strip_prefix(root.as_str())
+            .and_then(|p| p.strip_prefix('/'))
+        else {
+            continue;
+        };
+        if let Some((repo, after)) = path.split_once("/pulls/")
+            && let Some(number) = after.split('/').next().and_then(|n| n.parse().ok())
+            && repo.split('/').count() == 2
+        {
+            return Some(ItemRef::ForgejoPr {
+                instance: instance.clone(),
+                repo: repo.to_string(),
+                number,
+            });
+        }
+    }
+    if let Some(path) = address
+        .strip_prefix(hosts.github.as_str())
+        .and_then(|p| p.strip_prefix('/'))
+        && let Some((repo, after)) = path.split_once("/pull/")
+        && let Some(number) = after.split('/').next().and_then(|n| n.parse().ok())
+        && repo.split('/').count() == 2
+    {
+        return Some(ItemRef::GithubPr {
+            repo: repo.to_string(),
+            number,
+        });
+    }
     let last_number = |s: &str| s.rsplit('/').next().and_then(|n| n.parse::<u64>().ok());
     if clean.contains("/pullrequest/") {
         if let Some(id) = last_number(clean) {
@@ -365,6 +544,12 @@ pub fn fetch(cfg: &Config, item: &ItemRef, previous: Option<&ItemState>) -> Resu
         ItemRef::AdoPr { id } => fetch_pr(cfg, *id),
         ItemRef::WorkItem { id } => fetch_work_item(cfg, *id, previous),
         ItemRef::GitlabMr { project, iid } => fetch_mr(cfg, project, *iid),
+        ItemRef::GithubPr { repo, number } => fetch_github_pr(cfg, repo, *number),
+        ItemRef::ForgejoPr {
+            instance,
+            repo,
+            number,
+        } => fetch_forgejo_pr(cfg, instance, repo, *number),
         ItemRef::Branch { repo, branch } => fetch_branch(cfg, repo, branch),
         ItemRef::File { path } => Ok(fetch_file(path)),
         ItemRef::Url { url, title } => {
@@ -398,6 +583,9 @@ fn apply_discussions(state: &mut ItemState, discussions: &[Discussion]) {
 
 static ADO_LOGIN: OnceLock<String> = OnceLock::new();
 static GITLAB_LOGIN: OnceLock<String> = OnceLock::new();
+static GITHUB_LOGIN: OnceLock<String> = OnceLock::new();
+/// Your login on each Forgejo instance, by instance name.
+static FORGEJO_LOGINS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 /// Your login, looked up once it succeeds and kept for the rest of the run.
 fn login(
@@ -409,6 +597,19 @@ fn login(
     }
     let found = lookup().ok()?;
     Some(cell.get_or_init(|| found))
+}
+
+/// Your login on a Forgejo instance, looked up once it succeeds and kept for the rest of the run.
+fn forgejo_login(cfg: &forge::config::ForgejoConfig) -> Option<String> {
+    if let Some(login) = FORGEJO_LOGINS.lock().ok()?.get(&cfg.name) {
+        return Some(login.clone());
+    }
+    let found = forgejo::current_user(cfg).ok()?;
+    FORGEJO_LOGINS
+        .lock()
+        .ok()?
+        .insert(cfg.name.clone(), found.clone());
+    Some(found)
 }
 
 fn replies_due(me: Option<&str>, author: &str, discussions: &[Discussion]) -> usize {
@@ -631,6 +832,104 @@ fn fetch_mr(cfg: &Config, project: &str, iid: u64) -> Result<ItemState> {
     Ok(state)
 }
 
+/// The merged or closed state of a PR, which ends it.
+fn end_lifecycle(state: &mut ItemState, merged: bool, closed: bool) {
+    if merged {
+        state.status = "Merged".into();
+        state.tone = Tone::Good;
+        state.open = false;
+    } else if closed {
+        state.status = "Closed".into();
+        state.tone = Tone::Muted;
+        state.open = false;
+    }
+}
+
+/// Fills in what every PR shares: approval, head, link, text, author and comment threads.
+fn fill_review(
+    state: &mut ItemState,
+    item: &forge::model::Item,
+    discussions: &[Discussion],
+    me: Option<&str>,
+    conflicts: bool,
+) {
+    state.approved = matches!(item.status, Status::Approved | Status::Ready);
+    state.head = item.head_sha.clone();
+    state.url = Some(item.web_url.clone());
+    state.text = item.description.clone();
+    state.description = item.description.clone();
+    state.author = item.author.clone();
+    apply_discussions(state, discussions);
+    state.viewer = me.map(str::to_string);
+    if state.open {
+        state.conflicts = conflicts;
+        state.replies_due = replies_due(me, &item.author, discussions);
+    }
+}
+
+/// The CI state of a GitHub check rollup.
+fn github_ci(rollup: &str) -> Option<Ci> {
+    match rollup {
+        "SUCCESS" => Some(Ci::Passed),
+        "FAILURE" | "ERROR" => Some(Ci::Failed),
+        "PENDING" | "EXPECTED" => Some(Ci::Running),
+        _ => None,
+    }
+}
+
+/// The CI state of a Forgejo combined commit status.
+fn forgejo_ci(combined: &str) -> Option<Ci> {
+    match combined {
+        "success" | "warning" => Some(Ci::Passed),
+        "failure" | "error" => Some(Ci::Failed),
+        "pending" => Some(Ci::Running),
+        _ => None,
+    }
+}
+
+fn fetch_github_pr(cfg: &Config, repo: &str, number: u64) -> Result<ItemState> {
+    let gh = cfg.github()?;
+    let mut pr = github::pull_request(gh, repo, number)?;
+    let lifecycle = pr.state.clone().unwrap_or_default();
+    let conflicts = pr.mergeable.as_deref() == Some("CONFLICTING");
+    if conflicts {
+        pr.mergeable = None;
+    }
+    let ci = github::rollup_state(&pr).and_then(github_ci);
+    let item = github::item_from_pr(pr, &gh.owners);
+    let mut state = ItemState::new(
+        short_title(&item.title),
+        item.status.label(),
+        status_tone(item.status),
+    );
+    state.ci = ci;
+    end_lifecycle(&mut state, lifecycle == "MERGED", lifecycle == "CLOSED");
+    let discussions = github::discussions(gh, &item).unwrap_or_default();
+    let me = login(&GITHUB_LOGIN, || github::current_user(gh));
+    fill_review(&mut state, &item, &discussions, me, conflicts);
+    Ok(state)
+}
+
+fn fetch_forgejo_pr(cfg: &Config, instance: &str, repo: &str, number: u64) -> Result<ItemState> {
+    let fj = cfg.forgejo(instance)?;
+    let (mut pr, reviews, combined) = forgejo::fetch_pr(fj, repo, number)?;
+    let conflicts = pr.mergeable == Some(false);
+    pr.mergeable = None;
+    let ci = combined.as_deref().and_then(forgejo_ci);
+    let item = forgejo::item_from_pr(&pr, &reviews, combined.as_deref(), fj);
+    let mut state = ItemState::new(
+        short_title(&item.title),
+        item.status.label(),
+        status_tone(item.status),
+    );
+    state.ci = ci;
+    end_lifecycle(&mut state, pr.merged, pr.state == "closed");
+    let discussions = forgejo::discussions(fj, &item).unwrap_or_default();
+    let me = forgejo_login(fj);
+    fill_review(&mut state, &item, &discussions, me.as_deref(), conflicts);
+    Ok(state)
+}
+
 fn fetch_branch(cfg: &Config, repo: &Path, branch: &str) -> Result<ItemState> {
     let b = git::branch_state(repo, branch)?;
     let mut parts = Vec::new();
@@ -665,13 +964,55 @@ fn fetch_branch(cfg: &Config, repo: &Path, branch: &str) -> Result<ItemState> {
     Ok(state)
 }
 
+/// Where a repository is hosted, with the forges ctx is configured for told apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hosted {
+    Ado { repo: String },
+    GitLab { project: String },
+    GitHub { repo: String },
+    Forgejo { instance: String, repo: String },
+    Other,
+}
+
+/// Reads where a remote URL points. `git::parse_remote` takes any host it does not know for
+/// GitLab, so a host that matches the GitHub host or a Forgejo instance is told apart here. A
+/// Forgejo instance whose SSH host differs from its web host is not recognized.
+pub fn hosted(hosts: &Hosts, url: &str) -> Hosted {
+    match git::parse_remote(url) {
+        git::Remote::Ado { repo } => Hosted::Ado { repo },
+        git::Remote::GitLab { host, project } => {
+            let forgejo = hosts
+                .forgejo
+                .iter()
+                .find(|(_, root)| bare_host(root).eq_ignore_ascii_case(&host));
+            match forgejo {
+                Some((instance, root)) => {
+                    let path = root.split_once('/').map_or("", |(_, p)| p);
+                    let repo = project
+                        .strip_prefix(path)
+                        .map_or(project.as_str(), |r| r.trim_start_matches('/'));
+                    Hosted::Forgejo {
+                        instance: instance.clone(),
+                        repo: repo.to_string(),
+                    }
+                }
+                None if host.eq_ignore_ascii_case(&hosts.github) => {
+                    Hosted::GitHub { repo: project }
+                }
+                None => Hosted::GitLab { project },
+            }
+        }
+        git::Remote::Other => Hosted::Other,
+    }
+}
+
 /// The PRs or MRs whose source branch is `branch`.
 fn branch_reviews(cfg: &Config, repo: &Path, branch: &str) -> Vec<ItemRef> {
     let Ok(url) = git::remote_url(repo) else {
         return Vec::new();
     };
-    match git::parse_remote(&url) {
-        git::Remote::Ado { repo } => cfg
+    let found: Result<Vec<ItemRef>> = match hosted(&Hosts::of(cfg), &url) {
+        Hosted::Ado { repo } => cfg
             .ado()
             .and_then(|ado| ado::prs_for_branch(ado, &repo, branch))
             .map(|prs| {
@@ -680,9 +1021,8 @@ fn branch_reviews(cfg: &Config, repo: &Path, branch: &str) -> Vec<ItemRef> {
                         id: pr.pull_request_id,
                     })
                     .collect()
-            })
-            .unwrap_or_default(),
-        git::Remote::GitLab { project, .. } => cfg
+            }),
+        Hosted::GitLab { project } => cfg
             .gitlab()
             .and_then(|gl| gitlab::mrs_for_branch(gl, &project, branch))
             .map(|mrs| {
@@ -692,10 +1032,35 @@ fn branch_reviews(cfg: &Config, repo: &Path, branch: &str) -> Vec<ItemRef> {
                         iid: mr.iid,
                     })
                     .collect()
-            })
-            .unwrap_or_default(),
-        git::Remote::Other => Vec::new(),
-    }
+            }),
+        Hosted::GitHub { repo } => cfg
+            .github()
+            .and_then(|gh| github::prs_for_branch(gh, &repo, branch))
+            .map(|numbers| {
+                numbers
+                    .into_iter()
+                    .map(|number| ItemRef::GithubPr {
+                        repo: repo.clone(),
+                        number,
+                    })
+                    .collect()
+            }),
+        Hosted::Forgejo { instance, repo } => cfg
+            .forgejo(&instance)
+            .and_then(|fj| forgejo::prs_for_branch(fj, &repo, branch))
+            .map(|numbers| {
+                numbers
+                    .into_iter()
+                    .map(|number| ItemRef::ForgejoPr {
+                        instance: instance.clone(),
+                        repo: repo.clone(),
+                        number,
+                    })
+                    .collect()
+            }),
+        Hosted::Other => Ok(Vec::new()),
+    };
+    found.unwrap_or_default()
 }
 
 const MAX_INDEXED_FILE: u64 = 512 * 1024;
@@ -792,6 +1157,13 @@ mod tests {
             cwd: Path::new("/nonexistent"),
             gitlab_host: Some("gitlab.example.com"),
             gitlab_group: Some("group"),
+            hosts: Hosts {
+                github: "github.com".into(),
+                forgejo: vec![
+                    ("Codeberg".into(), "codeberg.org".into()),
+                    ("Work".into(), "forge.example.org/git".into()),
+                ],
+            },
         }
     }
 
@@ -801,6 +1173,7 @@ mod tests {
             cwd: Path::new("/nonexistent"),
             gitlab_host: None,
             gitlab_group: None,
+            hosts: Hosts::default(),
         };
         let err = parse("parser!3", &ctx).unwrap_err().to_string();
         assert_eq!(err, "set group under [gitlab] to use project!number");
@@ -904,6 +1277,214 @@ mod tests {
     }
 
     #[test]
+    fn github_and_forgejo_prs_parse_from_urls_and_short_forms() {
+        let gh = |repo: &str, number| ItemRef::GithubPr {
+            repo: repo.into(),
+            number,
+        };
+        let fj = |instance: &str, repo: &str, number| ItemRef::ForgejoPr {
+            instance: instance.into(),
+            repo: repo.into(),
+            number,
+        };
+        let cases = [
+            ("https://github.com/org/app/pull/12", gh("org/app", 12)),
+            (
+                "https://github.com/org/app/pull/12/files#diff",
+                gh("org/app", 12),
+            ),
+            ("org/app#12", gh("org/app", 12)),
+            (
+                "https://codeberg.org/org/app/pulls/7",
+                fj("Codeberg", "org/app", 7),
+            ),
+            (
+                "https://forge.example.org/git/team/lib/pulls/3",
+                fj("Work", "team/lib", 3),
+            ),
+            ("codeberg:org/app#7", fj("Codeberg", "org/app", 7)),
+            ("Work:team/lib#3", fj("Work", "team/lib", 3)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse(input, &ctx()).unwrap(), expected, "{input}");
+        }
+        let not_prs = [
+            "https://github.com/org/app/issues/12",
+            "https://codeberg.org/org/app/issues/7",
+            "https://gitlab.example.com/org/app/pull/12",
+        ];
+        for input in not_prs {
+            assert!(
+                matches!(parse(input, &ctx()).unwrap(), ItemRef::Url { .. }),
+                "{input}"
+            );
+        }
+        assert!(
+            parse("Other:org/app#7", &ctx()).is_err(),
+            "an unknown instance"
+        );
+        assert!(parse("branch:feature/x#3", &ctx()).is_err(), "not a PR");
+        assert_eq!(
+            parse("#456", &ctx()).unwrap(),
+            ItemRef::WorkItem { id: 456 }
+        );
+
+        assert_eq!(parse_ref("github-pr:org/app#12"), Some(gh("org/app", 12)));
+        assert_eq!(
+            parse_ref("group/x:org/app#7"),
+            None,
+            "no instance name has a slash"
+        );
+        assert_eq!(
+            parse_ref("forgejo-pr:Codeberg:org/app#7"),
+            Some(fj("Codeberg", "org/app", 7))
+        );
+        assert_eq!(
+            parse_ref("https://github.com/org/app/pull/12"),
+            Some(gh("org/app", 12))
+        );
+    }
+
+    #[test]
+    fn remotes_on_github_and_forgejo_hosts_are_told_apart_from_gitlab() {
+        let hosts = ctx().hosts;
+        let cases = [
+            (
+                "git@github.com:org/app.git",
+                Hosted::GitHub {
+                    repo: "org/app".into(),
+                },
+            ),
+            (
+                "https://github.com/org/app",
+                Hosted::GitHub {
+                    repo: "org/app".into(),
+                },
+            ),
+            (
+                "git@codeberg.org:org/app.git",
+                Hosted::Forgejo {
+                    instance: "Codeberg".into(),
+                    repo: "org/app".into(),
+                },
+            ),
+            (
+                "https://forge.example.org/git/team/lib.git",
+                Hosted::Forgejo {
+                    instance: "Work".into(),
+                    repo: "team/lib".into(),
+                },
+            ),
+            (
+                "git@gitlab.example.com:group/parser.git",
+                Hosted::GitLab {
+                    project: "group/parser".into(),
+                },
+            ),
+            ("/local/path", Hosted::Other),
+        ];
+        for (url, expected) in cases {
+            assert_eq!(hosted(&hosts, url), expected, "{url}");
+        }
+    }
+
+    /// Fetches the items in `CTX_LIVE_ITEMS`, separated by spaces, with the config in
+    /// `CTX_CONFIG_HOME`, and prints what ctx shows for each.
+    #[test]
+    #[ignore = "talks to the configured forges"]
+    fn live_items() {
+        let cfg = crate::config::load().unwrap();
+        let items = std::env::var("CTX_LIVE_ITEMS").unwrap_or_default();
+        for input in items.split_whitespace() {
+            let item = parse_ref(input)
+                .or_else(|| {
+                    let ctx = ParseContext {
+                        cwd: Path::new("/"),
+                        gitlab_host: None,
+                        gitlab_group: None,
+                        hosts: Hosts::of(&cfg),
+                    };
+                    parse(input, &ctx).ok()
+                })
+                .unwrap_or_else(|| panic!("not an item: {input}"));
+            let state = fetch(&cfg, &item, None).unwrap();
+            println!(
+                "{} {:?}\n  {} | {} {:?} open={} approved={} ci={:?} conflicts={} replies_due={} \
+                 threads={} author={} viewer={:?}\n  {:?}",
+                item.key(),
+                item.label(),
+                state.title,
+                state.status,
+                state.tone,
+                state.open,
+                state.approved,
+                state.ci,
+                state.conflicts,
+                state.replies_due,
+                state.conversation.len(),
+                state.author,
+                state.viewer,
+                state.url,
+            );
+            assert!(!state.title.is_empty() && state.url.is_some(), "{input}");
+        }
+    }
+
+    #[test]
+    fn hosts_come_from_the_config() {
+        let cfg = crate::config::parse(
+            "[github]\nhost = \"https://git.example.com/\"\n\
+             [[forgejo]]\nname = \"Work\"\nhost = \"https://forge.example.org/git/\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Hosts::of(&cfg),
+            Hosts {
+                github: "git.example.com".into(),
+                forgejo: vec![("Work".into(), "forge.example.org/git".into())],
+            }
+        );
+        assert_eq!(
+            Hosts::of(&crate::config::parse("").unwrap()),
+            Hosts::default()
+        );
+    }
+
+    #[test]
+    fn ci_states_follow_the_forge_words() {
+        assert_eq!(github_ci("SUCCESS"), Some(Ci::Passed));
+        assert_eq!(github_ci("ERROR"), Some(Ci::Failed));
+        assert_eq!(github_ci("FAILURE"), Some(Ci::Failed));
+        assert_eq!(github_ci("EXPECTED"), Some(Ci::Running));
+        assert_eq!(github_ci("PENDING"), Some(Ci::Running));
+        assert_eq!(forgejo_ci("warning"), Some(Ci::Passed));
+        assert_eq!(forgejo_ci("success"), Some(Ci::Passed));
+        assert_eq!(forgejo_ci("error"), Some(Ci::Failed));
+        assert_eq!(forgejo_ci("failure"), Some(Ci::Failed));
+        assert_eq!(forgejo_ci("pending"), Some(Ci::Running));
+        assert_eq!(forgejo_ci(""), None);
+    }
+
+    #[test]
+    fn a_merged_or_closed_pr_is_no_longer_open() {
+        let mut merged = ItemState::new("t", "Active", Tone::Neutral);
+        end_lifecycle(&mut merged, true, true);
+        assert_eq!(
+            (merged.status.as_str(), merged.tone, merged.open),
+            ("Merged", Tone::Good, false)
+        );
+        let mut closed = ItemState::new("t", "Active", Tone::Neutral);
+        end_lifecycle(&mut closed, false, true);
+        assert_eq!(
+            (closed.status.as_str(), closed.tone, closed.open),
+            ("Closed", Tone::Muted, false)
+        );
+        let mut open = ItemState::new("t", "Active", Tone::Neutral);
+        end_lifecycle(&mut open, false, false);
+        assert!(open.open);
+    }
+
+    #[test]
     fn keys_tell_items_apart() {
         let mr = ItemRef::GitlabMr {
             project: "group/parser".into(),
@@ -911,6 +1492,21 @@ mod tests {
         };
         assert_eq!(mr.key(), "mr-group/parser!9");
         assert_eq!(mr.label(), "parser!9");
+        let gh = ItemRef::GithubPr {
+            repo: "org/app".into(),
+            number: 9,
+        };
+        let fj = ItemRef::ForgejoPr {
+            instance: "Codeberg".into(),
+            repo: "org/app".into(),
+            number: 9,
+        };
+        assert_eq!(gh.key(), "gh-org/app#9");
+        assert_eq!(fj.key(), "fj-Codeberg:org/app#9");
+        assert_eq!((gh.label(), fj.label()), ("app#9".into(), "app#9".into()));
+        assert_eq!(gh.describe(), "PR app#9");
+        assert!(gh.is_review() && fj.is_review() && fj.is_remote());
+        assert!(!ItemRef::WorkItem { id: 9 }.is_review());
         assert_ne!(
             ItemRef::AdoPr { id: 9 }.key(),
             ItemRef::WorkItem { id: 9 }.key()

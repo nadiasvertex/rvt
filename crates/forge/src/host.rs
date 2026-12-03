@@ -141,6 +141,11 @@ impl<'a> Forge<'a> {
         }
     }
 
+    /// Whether `resolve` can close a thread. Forgejo's API has no call for it.
+    pub fn resolves_threads(&self) -> bool {
+        !matches!(self, Forge::Forgejo(_))
+    }
+
     /// Starts a new thread on the item as a whole.
     pub fn comment(&self, item: &Item, body: &str) -> Result<()> {
         match self {

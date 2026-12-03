@@ -271,7 +271,7 @@ fn check(cfg: &Config, path: &Path) -> Result<()> {
     if let Some(github) = &cfg.github {
         github.check(path)?;
     }
-    check_forgejo(&cfg.forgejo, path)
+    check_forgejo(&cfg.forgejo, true, path)
 }
 
 pub fn parse(text: &str) -> Result<Config> {

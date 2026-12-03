@@ -46,6 +46,7 @@ pub struct User {
 
 #[derive(Debug, Deserialize)]
 struct SearchHit {
+    number: u64,
     repository: SearchRepo,
 }
 
@@ -60,6 +61,11 @@ pub struct Pr {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
+    /// `open` or `closed`. A merged PR is closed and has `merged` set.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub merged: bool,
     #[serde(default)]
     pub draft: bool,
     /// False when the PR has conflicts. Missing while Forgejo has not checked yet.
@@ -382,12 +388,63 @@ fn item_with_details(cfg: &ForgejoConfig, client: &Client, pr: &Pr) -> Result<It
         .as_ref()
         .map(|r| r.full_name.clone())
         .context("Forgejo gave a PR without its repository")?;
+    let (reviews, ci) = reviews_and_ci(client, &repo, pr)?;
+    Ok(item_from_pr(pr, &reviews, ci.as_deref(), cfg))
+}
+
+/// The PR's reviews, and the combined state of its head commit's statuses when it has any.
+fn reviews_and_ci(client: &Client, repo: &str, pr: &Pr) -> Result<(Vec<Review>, Option<String>)> {
     let reviews: Vec<Review> =
         client.pages(&format!("repos/{repo}/pulls/{}/reviews", pr.number))?;
     let combined: CombinedStatus =
         client.get(&format!("repos/{repo}/commits/{}/status", pr.head.sha))?;
-    let ci = (combined.total_count > 0).then_some(combined.state.as_str());
-    Ok(item_from_pr(pr, &reviews, ci, cfg))
+    let ci = (combined.total_count > 0).then_some(combined.state);
+    Ok((reviews, ci))
+}
+
+/// One PR by `owner/name` and number, whatever its state, with its reviews and the combined
+/// state of its head commit's statuses.
+pub fn fetch_pr(
+    cfg: &ForgejoConfig,
+    repo: &str,
+    number: u64,
+) -> Result<(Pr, Vec<Review>, Option<String>)> {
+    let client = Client::new(cfg)?;
+    let pr: Pr = client.get(&format!("repos/{repo}/pulls/{number}"))?;
+    let (reviews, ci) = reviews_and_ci(&client, repo, &pr)?;
+    Ok((pr, reviews, ci))
+}
+
+/// The numbers of the PRs in any state whose head is `branch` in `repo`. Older Forgejo versions
+/// ignore the head filter, so the head is checked here as well.
+pub fn prs_for_branch(cfg: &ForgejoConfig, repo: &str, branch: &str) -> Result<Vec<u64>> {
+    let encoded = branch
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('&', "%26");
+    let prs: Vec<Pr> = Client::new(cfg)?.get(&format!(
+        "repos/{repo}/pulls?state=all&head={encoded}&limit={PAGE_SIZE}"
+    ))?;
+    Ok(prs
+        .into_iter()
+        .filter(|p| p.head.name == branch)
+        .map(|p| p.number)
+        .collect())
+}
+
+/// Your open PRs on the instance, as `owner/name` and number. Without a token there is no you,
+/// and the list is empty.
+pub fn my_prs(cfg: &ForgejoConfig) -> Result<Vec<(String, u64)>> {
+    let client = Client::new(cfg)?;
+    if client.token.is_none() {
+        return Ok(Vec::new());
+    }
+    let hits: Vec<SearchHit> =
+        client.pages("repos/issues/search?type=pulls&state=open&created=true")?;
+    Ok(hits
+        .into_iter()
+        .map(|h| (h.repository.full_name, h.number))
+        .collect())
 }
 
 /// Each reviewer's latest review that approves or asks for changes. A dismissed review counts as
@@ -773,6 +830,12 @@ mod tests {
             token_env: None,
             token_command: None,
         }
+    }
+
+    #[test]
+    fn forgejo_threads_cannot_be_resolved_through_the_api() {
+        let cfg = cfg(&[]);
+        assert!(!crate::Forge::Forgejo(&cfg).resolves_threads());
     }
 
     fn pr(edit: impl FnOnce(&mut Value)) -> Pr {

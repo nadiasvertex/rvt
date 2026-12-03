@@ -26,7 +26,7 @@ const MIN_SEARCH_PAGE_SIZE: u32 = 5;
 const MAX_QUERY_LEN: usize = 240;
 const OPEN_PRS: &str = "is:pr is:open archived:false";
 
-const PR_FIELDS: &str = "id number title body isDraft url createdAt mergeable \
+const PR_FIELDS: &str = "id number title body state isDraft url createdAt mergeable \
     reviewDecision headRefName baseRefName headRefOid repository { nameWithOwner } \
     author { login ... on User { name } } \
     reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } ... on Team { slug } } } } \
@@ -51,6 +51,9 @@ pub struct Pr {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    #[serde(default)]
+    pub state: Option<String>,
     #[serde(default)]
     pub is_draft: bool,
     pub url: String,
@@ -376,6 +379,60 @@ fn timed_out(e: &anyhow::Error) -> bool {
     message.contains("HTTP 502") || message.contains("HTTP 504")
 }
 
+/// One PR by `owner/name` and number, whatever its state.
+pub fn pull_request(cfg: &GitHubConfig, repo: &str, number: u64) -> Result<Pr> {
+    let (owner, name) = repo
+        .split_once('/')
+        .with_context(|| format!("not an owner/name repository: {repo}"))?;
+    let text = format!(
+        "query($owner: String!, $name: String!, $number: Int!) {{ \
+         repository(owner: $owner, name: $name) {{ pullRequest(number: $number) {{ {PR_FIELDS} }} }} }}"
+    );
+    let mut data = graphql(
+        cfg,
+        &text,
+        json!({ "owner": owner, "name": name, "number": number }),
+    )?;
+    serde_json::from_value(data["repository"]["pullRequest"].take())
+        .with_context(|| format!("GitHub has no PR {repo}#{number}"))
+}
+
+/// The state of the check rollup on the PR's head commit, such as `SUCCESS` or `FAILURE`.
+pub fn rollup_state(pr: &Pr) -> Option<&str> {
+    pr.commits
+        .nodes
+        .last()
+        .and_then(|c| c.commit.status_check_rollup.as_ref())
+        .map(|r| r.state.as_str())
+}
+
+#[derive(Debug, Deserialize)]
+struct Numbered {
+    number: u64,
+}
+
+/// The numbers of the PRs in any state whose head is `branch` in `repo`, newest first.
+pub fn prs_for_branch(cfg: &GitHubConfig, repo: &str, branch: &str) -> Result<Vec<u64>> {
+    let owner = repo.split('/').next().unwrap_or(repo);
+    let branch = branch
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('&', "%26");
+    let prs: Vec<Numbered> = api(
+        cfg,
+        &format!("repos/{repo}/pulls?state=all&head={owner}:{branch}&per_page=20"),
+    )?;
+    Ok(prs.into_iter().map(|p| p.number).collect())
+}
+
+/// Your open PRs anywhere on the host, as `owner/name` and number.
+pub fn my_prs(cfg: &GitHubConfig) -> Result<Vec<(String, u64)>> {
+    Ok(search(cfg, &format!("{OPEN_PRS} author:@me"))?
+        .into_iter()
+        .map(|pr| (pr.repository.name_with_owner, pr.number))
+        .collect())
+}
+
 /// A failing check rollup outranks the review decision, as a failed pipeline does on GitLab. The
 /// list leaves out GitHub's merge state, which takes GitHub seconds per page to work out, so an
 /// approved PR is Ready when it merges cleanly and its checks pass, whatever branch protection
@@ -387,12 +444,7 @@ pub fn status_of(pr: &Pr) -> Status {
     if pr.mergeable.as_deref() == Some("CONFLICTING") {
         return Status::Conflicts;
     }
-    let rollup = pr
-        .commits
-        .nodes
-        .last()
-        .and_then(|c| c.commit.status_check_rollup.as_ref());
-    match rollup.map(|r| r.state.as_str()) {
+    match rollup_state(pr) {
         Some("FAILURE" | "ERROR") => return Status::CiFailed,
         Some("PENDING" | "EXPECTED") => return Status::CiRunning,
         _ => {}

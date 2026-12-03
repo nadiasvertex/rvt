@@ -11,7 +11,7 @@ use forge::claude::{self, READ_ONLY_TOOLS, Request};
 use forge::git::{Remote, Worktree};
 pub use forge::model::{Comment, Discussion, DiscussionNote, Item, Status, ThreadStatus};
 use forge::model::{Resolution, comments_of};
-use forge::{ado, git, gitlab};
+use forge::{ado, forgejo, git, github, gitlab};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -199,6 +199,22 @@ fn forge_item(cfg: &Config, item: &ItemRef) -> Result<Item> {
                 &gl.group,
             ))
         }
+        ItemRef::GithubPr { repo, number } => {
+            let gh = cfg.github()?;
+            Ok(github::item_from_pr(
+                github::pull_request(gh, repo, *number)?,
+                &gh.owners,
+            ))
+        }
+        ItemRef::ForgejoPr {
+            instance,
+            repo,
+            number,
+        } => {
+            let fj = cfg.forgejo(instance)?;
+            let (pr, reviews, ci) = forgejo::fetch_pr(fj, repo, *number)?;
+            Ok(forgejo::item_from_pr(&pr, &reviews, ci.as_deref(), fj))
+        }
         _ => bail!("only PRs and MRs have threads to answer"),
     }
 }
@@ -208,6 +224,8 @@ fn forge<'a>(cfg: &'a Config, item: &ItemRef) -> Result<Forge<'a>> {
     match item {
         ItemRef::AdoPr { .. } => Ok(Forge::ado(cfg.ado()?)),
         ItemRef::GitlabMr { .. } => Ok(Forge::GitLab(cfg.gitlab()?)),
+        ItemRef::GithubPr { .. } => Ok(Forge::GitHub(cfg.github()?)),
+        ItemRef::ForgejoPr { instance, .. } => Ok(Forge::Forgejo(cfg.forgejo(instance)?)),
         _ => bail!("only PRs and MRs have threads to answer"),
     }
 }
@@ -539,6 +557,8 @@ pub fn run(
 pub struct Posted {
     pub replied: bool,
     pub resolved: bool,
+    /// The thread was to be resolved, but the forge cannot resolve threads through its API.
+    pub left_open: bool,
     pub error: Option<String>,
 }
 
@@ -584,7 +604,9 @@ pub fn post(
                 }
                 done.replied = true;
             }
-            if r.resolve && !r.resolved {
+            if r.resolve && !r.resolved && !forge.resolves_threads() {
+                done.left_open = true;
+            } else if r.resolve && !r.resolved {
                 step("resolving thread");
                 match forge.resolve(&pr, &r.thread_id, resolution(r.assessment)) {
                     Ok(()) => done.resolved = true,
@@ -604,12 +626,32 @@ fn resolution(assessment: Assessment) -> Resolution {
     }
 }
 
-/// What posting did in all: replies posted, threads resolved, and the first error.
+/// What posting did in all: replies posted, threads resolved, threads left for you to resolve on
+/// the forge's page, and the first error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostSummary {
     pub replied: usize,
     pub resolved: usize,
+    pub left_open: usize,
     pub error: Option<String>,
+}
+
+impl PostSummary {
+    /// A sentence about the threads left open, when there are any.
+    pub fn left_open_note(&self) -> Option<String> {
+        match self.left_open {
+            0 => None,
+            1 => Some(
+                "Resolve 1 thread on the PR's page. Forgejo cannot resolve threads through its \
+                 API."
+                    .into(),
+            ),
+            n => Some(format!(
+                "Resolve {n} threads on the PR's page. Forgejo cannot resolve threads through \
+                 its API."
+            )),
+        }
+    }
 }
 
 /// Marks what posted and unchecks the responses that are done.
@@ -621,6 +663,10 @@ pub fn record_posts(evaluation: &mut Evaluation, outcome: &Outcome) -> PostSumma
         };
         r.posted |= done.replied;
         r.resolved |= done.resolved;
+        if done.left_open {
+            r.resolve = false;
+            summary.left_open += 1;
+        }
         summary.replied += usize::from(done.replied);
         summary.resolved += usize::from(done.resolved);
         match &done.error {
@@ -653,7 +699,8 @@ pub fn fetch(cfg: &Config, item: &ItemRef) -> Result<PrView> {
     Ok(PrView { pr, threads })
 }
 
-/// Posts `body` as a reply on one thread, and resolves the thread when `resolve` is set.
+/// Posts `body` as a reply on one thread, and resolves the thread when `resolve` is set and the
+/// forge can. Returns whether the thread was resolved.
 pub fn reply_to(
     cfg: &Config,
     item: &ItemRef,
@@ -661,15 +708,16 @@ pub fn reply_to(
     thread_id: &str,
     body: &str,
     resolve: bool,
-) -> Result<()> {
+) -> Result<bool> {
     let forge = forge(cfg, item)?;
     if !body.trim().is_empty() {
         forge.reply(pr, thread_id, body)?;
     }
-    if resolve {
+    if resolve && forge.resolves_threads() {
         forge.resolve(pr, thread_id, Resolution::Fixed)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Starts a new comment thread on the PR as a whole.
@@ -707,6 +755,12 @@ pub fn cli_ref(item: &ItemRef) -> String {
     match item {
         ItemRef::AdoPr { id } => format!("pr:{id}"),
         ItemRef::GitlabMr { project, iid } => format!("{project}!{iid}"),
+        ItemRef::GithubPr { repo, number } => format!("{repo}#{number}"),
+        ItemRef::ForgejoPr {
+            instance,
+            repo,
+            number,
+        } => format!("{instance}:{repo}#{number}"),
         other => other.label(),
     }
 }
@@ -1003,6 +1057,7 @@ mod tests {
         let done = |replied, resolved, error: Option<&str>| Posted {
             replied,
             resolved,
+            left_open: false,
             error: error.map(str::to_string),
         };
         let outcome = vec![
@@ -1015,6 +1070,7 @@ mod tests {
             PostSummary {
                 replied: 2,
                 resolved: 1,
+                left_open: 0,
                 error: Some("could not resolve: 403".into())
             }
         );
@@ -1071,11 +1127,41 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_the_forge_cannot_resolve_is_left_open_and_unchecked() {
+        let mut e = evaluation();
+        e.responses[0].selected = true;
+        e.responses[0].resolve = true;
+        let left = Posted {
+            replied: true,
+            left_open: true,
+            ..Posted::default()
+        };
+        let summary = record_posts(&mut e, &vec![(0, left)]);
+        assert_eq!(
+            (summary.replied, summary.resolved, summary.left_open),
+            (1, 0, 1)
+        );
+        assert!(!e.responses[0].resolve && !e.responses[0].selected);
+        assert!(!e.responses[0].needs_post(), "it is not posted again");
+        assert_eq!(
+            summary.left_open_note().as_deref(),
+            Some(
+                "Resolve 1 thread on the PR's page. Forgejo cannot resolve threads through its API."
+            )
+        );
+        assert_eq!(PostSummary::default().left_open_note(), None);
+    }
+
+    #[test]
     fn cli_refs_parse_back_to_the_item() {
         let ctx = crate::item::ParseContext {
             cwd: Path::new("/"),
             gitlab_host: Some("gitlab.example.com"),
             gitlab_group: Some("group"),
+            hosts: crate::item::Hosts {
+                github: "github.com".into(),
+                forgejo: vec![("Codeberg".into(), "codeberg.org".into())],
+            },
         };
         for item in [
             ItemRef::AdoPr { id: 4711 },
@@ -1083,8 +1169,18 @@ mod tests {
                 project: "group/svc".into(),
                 iid: 78,
             },
+            ItemRef::GithubPr {
+                repo: "org/app".into(),
+                number: 12,
+            },
+            ItemRef::ForgejoPr {
+                instance: "Codeberg".into(),
+                repo: "org/app".into(),
+                number: 12,
+            },
         ] {
             assert_eq!(crate::item::parse(&cli_ref(&item), &ctx).unwrap(), item);
+            assert_eq!(crate::item::parse_ref(&cli_ref(&item)), Some(item.clone()));
         }
     }
 

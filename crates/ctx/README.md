@@ -1,8 +1,8 @@
 # ctx
 
 ctx keeps the pieces of each piece of work together as a project and brings back your place when
-you return to it. A project groups ADO PRs and work items, GitLab MRs, git branches, files, URLs and
-research notes. Freezing a project writes a short handoff and saves a snapshot of its items, so
+you return to it. A project groups ADO PRs and work items, GitLab MRs, GitHub and Forgejo PRs, git branches,
+files, URLs and research notes. Freezing a project writes a short handoff and saves a snapshot of its items, so
 coming back shows what changed since you left. Wait conditions on live or frozen projects clear
 themselves, so projects that are ready to work on come to the top.
 
@@ -93,6 +93,8 @@ card opens, names the change and dims the answer until you check again. It uses 
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
 PR in the browser. You can reply to any open thread, resolve it, or add a comment on the PR.
+Forgejo's API cannot resolve threads, so ctx posts the reply and asks you to resolve a Forgejo
+thread on the PR's page.
 
 Hovering over an open PR, MR or work item in the panel shows a Wait button. It opens the wait
 dialog with only what ctx can watch on that item: any activity, CI finishing on a PR or MR, and
@@ -130,12 +132,19 @@ Build and install both binaries from the repository root:
 just install
 ```
 
-ctx uses the same `az`, `glab` and `claude` logins as rvt. The first run writes
-`~/.config/ctx/config.toml` and stops until you fill in `[ado]`, `[gitlab]`, or both. These take
-the same fields as rvt's (see [the rvt README](../../README.md#configuration)). ctx also reads
+ctx uses the same `az`, `glab`, `gh` and `claude` logins as rvt. The first run writes
+`~/.config/ctx/config.toml` and stops until you fill in at least one of `[ado]`, `[gitlab]`,
+`[github]` and `[[forgejo]]`. These take the same fields as rvt's (see
+[the rvt README](../../README.md#configuration)), except that `owners` is optional in
+`[github]` and `[[forgejo]]`. ctx follows the PRs you add rather than listing a board, so owners
+only shorten repository names. ctx also reads
 `ado.work_item_types` and `ado.done_states`, which choose the work items listed as yours. Their
 defaults, `Bug` and `Product Backlog Item` until `Done`, `Removed` or `Closed`, match the Scrum
-process. Without `[ado]`, ctx skips ADO items, and without `[gitlab]`, it skips GitLab items.
+process. Without `[ado]`, ctx skips ADO items, and the same holds for the other forges.
+A GitHub PR is named `owner/repo#12` and a Forgejo PR `Codeberg:owner/repo#12`, where `Codeberg`
+is the `name` of its `[[forgejo]]` section. Their URLs work as well. A Forgejo instance without a
+token shows public repositories only, cannot post replies, and finds none of your PRs for the home
+screen.
 The `[workspace]` section was called `[tmux]` before, and ctx still reads it under that name.
 
 To let Claude Code sessions clear waits, merge the output of `ctx hooks` into the
@@ -162,6 +171,7 @@ default to that terminal's project, which the app names in `CTX_PROJECT`.
 - `ctx run -- <command>` runs a command and makes the project wait until it exits.
 - `ctx respond post <item>` posts the checked replies saved for a PR or MR in the project and
   resolves the threads marked to resolve. Claude runs it after it pushes fixes the app handed it.
+  On a Forgejo PR it posts the replies and lists the threads left for you to resolve.
 - `ctx summarize <project>` and `ctx brief <project>` ask Claude for a summary of the last
   handoff or a brief on picking the project back up.
 

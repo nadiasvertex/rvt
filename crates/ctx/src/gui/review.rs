@@ -332,6 +332,9 @@ impl ReviewView {
                     count(summary.replied, "reply", "replies"),
                     count(summary.resolved, "thread", "threads"),
                 );
+                if let Some(note) = summary.left_open_note() {
+                    text.push_str(&format!(" {note}"));
+                }
                 if let Some(e) = &summary.error {
                     text.push_str(&format!(" {e}"));
                 }
@@ -424,10 +427,16 @@ impl ReviewView {
             window,
             cx,
             move |_| respond::reply_to(&config, &item, &pr, &thread, &body, resolve),
-            move |v, result: Result<()>, window, cx| match result {
-                Ok(()) => {
+            move |v, result: Result<bool>, window, cx| match result {
+                Ok(resolved) => {
                     v.manual.remove(&id);
-                    v.message = Some(("Posted.".into(), false));
+                    let text = if resolve && !resolved {
+                        "Posted. Resolve the thread on the PR's page. Forgejo cannot resolve \
+                         threads through its API."
+                    } else {
+                        "Posted."
+                    };
+                    v.message = Some((text.into(), false));
                     v.fetch(window, cx);
                 }
                 Err(e) => v.message = Some((format!("Could not post: {e:#}"), true)),

@@ -63,6 +63,8 @@ Name each item as one shell argument:
 | Azure DevOps PR | `pr:123` or its URL |
 | Work item | `wi:456` or its URL (a bare `#456` starts a shell comment) |
 | GitLab MR | `group/project!78`, `!78` inside the repository, or its URL |
+| GitHub PR | `owner/repo#12` or its URL |
+| Forgejo PR | `Codeberg:owner/repo#12`, with the instance's name from the config, or its URL |
 | Current branch | `branch` (run it from the repository) |
 | Another branch | `branch:name` (run it from the repository) |
 
