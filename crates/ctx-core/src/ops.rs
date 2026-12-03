@@ -988,6 +988,39 @@ mod tests {
     }
 
     #[test]
+    fn finishing_a_blocked_step_removes_the_wait_it_set() {
+        let _home = TempHome::new("ops-step-done-wait");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        block_step(&terminals, "work", &plan.slug, "s1", make_test(), &user()).unwrap();
+        crate::planning::change("work", &plan.slug, &user(), |p| {
+            Ok(((), p.done(&p.find_step("s1")?, "checked")?))
+        })
+        .unwrap();
+        assert!(!store::load("work").unwrap().waiting());
+    }
+
+    #[test]
+    fn finishing_a_blocked_step_keeps_a_wait_that_is_not_its_own() {
+        let _home = TempHome::new("ops-step-done-other-wait");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let review = Condition::Manual {
+            text: "jdoe's review".into(),
+        };
+        set_wait(&terminals, "work", Some(review)).unwrap();
+        block_step(&terminals, "work", &plan.slug, "s1", make_test(), &user()).unwrap();
+        crate::planning::change("work", &plan.slug, &user(), |p| {
+            Ok(((), p.skip(&p.find_step("s1")?, "not needed")?))
+        })
+        .unwrap();
+        let project = store::load("work").unwrap();
+        assert_eq!(project.wait.unwrap().condition.describe(), "jdoe's review");
+    }
+
+    #[test]
     fn a_freeze_entry_names_one_wait() {
         let handoff = Handoff {
             time: Utc::now(),

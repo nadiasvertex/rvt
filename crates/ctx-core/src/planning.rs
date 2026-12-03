@@ -137,13 +137,44 @@ pub fn change<T>(
     apply: impl FnOnce(&mut Plan) -> Result<(T, Vec<Change>)>,
 ) -> Result<(Plan, T)> {
     let mut changes = Vec::new();
+    let mut released = Vec::new();
     let (plan, value) = storage::update(project, plan, stamp, |p| {
+        let blocked: Vec<(StepId, String)> = p
+            .steps
+            .iter()
+            .filter_map(|s| match &s.status {
+                StepStatus::Blocked { on } => Some((s.id.clone(), on.describe())),
+                _ => None,
+            })
+            .collect();
         let (value, made) = apply(p)?;
+        released = blocked
+            .into_iter()
+            .filter(|(id, _)| p.step(id).is_some_and(|s| s.status.is_finished()))
+            .map(|(_, said)| said)
+            .collect();
         changes = made.clone();
         Ok((value, made))
     })?;
     record(project, &plan, stamp, &changes)?;
+    release_wait(project, &released)?;
     Ok((plan, value))
+}
+
+/// Removes the project's wait when it is the condition of a blocked step that was just finished
+/// or skipped, since nothing waits on it any more.
+fn release_wait(project: &str, released: &[String]) -> Result<()> {
+    let waits_on_step = store::load(project)?
+        .wait
+        .as_ref()
+        .filter(|w| w.is_waiting())
+        .is_some_and(|w| released.contains(&w.condition.describe()));
+    if waits_on_step {
+        store::append_journal(project, "wait removed", "")?;
+        store::update(project, |p| p.wait = None)?;
+        store::commit(&format!("Wait in {project}"));
+    }
+    Ok(())
 }
 
 fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Result<()> {
