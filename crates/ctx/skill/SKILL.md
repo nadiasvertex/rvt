@@ -1,6 +1,6 @@
 ---
 name: ctx
-description: Read and update the user's ctx projects. Use when a prompt says to use the ctx skill, when you need background on the project you are working in (its PRs, MRs, work items, branches, notes, handoff and journal), and after finishing a unit of work tied to a pull request, merge request, work item (ticket) or git branch, such as pushing commits, addressing review threads, finishing a review, or filing or updating a ticket, to record it in the project's journal. Skip the journal entry for questions and reading that change nothing.
+description: Read and update the user's ctx projects. Use when a prompt says to use the ctx skill, when you need background on the project you are working in (its PRs, MRs, work items, branches, notes, handoff and journal), and after finishing a unit of work tied to a pull request, merge request, work item (ticket) or git branch, such as pushing commits, addressing review threads, finishing a review, or filing or updating a ticket, to record it in the project's journal. Also use when the session starts with an active ctx plan, when the user asks to follow, track, change or export a plan, and before and after each step of a plan, to record progress in ctx instead of editing a Markdown plan file. Skip the journal entry for questions and reading that change nothing.
 ---
 
 # ctx projects
@@ -82,6 +82,84 @@ CI is running."
 ```
 
 ctx prints the projects it updated and the items it added. Mention them to the user in one line.
+
+When the work finishes a step of the active plan, add `--step <step>` to `ctx update`. It marks
+the step done and writes one journal entry, so don't also run `ctx plan done`.
+
+## Plans
+
+A project can hold plans, and marks at most one as active. ctx keeps a plan as structured data:
+a goal, steps with stable IDs (`s1`, `s2` and so on), checks on each step, notes, decisions and
+questions for the user. The app shows the plan to the user as you work, so record progress with
+`ctx plan` commands rather than by editing a Markdown plan file.
+
+### Where plans come from
+
+- When the user approves a plan in plan mode inside a ctx terminal, ctx captures it as the active
+  plan and tells you its step IDs. Don't import it again.
+- When the session starts, ctx gives you a summary of the active plan: the goal, the current step
+  and its checks, what comes next, and questions waiting for the user. Without that summary, run
+  `ctx plan show` before work that may belong to a plan. `ctx plan show --full` prints every step.
+- When the user asks you to track an existing plan file, run `ctx plan new --from <file>`. Run it
+  again after the file is edited by hand: steps whose titles match keep their progress.
+- Start an empty plan with `ctx plan new --title T` only when the user asks for one.
+
+### Follow the plan
+
+Work from the current step unless the user asks for another. Name a step by its ID, or by a
+unique start of its title.
+
+```sh
+ctx plan start s4                       # before you work on the step
+ctx plan check s4 2                     # when the step's second check holds
+ctx plan note s4 -m "<text>"            # something the next session should know
+ctx plan done s4 -m "<summary>"         # when the step is finished
+```
+
+- Start a step before you work on it, so the app shows what you are doing.
+- Tick a check only when it holds: the test passes, the command works, the user confirmed it.
+- Add a note when you learn something that whoever works on the step next needs, such as a dead
+  end, a surprise in the code or a command that works. Not for routine progress.
+- Finish a step with a summary written as for `ctx update`: two to four plain sentences on what
+  changed and what is left. `ctx plan done` writes the journal entry, so it replaces
+  `ctx update` when the step touched no item. When it did touch one, run
+  `ctx update <item>... --step s4 --message "<summary>"` instead.
+- If a step turns out not to be needed, run `ctx plan skip s4 -m "<reason>"`.
+- If a step waits on something outside your control, run `ctx plan block s4 <condition>` with a
+  condition as `ctx wait` takes it, such as `ci pr:4711` for an item of the project, or free
+  text. `ctx plan unblock s4` undoes it.
+
+Finishing or skipping the last open step finishes the plan. Don't run `ctx plan finish` or
+`--abandon`, and don't make another plan active, unless the user asks.
+
+### Decisions and questions
+
+- When you settle a choice the plan left open, record it:
+  `ctx plan decide "<what>" --why "<reason>"`.
+- When the plan leaves a choice to the user, ask with `ctx plan ask "<question>"` instead of
+  guessing, then tell the user in one line. Carry on with other steps if you can. The user
+  answers in the app, and the answer reaches you with their next prompt.
+- When the user answers in the conversation instead, record it with
+  `ctx plan answer <question> "<answer>"`.
+
+### Change the plan
+
+Change the plan rather than working around it, so it stays true to the work:
+
+```sh
+ctx plan add "<title>" --after s4 --body -     # a new step, body on stdin
+ctx plan edit s5 --body -                      # replace a step's body
+ctx plan edit s5 --title "<title>"
+ctx plan move s6 --after s3
+```
+
+Say what you changed in one line. For a large rewrite, tell the user first.
+
+### Export
+
+Run `ctx plan export` when the user asks for the plan as Markdown, and before committing a plan
+file. It writes the plan's file, or stdout when the plan has none; `--to <file>` sets the file.
+Don't edit the exported file to record progress: the next export overwrites it.
 
 ## Other commands
 

@@ -774,6 +774,24 @@ mod tests {
     use super::wants_help;
 
     #[test]
+    fn the_skill_names_only_plan_commands_that_exist() {
+        let named: Vec<&str> = super::SKILL
+            .split("ctx plan ")
+            .skip(1)
+            .filter_map(|rest| rest.split([' ', '`', '\n']).next())
+            .filter(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()))
+            .collect();
+        assert!(named.len() > 10, "{named:?}");
+        for word in named {
+            assert!(
+                super::plan_cmd::USAGE.contains(&format!("ctx plan {word} "))
+                    || super::plan_cmd::USAGE.contains(&format!("; {word} <")),
+                "the skill names ctx plan {word}, which ctx plan --help does not list"
+            );
+        }
+    }
+
+    #[test]
     fn help_after_a_command_shows_the_usage_but_not_after_a_double_dash() {
         let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert!(wants_help(&args(&["--help"])));
