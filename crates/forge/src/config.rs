@@ -61,6 +61,52 @@ impl GitHubConfig {
     }
 }
 
+/// One Forgejo instance, such as Codeberg. It lists the open PRs of `owners`. The access token is
+/// read from the environment variable `token_env` or printed by `token_command`. Without either,
+/// requests go without a token, which reads public repositories only.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgejoConfig {
+    /// The instance's name on the board and in item keys.
+    pub name: String,
+    /// The host, with a path when the instance is served under one: `forge.example.org/git`.
+    pub host: String,
+    #[serde(default)]
+    pub owners: Vec<String>,
+    #[serde(default)]
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub token_command: Option<String>,
+}
+
+/// Fails when two instances share a name, or one has a name that cannot go in a key, no host, no
+/// owners, or two sources for its token.
+pub fn check_forgejo(instances: &[ForgejoConfig], file: &Path) -> Result<()> {
+    for (n, cfg) in instances.iter().enumerate() {
+        let name = &cfg.name;
+        let fail = |why: &str| Err(anyhow!("[[forgejo]] {name:?} in {} {why}", file.display()));
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return fail("needs a name of letters, digits, '-', '_' or '.'");
+        }
+        if instances[..n].iter().any(|other| other.name == *name) {
+            return fail("shares its name with another instance");
+        }
+        if cfg.host.is_empty() {
+            return fail("has no host");
+        }
+        if cfg.owners.is_empty() {
+            return fail("lists no owners");
+        }
+        if cfg.token_env.is_some() && cfg.token_command.is_some() {
+            return fail("sets both token_env and token_command. Keep one.");
+        }
+    }
+    Ok(())
+}
+
 fn default_lookback() -> u32 {
     365
 }
@@ -144,6 +190,43 @@ mod tests {
             err.to_string(),
             "/c/config.toml has no [ado] or [gitlab] section. Fill in at least one of them."
         );
+    }
+
+    fn forgejo(text: &str) -> Vec<ForgejoConfig> {
+        #[derive(Deserialize)]
+        struct File {
+            forgejo: Vec<ForgejoConfig>,
+        }
+        toml::from_str::<File>(text).unwrap().forgejo
+    }
+
+    #[test]
+    fn forgejo_instances_need_a_unique_name_a_host_and_owners() {
+        let file = Path::new("/c/config.toml");
+        let one = r#"
+[[forgejo]]
+name = "Codeberg"
+host = "codeberg.org"
+owners = ["org"]
+token_env = "CODEBERG_TOKEN"
+"#;
+        assert!(check_forgejo(&forgejo(one), file).is_ok());
+        let err = |text: String| {
+            check_forgejo(&forgejo(&text), file)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            err(format!("{one}{one}")),
+            "[[forgejo]] \"Codeberg\" in /c/config.toml shares its name with another instance"
+        );
+        assert!(
+            err(one.replace("Codeberg", "Code berg"))
+                .ends_with("needs a name of letters, digits, '-', '_' or '.'")
+        );
+        assert!(err(one.replace(r#""org""#, "")).ends_with("lists no owners"));
+        assert!(err(one.replace("codeberg.org", "")).ends_with("has no host"));
+        assert!(err(format!("{one}token_command = \"x\"\n")).ends_with("Keep one."));
     }
 
     fn github(text: &str) -> GitHubConfig {

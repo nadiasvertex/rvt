@@ -505,8 +505,13 @@ mod tests {
         spawn_me(&cfg, &tx);
         let started = std::time::Instant::now();
         let mut threads_pending = 0;
-        while !app.loading.is_empty() || app.me.len() < app.feeds.len() || threads_pending > 0 {
-            let Ok(msg) = rx.recv_timeout(Duration::from_secs(120)) else {
+        // A forge that cannot name the signed-in user, such as Forgejo without a token, never
+        // sends it, so the wait for it ends after a minute.
+        let waits_for_me = |app: &App| {
+            app.me.len() < app.feeds.len() && started.elapsed() < Duration::from_secs(60)
+        };
+        while !app.loading.is_empty() || waits_for_me(&app) || threads_pending > 0 {
+            let Ok(msg) = rx.recv_timeout(Duration::from_secs(5)) else {
                 continue;
             };
             if matches!(msg, Msg::Discussions(..)) {

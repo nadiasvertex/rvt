@@ -7,10 +7,10 @@ use std::sync::LazyLock;
 use anyhow::{Result, bail};
 use serde_json::json;
 
-use crate::config::{AdoConfig, GitHubConfig, GitLabConfig};
+use crate::config::{AdoConfig, ForgejoConfig, GitHubConfig, GitLabConfig};
 use crate::gitlab::{DiffRefs, FileDiff};
 use crate::model::{Details, Discussion, FailedJob, Item, NewComment, Resolution, Source, Status};
-use crate::{ado, github, gitlab};
+use crate::{ado, forgejo, github, gitlab};
 
 static NO_AREAS: LazyLock<HashMap<String, String>> = LazyLock::new(HashMap::new);
 
@@ -24,9 +24,10 @@ pub enum Forge<'a> {
     },
     GitLab(&'a GitLabConfig),
     GitHub(&'a GitHubConfig),
+    Forgejo(&'a ForgejoConfig),
 }
 
-/// What posting new comments on an item needs: its head commit, and for GitLab and GitHub the
+/// What posting new comments on an item needs: its head commit, and for every forge but ADO the
 /// diff that places a comment on a line.
 #[derive(Debug, Clone)]
 pub enum PostTarget {
@@ -41,12 +42,18 @@ pub enum PostTarget {
         head_sha: String,
         files: Vec<FileDiff>,
     },
+    Forgejo {
+        head_sha: String,
+        files: Vec<FileDiff>,
+    },
 }
 
 impl PostTarget {
     pub fn head_sha(&self) -> &str {
         match self {
-            PostTarget::Ado { head_sha } | PostTarget::GitHub { head_sha, .. } => head_sha,
+            PostTarget::Ado { head_sha }
+            | PostTarget::GitHub { head_sha, .. }
+            | PostTarget::Forgejo { head_sha, .. } => head_sha,
             PostTarget::GitLab { refs, .. } => &refs.head_sha,
         }
     }
@@ -66,6 +73,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { .. } => Source::Ado,
             Forge::GitLab(_) => Source::GitLab,
             Forge::GitHub(_) => Source::GitHub,
+            Forge::Forgejo(_) => Source::Forgejo,
         }
     }
 
@@ -75,6 +83,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, repo_areas } => ado::list(cfg, repo_areas),
             Forge::GitLab(cfg) => gitlab::list(cfg),
             Forge::GitHub(cfg) => github::list(cfg),
+            Forge::Forgejo(cfg) => forgejo::list(cfg),
         }
     }
 
@@ -84,6 +93,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { .. } => ado::current_user(),
             Forge::GitLab(cfg) => gitlab::current_user(cfg),
             Forge::GitHub(cfg) => github::current_user(cfg),
+            Forge::Forgejo(cfg) => forgejo::current_user(cfg),
         }
     }
 
@@ -93,6 +103,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, .. } => ado::details(cfg, item),
             Forge::GitLab(cfg) => gitlab::details(cfg, item),
             Forge::GitHub(cfg) => github::details(cfg, item),
+            Forge::Forgejo(cfg) => forgejo::details(cfg, item),
         }
     }
 
@@ -101,6 +112,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, .. } => ado::discussions(cfg, item),
             Forge::GitLab(cfg) => gitlab::discussions(cfg, item),
             Forge::GitHub(cfg) => github::discussions(cfg, item),
+            Forge::Forgejo(cfg) => forgejo::discussions(cfg, item),
         }
     }
 
@@ -110,6 +122,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, .. } => ado::reply(cfg, item, thread_id, body),
             Forge::GitLab(cfg) => gitlab::reply(cfg, item, thread_id, body),
             Forge::GitHub(cfg) => github::reply(cfg, item, thread_id, body),
+            Forge::Forgejo(cfg) => forgejo::reply(cfg, item, thread_id, body),
         }
     }
 
@@ -124,6 +137,7 @@ impl<'a> Forge<'a> {
             }
             Forge::GitLab(cfg) => gitlab::resolve(cfg, item, thread_id),
             Forge::GitHub(cfg) => github::resolve(cfg, thread_id),
+            Forge::Forgejo(_) => forgejo::resolve(),
         }
     }
 
@@ -140,6 +154,7 @@ impl<'a> Forge<'a> {
             }
             Forge::GitLab(cfg) => gitlab::create_discussion(cfg, item, &json!({ "body": body })),
             Forge::GitHub(cfg) => github::comment(cfg, item, body),
+            Forge::Forgejo(cfg) => forgejo::comment(cfg, item, body),
         }
     }
 
@@ -149,6 +164,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, .. } => ado::approve(cfg, item),
             Forge::GitLab(cfg) => gitlab::approve(cfg, item),
             Forge::GitHub(cfg) => github::approve(cfg, item),
+            Forge::Forgejo(cfg) => forgejo::approve(cfg, item),
         }
     }
 
@@ -166,6 +182,10 @@ impl<'a> Forge<'a> {
                 head_sha: github::head_commit(cfg, item)?,
                 files: github::file_diffs(cfg, item)?,
             }),
+            Forge::Forgejo(cfg) => Ok(PostTarget::Forgejo {
+                head_sha: forgejo::head_commit(cfg, item)?,
+                files: forgejo::file_diffs(cfg, item)?,
+            }),
         }
     }
 
@@ -181,6 +201,9 @@ impl<'a> Forge<'a> {
             (Forge::GitHub(cfg), PostTarget::GitHub { head_sha, files }) => {
                 github::post(cfg, item, comment, files, head_sha)
             }
+            (Forge::Forgejo(cfg), PostTarget::Forgejo { head_sha, files }) => {
+                forgejo::post(cfg, item, comment, files, head_sha)
+            }
             _ => bail!("the post target was read from another forge"),
         }
     }
@@ -191,7 +214,9 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, .. } => {
                 Ok(!ado::failed_builds(&ado::policies(cfg, item.id)?).is_empty())
             }
-            Forge::GitLab(_) | Forge::GitHub(_) => Ok(item.status == Status::CiFailed),
+            Forge::GitLab(_) | Forge::GitHub(_) | Forge::Forgejo(_) => {
+                Ok(item.status == Status::CiFailed)
+            }
         }
     }
 
@@ -207,6 +232,7 @@ impl<'a> Forge<'a> {
             }
             Forge::GitLab(cfg) => gitlab::failed_jobs(cfg, item),
             Forge::GitHub(cfg) => github::failed_jobs(cfg, item),
+            Forge::Forgejo(cfg) => forgejo::failed_jobs(cfg, item),
         }
     }
 
@@ -216,6 +242,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { cfg, .. } => Ok(ado::clone_url(cfg, item)),
             Forge::GitLab(cfg) => gitlab::clone_url(cfg, item),
             Forge::GitHub(cfg) => github::clone_url(cfg, item),
+            Forge::Forgejo(cfg) => forgejo::clone_url(cfg, item),
         }
     }
 
@@ -225,6 +252,7 @@ impl<'a> Forge<'a> {
             Forge::Ado { .. } => format!("refs/heads/{}", item.source_branch),
             Forge::GitLab(_) => format!("refs/merge-requests/{}/head", item.id),
             Forge::GitHub(_) => github::head_ref(item),
+            Forge::Forgejo(_) => forgejo::head_ref(item),
         }
     }
 }

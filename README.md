@@ -1,15 +1,16 @@
 # rvt
 
-rvt is a terminal board for open pull requests in Azure DevOps and GitHub and merge requests in
-GitLab. It lists ADO PRs whose linked work items fall under a configured area path, grouped by area,
-GitLab MRs in a configured group, grouped by project, and GitHub PRs of configured owners or
-repositories, grouped by repository. You can use any of the forges. Enter opens a PR's description
+rvt is a terminal board for open pull requests in Azure DevOps, GitHub and Forgejo and merge
+requests in GitLab. It lists ADO PRs whose linked work items fall under a configured area path,
+grouped by area, GitLab MRs in a configured group, grouped by project, and GitHub and Forgejo PRs of
+configured owners, grouped by repository. Codeberg runs Forgejo, so it is configured as a Forgejo
+instance. You can use any of the forges. Enter opens a PR's description
 and comments in a second pane, and `r` runs a Claude review whose findings you can check off for
 posting.
 
 The repository is a Cargo workspace. `crates/rvt` is the board, `crates/ctx` is a tool for
 switching between projects (see [its README](crates/ctx/README.md)), and `crates/forge` holds the
-Azure DevOps, GitLab, GitHub, git and Claude code they share. `crates/view` draws rvt's Markdown and
+Azure DevOps, GitLab, GitHub, Forgejo, git and Claude code they share. `crates/view` draws rvt's Markdown and
 comment threads. `crates/ctx-core` holds ctx's projects and logic without a user interface, so the
 ctx command line and the ctx app share them.
 
@@ -18,6 +19,8 @@ ctx command line and the ctx app share them.
 - For Azure DevOps, `az` with the `azure-devops` extension, logged in.
 - For GitLab, `glab`, logged in to the configured GitLab host.
 - For GitHub, `gh`, logged in to the configured GitHub host.
+- For Forgejo, an access token for each instance, in an environment variable or printed by a
+  command. Without one, rvt reads public repositories and cannot post or tell which PRs are yours.
 - `git` with SSH access to the configured hosts, and `claude`, for reviews.
 
 ## Build and run
@@ -31,7 +34,7 @@ cargo build --release
 ```
 
 The first run writes `~/.config/rvt/config.toml` and stops until you fill in at least one of
-`[ado]`, `[gitlab]` and `[github]`. The board is cached, so later starts show the last
+`[ado]`, `[gitlab]`, `[github]` and `[[forgejo]]`. The board is cached, so later starts show the last
 board at once and refresh it in the background. The board also refreshes itself every five
 minutes. Set `refresh_minutes` under `[board]` in the config to change the interval, or set it to
 `0` to turn the timed refresh off.
@@ -54,6 +57,11 @@ Only the forge sections have no defaults.
 | `github.owners` | The organizations or users whose open PRs are listed. |
 | `github.repos` | Lists only these repositories, as `owner/name`, in place of all of the owners' repositories. |
 | `github.involved` | Also lists open PRs anywhere that you wrote, were asked to review, or reviewed. `false` by default. |
+| `forgejo.name` | The instance's name on the board, such as `Codeberg`. Each `[[forgejo]]` section is one instance. |
+| `forgejo.host` | The instance's host, such as `codeberg.org`, with a path if the instance is served under one. |
+| `forgejo.owners` | The organizations or users whose open PRs are listed. |
+| `forgejo.token_env` | The environment variable that holds the access token. |
+| `forgejo.token_command` | A command that prints the access token without asking for input. Use it in place of `token_env`. |
 | `review.claude_command` | The program that runs Claude. `claude` by default. |
 | `review.claude_config_dir` | The `CLAUDE_CONFIG_DIR` for reviews and diagnoses. Empty keeps your environment's. |
 | `repo_areas` | Places a repository's PRs in an area when no linked work item names one. |
@@ -136,8 +144,8 @@ a PR comment that names its location. High and medium findings start checked.
 for `y` first. It refuses a stale review, and it checks that the item's head commit still matches the
 reviewed commit before it posts anything. An inline finding becomes a comment on its line: an ADO
 thread on the right side of the diff, a GitLab discussion on the new line, or a GitHub review
-comment on the right side of the diff. GitLab also needs the old line for an unchanged context line,
-which rvt reads from the MR's diff. Other findings become PR
+comment on the right side of the diff, or a Forgejo review of one comment on the new line. GitLab
+also needs the old line for an unchanged context line, which rvt reads from the MR's diff. Other findings become PR
 comments that name their location. Posted findings show `[✓]` and are skipped by later posts. If
 some posts fail, the first error is shown and `p` retries only the ones that did not post.
 
@@ -161,9 +169,14 @@ A GitHub PR takes its CI state from the combined checks of its head commit. An a
 because GitHub takes seconds per page of PRs to work it out, so `Ready` does not account for branch
 protection rules such as a branch that must be up to date.
 
+A Forgejo PR takes its CI state from the combined commit status of its head commit. Forgejo's API
+does not say whether a PR has the approvals its branch needs, so an approved Forgejo PR shows
+`Approved` and never `Ready`. Forgejo's API cannot resolve a conversation, so a thread is resolved
+on the PR's page.
+
 `d` diagnoses a failed PR or MR. rvt reads the logs of the failed jobs, following child pipelines
-on GitLab, and keeps the last lines of each. On GitHub it reads the failed GitHub Actions jobs of
-the head commit. Checks from other CI services have no logs that rvt can read. `diagnose.triage_model` (`haiku` by default) sorts the failure as
+on GitLab, and keeps the last lines of each. On GitHub and Forgejo it reads the failed Actions jobs of
+the head commit. A Forgejo version without Actions runs in its API cannot be diagnosed. Checks from other CI services have no logs that rvt can read. `diagnose.triage_model` (`haiku` by default) sorts the failure as
 either trivial, such as lint, a build error, or an infrastructure problem, or as a test failure.
 A trivial failure shows a one-line summary. A test failure gets a checkout of the head commit, and
 `diagnose.fix_model` (`sonnet` by default) reads the code and gives a cause and a fix. The
@@ -179,7 +192,8 @@ cargo test live -- --ignored --nocapture   # renders the live board as text
 
 The live test reads `RVT_W`, `RVT_H`, and `RVT_KEYS` to set the screen size and replay keys.
 `RVT_CONFIG_HOME` points the live tests at another config. A config with only a `[github]` section
-that names a public repository shows a live board without signing in to the other forges.
+that names a public repository, or a `[[forgejo]]` section without a token that names a public
+owner, shows a live board without signing in to the other forges.
 `RVT_REVIEW=gitlab-parser-1402 cargo test live_review -- --ignored --nocapture` runs one real
 review and prints the findings. `RVT_DIAGNOSE=gitlab-parser-1366 cargo test live_diagnose --
 --ignored --nocapture` runs one real CI diagnosis and prints the detail pane.

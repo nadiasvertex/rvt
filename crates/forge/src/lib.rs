@@ -6,6 +6,7 @@ pub mod claude;
 pub mod config;
 pub mod diff;
 pub mod exec;
+pub mod forgejo;
 pub mod git;
 pub mod github;
 pub mod gitlab;

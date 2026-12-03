@@ -6,6 +6,7 @@ pub enum Source {
     Ado,
     GitLab,
     GitHub,
+    Forgejo,
 }
 
 impl Source {
@@ -14,6 +15,7 @@ impl Source {
             Source::Ado => "Azure DevOps",
             Source::GitLab => "GitLab",
             Source::GitHub => "GitHub",
+            Source::Forgejo => "Forgejo",
         }
     }
 
@@ -23,6 +25,7 @@ impl Source {
             Source::Ado => "ADO",
             Source::GitLab => "GitLab",
             Source::GitHub => "GitHub",
+            Source::Forgejo => "Forgejo",
         }
     }
 
@@ -32,13 +35,14 @@ impl Source {
             Source::Ado => "ado",
             Source::GitLab => "gitlab",
             Source::GitHub => "github",
+            Source::Forgejo => "forgejo",
         }
     }
 
     /// What the forge calls a change: `pull request` or `merge request`.
     pub fn change_noun(self) -> &'static str {
         match self {
-            Source::Ado | Source::GitHub => "pull request",
+            Source::Ado | Source::GitHub | Source::Forgejo => "pull request",
             Source::GitLab => "merge request",
         }
     }
@@ -47,7 +51,7 @@ impl Source {
     pub fn lists_ci(self) -> bool {
         match self {
             Source::Ado => false,
-            Source::GitLab | Source::GitHub => true,
+            Source::GitLab | Source::GitHub | Source::Forgejo => true,
         }
     }
 }
@@ -181,7 +185,7 @@ impl Item {
         match self.source {
             Source::Ado => format!("PR {}", self.id),
             Source::GitLab => format!("!{}", self.id),
-            Source::GitHub => format!("#{}", self.id),
+            Source::GitHub | Source::Forgejo => format!("#{}", self.id),
         }
     }
 
@@ -189,7 +193,7 @@ impl Item {
     pub fn change(&self) -> String {
         match self.source {
             Source::Ado => format!("{} {}", self.source.change_noun(), self.id),
-            Source::GitLab | Source::GitHub => {
+            Source::GitLab | Source::GitHub | Source::Forgejo => {
                 format!("{} {}", self.source.change_noun(), self.reference())
             }
         }

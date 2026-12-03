@@ -7,11 +7,12 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use forge::Forge;
-pub use forge::config::{AdoConfig, GitHubConfig, GitLabConfig, expand_home};
-use forge::config::{optional_path, require, require_a_forge};
+pub use forge::config::{AdoConfig, ForgejoConfig, GitHubConfig, GitLabConfig, expand_home};
+use forge::config::{check_forgejo, optional_path, require, require_a_forge};
 use forge::model::{Feed, Source};
 
-const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab] and [github]. rvt shows PRs and MRs from the ones that are set.
+const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab], [github] and [[forgejo]]. rvt shows PRs and MRs from the ones
+# that are set.
 
 # [ado]
 # organization = "https://dev.azure.com/your-org"
@@ -36,6 +37,19 @@ const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab] and [github]. r
 # repos = ["your-org/service"]
 # # Also show open PRs anywhere that you wrote, were asked to review, or reviewed.
 # involved = true
+
+# # One [[forgejo]] section for each Forgejo instance, such as Codeberg.
+# [[forgejo]]
+# # The instance's name on the board: letters, digits, '-', '_' or '.'.
+# name = "Codeberg"
+# host = "codeberg.org"
+# # Show the open PRs of these organizations or users.
+# owners = ["your-org"]
+# # An access token with read access to repositories, issues and users, and write access to
+# # issues to post. Name an environment variable that holds it, or a command that prints it
+# # without asking for input. Without one, rvt reads public repositories only.
+# token_env = "CODEBERG_TOKEN"
+# # token_command = "security find-generic-password -s codeberg.org -w"
 
 [board]
 # Refresh the board this often, in minutes. 0 turns the timed refresh off.
@@ -74,6 +88,8 @@ pub struct Config {
     #[serde(default)]
     pub github: Option<GitHubConfig>,
     #[serde(default)]
+    pub forgejo: Vec<ForgejoConfig>,
+    #[serde(default)]
     pub board: BoardConfig,
     #[serde(default)]
     pub review: ReviewConfig,
@@ -99,6 +115,14 @@ impl Config {
         require(&self.github, "github", &self.path)
     }
 
+    pub fn forgejo(&self, feed: &Feed) -> Result<&ForgejoConfig> {
+        let name = feed.instance.as_deref().unwrap_or_default();
+        self.forgejo
+            .iter()
+            .find(|f| f.name == name)
+            .with_context(|| format!("no [[forgejo]] named {name:?} in {}", self.path.display()))
+    }
+
     /// The forge that `feed` items come from.
     pub fn forge(&self, feed: &Feed) -> Result<Forge<'_>> {
         Ok(match feed.source {
@@ -108,6 +132,7 @@ impl Config {
             },
             Source::GitLab => Forge::GitLab(self.gitlab()?),
             Source::GitHub => Forge::GitHub(self.github()?),
+            Source::Forgejo => Forge::Forgejo(self.forgejo(feed)?),
         })
     }
 
@@ -123,6 +148,10 @@ impl Config {
         if self.github.is_some() {
             feeds.push(Feed::single(Source::GitHub));
         }
+        feeds.extend(self.forgejo.iter().map(|f| Feed {
+            source: Source::Forgejo,
+            instance: Some(f.name.clone()),
+        }));
         feeds
     }
 }
@@ -228,17 +257,21 @@ pub fn load() -> Result<Config> {
     Ok(cfg)
 }
 
-/// Fails when the config names no forge or its [github] section lists nothing.
+/// Fails when the config names no forge, its [github] section lists nothing, or a [[forgejo]]
+/// section is incomplete.
 fn check(cfg: &Config, path: &Path) -> Result<()> {
     require_a_forge(
-        cfg.ado.is_some() || cfg.gitlab.is_some() || cfg.github.is_some(),
-        "[ado], [gitlab] or [github]",
+        cfg.ado.is_some()
+            || cfg.gitlab.is_some()
+            || cfg.github.is_some()
+            || !cfg.forgejo.is_empty(),
+        "[ado], [gitlab], [github] or [[forgejo]]",
         path,
     )?;
-    match &cfg.github {
-        Some(github) => github.check(path),
-        None => Ok(()),
+    if let Some(github) = &cfg.github {
+        github.check(path)?;
     }
+    check_forgejo(&cfg.forgejo, path)
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -260,6 +293,13 @@ area_root = 'Project\Team'
 [gitlab]
 host = "gitlab.example.com"
 group = "group"
+"#;
+
+    const FORGEJO: &str = r#"
+[[forgejo]]
+name = "Codeberg"
+host = "codeberg.org"
+owners = ["org"]
 "#;
 
     const GITHUB: &str = r#"
@@ -297,6 +337,7 @@ owners = ["org"]
         assert!(!uncommented.contains("[ado]"), "{uncommented}");
         assert!(!uncommented.contains("[gitlab]"), "{uncommented}");
         assert!(!uncommented.contains("[github]"), "{uncommented}");
+        assert!(!uncommented.contains("[[forgejo]]"), "{uncommented}");
     }
 
     #[test]
@@ -321,6 +362,22 @@ owners = ["org"]
         let cfg = parse(&format!("{GITHUB}{DEFAULT_CONFIG}")).unwrap();
         assert_eq!(cfg.github().unwrap().host, "github.com");
         assert_eq!(cfg.feeds(), [Feed::single(Source::GitHub)]);
+
+        let two = format!(
+            "{FORGEJO}{}{DEFAULT_CONFIG}",
+            FORGEJO.replace("Codeberg", "Work")
+        );
+        let cfg = parse(&two).unwrap();
+        let feeds = cfg.feeds();
+        let names: Vec<_> = feeds.iter().map(|f| f.instance.as_deref()).collect();
+        assert_eq!(names, [Some("Codeberg"), Some("Work")]);
+        assert_eq!(cfg.forgejo(&feeds[1]).unwrap().name, "Work");
+        assert_eq!(cfg.forge(&feeds[0]).unwrap().source(), Source::Forgejo);
+        let gone = Feed {
+            source: Source::Forgejo,
+            instance: Some("Gone".into()),
+        };
+        assert!(cfg.forge(&gone).is_err());
     }
 
     #[test]
@@ -329,13 +386,21 @@ owners = ["org"]
         let err = check(&parse(DEFAULT_CONFIG).unwrap(), path).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "/c/config.toml has no [ado], [gitlab] or [github] section. Fill in at least one of them."
+            "/c/config.toml has no [ado], [gitlab], [github] or [[forgejo]] section. Fill in at least \
+             one of them."
         );
         assert!(check(&parse(&format!("{GITHUB}{DEFAULT_CONFIG}")).unwrap(), path).is_ok());
         let empty = parse(&format!("[github]\n{DEFAULT_CONFIG}")).unwrap();
         let err = check(&empty, path).unwrap_err().to_string();
         assert!(
             err.starts_with("[github] in /c/config.toml lists nothing"),
+            "{err}"
+        );
+        assert!(check(&parse(&format!("{FORGEJO}{DEFAULT_CONFIG}")).unwrap(), path).is_ok());
+        let twice = parse(&format!("{FORGEJO}{FORGEJO}{DEFAULT_CONFIG}")).unwrap();
+        let err = check(&twice, path).unwrap_err().to_string();
+        assert!(
+            err.ends_with("shares its name with another instance"),
             "{err}"
         );
     }
