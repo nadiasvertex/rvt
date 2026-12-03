@@ -98,7 +98,11 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
         return cleared.reason.clone();
     }
     if let Some(wait) = project.wait.as_ref().filter(|w| w.is_waiting()) {
-        return format!("waiting on {}", wait.condition.describe());
+        return snapshot
+            .plans
+            .get(&project.slug)
+            .and_then(|plan| ctx_core::planning::waiting_line(plan, &wait.condition))
+            .unwrap_or_else(|| format!("waiting on {}", wait.condition.describe()));
     }
     let first_change = snapshot
         .since

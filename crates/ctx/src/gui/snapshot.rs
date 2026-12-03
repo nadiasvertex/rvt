@@ -199,6 +199,17 @@ pub fn fingerprint() -> u64 {
         ] {
             stamp(&dir.join(name), &mut hasher);
         }
+        stamp(&dir.join("plans").join("active"), &mut hasher);
+        let mut plans: Vec<_> = fs::read_dir(dir.join("plans"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path().join("plan.toml"))
+            .collect();
+        plans.sort();
+        for plan in plans {
+            stamp(&plan, &mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -257,6 +268,26 @@ mod tests {
                 file: PathBuf::new(),
             },
         )
+    }
+
+    #[test]
+    fn a_change_to_a_plan_changes_the_fingerprint() {
+        use ctx_core::plan::{Author, Plan, PlanStatus, Position, Stamp};
+        let _home = ctx_core::store::testing::TempHome::new("gui-fingerprint-plan");
+        store::create("Work", None).unwrap();
+        let stamp = Stamp {
+            time: Utc::now(),
+            author: Author::User,
+        };
+        let mut plan = Plan::new("Ship", PlanStatus::Active);
+        plan.add("Build", "", Position::Last).unwrap();
+        let plan = planning::create("work", plan, &stamp).unwrap();
+        let before = fingerprint();
+        planning::change("work", &plan.slug, &stamp, |p| {
+            Ok(((), p.note(&p.find_step("s1")?, "a note", &stamp)?))
+        })
+        .unwrap();
+        assert_ne!(fingerprint(), before);
     }
 
     #[test]

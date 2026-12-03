@@ -597,6 +597,21 @@ pub fn search_text(plan: &Plan) -> String {
     out
 }
 
+/// The plan on one line when the project waits on one of its blocked steps:
+/// `Plan 6/7 · s6 blocked on the review`. `None` when the wait is not a step's.
+pub fn waiting_line(plan: &Plan, condition: &Condition) -> Option<String> {
+    let said = condition.describe();
+    let step = plan
+        .steps
+        .iter()
+        .find(|s| matches!(&s.status, StepStatus::Blocked { on } if on.describe() == said))?;
+    let (finished, total) = plan.progress();
+    Some(format!(
+        "Plan {finished}/{total} · {} blocked on {said}",
+        step.id
+    ))
+}
+
 /// The plan on one line, as the sidebar shows it: `Plan 3/7 · s4 Wire the GUI`.
 pub fn status_line(plan: &Plan) -> String {
     let (finished, total) = plan.progress();
@@ -631,6 +646,24 @@ mod tests {
         plan.add("Model", "", Position::Last).unwrap();
         plan.add("Commands", "", Position::Last).unwrap();
         plan
+    }
+
+    #[test]
+    fn a_wait_on_a_blocked_step_names_the_step() {
+        let mut plan = two_steps();
+        let review = Condition::Manual {
+            text: "the review".into(),
+        };
+        plan.block(&plan.find_step("s2").unwrap(), review.clone())
+            .unwrap();
+        assert_eq!(
+            waiting_line(&plan, &review).as_deref(),
+            Some("Plan 0/2 · s2 blocked on the review")
+        );
+        let other = Condition::Manual {
+            text: "lunch".into(),
+        };
+        assert_eq!(waiting_line(&plan, &other), None);
     }
 
     #[test]
