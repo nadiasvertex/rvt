@@ -9,6 +9,7 @@ use anyhow::{Result, bail};
 use chrono::Utc;
 
 use crate::item::ItemRef;
+use crate::plan::markdown;
 use crate::plan::storage::{self, plans_dir};
 use crate::plan::{Author, Change, Plan, PlanStatus, Stamp, Step, StepId, StepStatus};
 use crate::store::{self, Project};
@@ -18,6 +19,10 @@ const GOAL_LINES: usize = 6;
 const BODY_LINES: usize = 12;
 const NOTES_SHOWN: usize = 3;
 const UPCOMING_SHOWN: usize = 2;
+/// The most lines the summary given to every new Claude session may take.
+const SESSION_LINES: usize = 40;
+/// The title of the one step of an approved plan that has no steps of its own.
+const WHOLE_PLAN_STEP: &str = "Carry out the plan";
 
 fn active_path(project: &str) -> PathBuf {
     plans_dir(project).join("active")
@@ -378,6 +383,105 @@ fn push_lines(out: &mut String, text: &str, max: usize, indent: &str) {
     if lines.len() > max {
         let _ = writeln!(out, "{indent}… ({} more lines)", lines.len() - max);
     }
+}
+
+/// What capturing an approved plan did.
+#[derive(Debug)]
+pub enum Captured {
+    Added(Plan),
+    /// The active plan had the same title, and took the new text.
+    Revised {
+        plan: Plan,
+        dropped: Vec<String>,
+    },
+}
+
+/// Takes a plan the user approved in Claude Code's plan mode. When the active plan has the same
+/// title, it takes the new text and keeps the progress of steps whose titles match; otherwise the
+/// plan is added as the active plan. A plan without steps becomes a plan of one step that holds
+/// all of its text, so nothing approved is lost.
+pub fn capture(project: &str, text: &str, stamp: &Stamp) -> Result<Captured> {
+    let plan = match markdown::import(text, PlanStatus::Active, stamp) {
+        Ok(plan) if !plan.steps.is_empty() => plan,
+        _ => whole_plan(text)?,
+    };
+    let key = plan.title.trim().to_lowercase();
+    if let Some(current) = active(project).filter(|p| p.title.trim().to_lowercase() == key) {
+        let (plan, changes) = change(project, &current.slug, stamp, |p| {
+            let changes = p.revise(plan)?;
+            Ok((changes.clone(), changes))
+        })?;
+        let dropped = changes
+            .into_iter()
+            .find_map(|c| match c {
+                Change::Revised { dropped } => Some(dropped),
+                _ => None,
+            })
+            .unwrap_or_default();
+        return Ok(Captured::Revised { plan, dropped });
+    }
+    Ok(Captured::Added(create(project, plan, stamp)?))
+}
+
+fn whole_plan(text: &str) -> Result<Plan> {
+    if text.len() > markdown::MAX_LEN {
+        bail!(
+            "the plan is {} bytes; plans over {} bytes are refused",
+            text.len(),
+            markdown::MAX_LEN
+        );
+    }
+    let text = text.trim();
+    let Some(first) = text.lines().next() else {
+        bail!("the plan is empty");
+    };
+    let (title, body) = match first.strip_prefix("# ") {
+        Some(title) => (title.trim(), text[first.len()..].trim()),
+        None => (first.trim_start_matches('#').trim(), text),
+    };
+    let title: String = title.chars().take(80).collect();
+    let mut plan = Plan::new(&title, PlanStatus::Active);
+    plan.add(WHOLE_PLAN_STEP, body, crate::plan::Position::Last)?;
+    Ok(plan)
+}
+
+/// What a new Claude session in the project is told about its active plan, if it has one.
+pub fn session_summary(project: &str) -> Option<String> {
+    let plan = active(project)?;
+    let mut out = String::from(
+        "This ctx project has an active plan. Work from it, and record progress with `ctx plan` \
+         as the ctx skill says.\n\n",
+    );
+    out.push_str(&show(&plan, Detail::Summary));
+    let lines: Vec<&str> = out.lines().collect();
+    if lines.len() <= SESSION_LINES {
+        return Some(out);
+    }
+    let mut cut = lines[..SESSION_LINES - 1].join("\n");
+    cut.push_str("\n… `ctx plan show --full` prints the rest.\n");
+    Some(cut)
+}
+
+/// Answers the user gave to the active plan's questions that no Claude session has seen yet,
+/// as text for the next prompt. Each answer is given once.
+pub fn take_answers(project: &str, stamp: &Stamp) -> Result<Option<String>> {
+    let Some(slug) = active_slug(project) else {
+        return Ok(None);
+    };
+    let (plan, delivered) = change(project, &slug, stamp, |p| Ok(p.deliver_answers()))?;
+    if delivered.is_empty() {
+        return Ok(None);
+    }
+    let mut out = format!("The user answered questions in the plan {}:\n", plan.title);
+    for question in delivered {
+        let answer = question.answer.map(|a| a.text).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {} {}\n    Answer: {answer}",
+            question.id, question.text
+        );
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]

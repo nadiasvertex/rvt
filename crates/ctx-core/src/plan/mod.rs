@@ -318,6 +318,9 @@ pub enum Change {
         question: QuestionId,
         text: String,
     },
+    AnswersDelivered {
+        questions: Vec<QuestionId>,
+    },
     FileSet {
         file: std::path::PathBuf,
     },
@@ -736,7 +739,7 @@ impl Plan {
     }
 
     /// Answers not yet given to a Claude session, marking them as given.
-    pub fn deliver_answers(&mut self) -> Vec<Question> {
+    pub fn deliver_answers(&mut self) -> (Vec<Question>, Vec<Change>) {
         let mut delivered = Vec::new();
         for question in &mut self.questions {
             if let Some(answer) = question.answer.as_mut().filter(|a| !a.delivered) {
@@ -744,7 +747,14 @@ impl Plan {
                 delivered.push(question.clone());
             }
         }
-        delivered
+        let changes = if delivered.is_empty() {
+            Vec::new()
+        } else {
+            vec![Change::AnswersDelivered {
+                questions: delivered.iter().map(|q| q.id.clone()).collect(),
+            }]
+        };
+        (delivered, changes)
     }
 
     /// Sets the file the plan exports to. A closed plan takes it too, so it can still be written.
@@ -990,8 +1000,9 @@ mod tests {
         assert_eq!(plan.open_questions().count(), 1);
         plan.answer(&q, "No.", &stamp()).unwrap();
         assert_eq!(plan.open_questions().count(), 0);
-        assert_eq!(plan.deliver_answers().len(), 1);
-        assert!(plan.deliver_answers().is_empty());
+        assert_eq!(plan.deliver_answers().0.len(), 1);
+        let (none, changes) = plan.deliver_answers();
+        assert!(none.is_empty() && changes.is_empty());
     }
 
     #[test]

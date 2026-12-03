@@ -11,7 +11,7 @@ use super::{
 use crate::wait::Condition;
 
 /// Larger documents are refused rather than parsed.
-const MAX_LEN: usize = 1 << 20;
+pub const MAX_LEN: usize = 1 << 20;
 const WRAP: usize = 100;
 
 /// Reads a plan from Markdown. `stamp` dates the answers the text already holds, which count as

@@ -12,6 +12,8 @@ use serde::Deserialize;
 use crate::cache;
 use crate::config::Config;
 use crate::ops;
+use crate::plan::{Author, Stamp};
+use crate::planning;
 use crate::refresh;
 use crate::store::{self, ClaudeSession, State};
 use crate::terminals::Terminals;
@@ -133,6 +135,18 @@ struct HookPayload {
     /// Claude's last reply, sent with Stop.
     #[serde(default)]
     last_assistant_message: Option<String>,
+    /// The tool a PostToolUse hook reports on, and its input.
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    tool_input: Option<serde_json::Value>,
+}
+
+impl HookPayload {
+    /// Reads a payload, taking an unreadable one as empty.
+    fn parse(input: &str) -> HookPayload {
+        serde_json::from_str(input).unwrap_or_default()
+    }
 }
 
 /// Handles a Claude Code hook. Does nothing outside a project session, and never fails, so a
@@ -144,6 +158,17 @@ pub fn event(terminals: &dyn Terminals, kind: &str) -> Result<()> {
     if store::load(&slug).is_err() {
         return Ok(());
     }
+    let mut input = String::new();
+    if !std::io::stdin().is_terminal() {
+        let _ = std::io::stdin().read_to_string(&mut input);
+    }
+    let payload = HookPayload::parse(&input);
+    if matches!(kind, "plan-approved" | "prompt") {
+        if let Some(text) = plan_hook(&slug, kind, &payload) {
+            print!("{text}");
+        }
+        return Ok(());
+    }
     let kind = match kind {
         "claude-start" | "session-start" => EventKind::ClaudeStart,
         "claude-end" | "session-end" => EventKind::ClaudeEnd,
@@ -151,11 +176,6 @@ pub fn event(terminals: &dyn Terminals, kind: &str) -> Result<()> {
         "claude-notification" | "notification" => EventKind::ClaudeNotification,
         _ => return Ok(()),
     };
-    let mut input = String::new();
-    if !std::io::stdin().is_terminal() {
-        let _ = std::io::stdin().read_to_string(&mut input);
-    }
-    let payload: HookPayload = serde_json::from_str(&input).unwrap_or_default();
     let terminal = terminals.current_terminal();
     let event = Event {
         time: Utc::now(),
@@ -205,10 +225,87 @@ pub fn event(terminals: &dyn Terminals, kind: &str) -> Result<()> {
                 );
             }
         }
+        if let Some(summary) = planning::session_summary(&slug) {
+            print!("{summary}");
+        }
     } else {
         ops::evaluate(terminals, &slug);
     }
     Ok(())
+}
+
+/// Handles the hooks that concern the active plan, and returns what Claude is given: for
+/// `plan-approved`, the approved plan from plan mode is captured and Claude is told its step IDs;
+/// for `prompt`, answers the user gave in the app since the last prompt.
+fn plan_hook(slug: &str, kind: &str, payload: &HookPayload) -> Option<String> {
+    match kind {
+        "plan-approved" => {
+            if payload
+                .tool_name
+                .as_deref()
+                .is_some_and(|t| t != "ExitPlanMode")
+            {
+                return None;
+            }
+            let text = payload.tool_input.as_ref()?.get("plan")?.as_str()?;
+            let stamp = Stamp {
+                time: Utc::now(),
+                author: Author::User,
+            };
+            let captured = planning::capture(slug, text, &stamp).ok()?;
+            let context = approved_context(slug, &captured);
+            let output = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": context,
+                }
+            });
+            Some(format!("{output}\n"))
+        }
+        "prompt" => {
+            let stamp = Stamp {
+                time: Utc::now(),
+                author: Author::Claude {
+                    session: payload.session_id.clone(),
+                },
+            };
+            planning::take_answers(slug, &stamp).ok().flatten()
+        }
+        _ => None,
+    }
+}
+
+fn approved_context(slug: &str, captured: &planning::Captured) -> String {
+    let (plan, lead) = match captured {
+        planning::Captured::Added(plan) => (
+            plan,
+            format!("ctx added the approved plan to project {slug} as its active plan."),
+        ),
+        planning::Captured::Revised { plan, dropped } => {
+            let mut lead = format!(
+                "ctx updated the active plan of project {slug} with the approved text. Steps \
+                 whose titles match kept their IDs and progress."
+            );
+            if !dropped.is_empty() {
+                lead.push_str(&format!(" Dropped steps: {}.", dropped.join("; ")));
+            }
+            (plan, lead)
+        }
+    };
+    let mut out = format!(
+        "{lead} Record progress with `ctx plan start` and `ctx plan done` as the ctx skill \
+         says, not by editing a Markdown file.\nSteps of {} (--plan {}):\n",
+        plan.title, plan.slug
+    );
+    for step in &plan.steps {
+        out.push_str(&format!(
+            "  {} {} [{}]\n",
+            step.id,
+            step.title,
+            step.status.label()
+        ));
+    }
+    out
 }
 
 /// Runs a command in the foreground and records when it exits. Unless the project already
@@ -276,7 +373,208 @@ pub fn hooks_snippet() -> String {
             "SessionEnd": hook("claude-end"),
             "Stop": hook("claude-stop"),
             "Notification": hook("claude-notification"),
+            "UserPromptSubmit": hook("prompt"),
+            "PostToolUse": [{
+                "matcher": "ExitPlanMode",
+                "hooks": [{ "type": "command", "command": format!("{exe} event plan-approved") }],
+            }],
         }
     });
     serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::StepStatus;
+    use crate::plan::storage;
+    use crate::store::testing::TempHome;
+
+    const APPROVED: &str = r##"{
+  "session_id": "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+  "transcript_path": "/Users/me/.claude/projects/x/0b1c2d3e.jsonl",
+  "cwd": "/work/rvt",
+  "permission_mode": "plan",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "ExitPlanMode",
+  "tool_input": {
+    "plan": "# Ship the widget\n\nMake the widget shippable.\n\n## Steps\n\n### Step 1: Write the widget\n\n- [ ] it compiles\n\n### Step 2: Test the widget\n\nRun the tests.\n"
+  },
+  "tool_response": {"plan": "...", "isAgent": false}
+}"##;
+
+    fn approved(plan: &str) -> String {
+        let mut payload: serde_json::Value = serde_json::from_str(APPROVED).unwrap();
+        payload["tool_input"]["plan"] = plan.into();
+        payload.to_string()
+    }
+
+    fn hook(kind: &str, input: &str) -> Option<String> {
+        plan_hook("work", kind, &HookPayload::parse(input))
+    }
+
+    fn context(output: &str) -> String {
+        let value: serde_json::Value = serde_json::from_str(output).unwrap();
+        assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        value["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn an_approved_plan_becomes_the_active_plan_and_claude_is_told_its_steps() {
+        let _home = TempHome::new("hook-approved");
+        store::create("Work", None).unwrap();
+        let output = hook("plan-approved", APPROVED).unwrap();
+        let context = context(&output);
+        assert!(context.contains("s1 Write the widget [todo]"), "{context}");
+        assert!(context.contains("s2 Test the widget"), "{context}");
+        let plan = planning::active("work").unwrap();
+        assert_eq!(plan.title, "Ship the widget");
+        assert_eq!(plan.steps[0].checks.len(), 1);
+    }
+
+    #[test]
+    fn approving_the_plan_again_keeps_the_progress_of_matching_steps() {
+        let _home = TempHome::new("hook-reapproved");
+        store::create("Work", None).unwrap();
+        hook("plan-approved", APPROVED).unwrap();
+        let slug = planning::active_slug("work").unwrap();
+        let stamp = Stamp {
+            time: Utc::now(),
+            author: Author::User,
+        };
+        planning::change("work", &slug, &stamp, |p| {
+            Ok(((), p.done(&p.find_step("s1")?, "written")?))
+        })
+        .unwrap();
+        let revised = "# Ship the widget\n\n## Steps\n\n### Step 1: Write the widget\n\n\
+                       ### Step 2: Document the widget\n\n### Step 3: Test the widget\n";
+        let context = context(&hook("plan-approved", &approved(revised)).unwrap());
+        assert!(context.contains("kept their IDs"), "{context}");
+        let (plans, _) = storage::list("work");
+        assert_eq!(plans.len(), 1);
+        let plan = &plans[0];
+        let steps: Vec<(&str, &str)> = plan
+            .steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.title.as_str()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("s1", "Write the widget"),
+                ("s3", "Document the widget"),
+                ("s2", "Test the widget")
+            ]
+        );
+        assert_eq!(plan.steps[0].status, StepStatus::Done);
+    }
+
+    #[test]
+    fn a_plan_without_steps_is_kept_as_one_step() {
+        let _home = TempHome::new("hook-no-steps");
+        store::create("Work", None).unwrap();
+        let text = "# Fix the flaky test\n\nRetry the socket read, then run it 100 times.\n";
+        hook("plan-approved", &approved(text)).unwrap();
+        let plan = planning::active("work").unwrap();
+        assert_eq!(plan.title, "Fix the flaky test");
+        assert_eq!(plan.steps.len(), 1);
+        assert!(plan.steps[0].body.contains("100 times"));
+    }
+
+    #[test]
+    fn a_malformed_payload_changes_nothing() {
+        let _home = TempHome::new("hook-malformed");
+        store::create("Work", None).unwrap();
+        let journal = || std::fs::read_to_string(store::project_dir("work").join("journal.md"));
+        let before = journal().ok();
+        let mut other_tool: serde_json::Value = serde_json::from_str(APPROVED).unwrap();
+        other_tool["tool_name"] = "Bash".into();
+        for input in [
+            "",
+            "not json",
+            r#"{"tool_name": "ExitPlanMode"}"#,
+            r#"{"tool_name": "ExitPlanMode", "tool_input": {"plan": 7}}"#,
+            r#"{"tool_name": "ExitPlanMode", "tool_input": {"plan": "   "}}"#,
+            &other_tool.to_string(),
+        ] {
+            assert_eq!(hook("plan-approved", input), None, "{input}");
+        }
+        assert!(storage::list("work").0.is_empty());
+        assert_eq!(journal().ok(), before);
+    }
+
+    #[test]
+    fn answers_reach_the_next_prompt_once() {
+        let _home = TempHome::new("hook-answers");
+        store::create("Work", None).unwrap();
+        hook("plan-approved", APPROVED).unwrap();
+        let prompt =
+            r#"{"session_id": "abc", "hook_event_name": "UserPromptSubmit", "prompt": "go on"}"#;
+        assert_eq!(hook("prompt", prompt), None);
+        let slug = planning::active_slug("work").unwrap();
+        let stamp = Stamp {
+            time: Utc::now(),
+            author: Author::User,
+        };
+        planning::change("work", &slug, &stamp, |p| {
+            let (q, mut changes) = p.ask("Which colour?", &stamp)?;
+            changes.extend(p.answer(&q, "Blue.", &stamp)?);
+            Ok(((), changes))
+        })
+        .unwrap();
+        let text = hook("prompt", prompt).unwrap();
+        assert!(
+            text.contains("q1 Which colour?\n    Answer: Blue."),
+            "{text}"
+        );
+        assert_eq!(hook("prompt", prompt), None);
+    }
+
+    #[test]
+    fn the_session_summary_stays_within_its_lines() {
+        let _home = TempHome::new("hook-summary");
+        store::create("Work", None).unwrap();
+        assert_eq!(planning::session_summary("work"), None);
+        let mut plan = String::from("# Long\n\n## Steps\n\n### Step 1: First\n\n");
+        for n in 0..60 {
+            plan.push_str(&format!("line {n}\n"));
+        }
+        hook("plan-approved", &approved(&plan)).unwrap();
+        let slug = planning::active_slug("work").unwrap();
+        let stamp = Stamp {
+            time: Utc::now(),
+            author: Author::User,
+        };
+        planning::change("work", &slug, &stamp, |p| {
+            let mut changes = Vec::new();
+            for n in 0..40 {
+                changes.extend(p.ask(&format!("Question {n}?"), &stamp)?.1);
+            }
+            Ok(((), changes))
+        })
+        .unwrap();
+        let summary = planning::session_summary("work").unwrap();
+        assert_eq!(summary.lines().count(), 40, "{summary}");
+        assert!(summary.starts_with("This ctx project has an active plan."));
+        assert!(summary.ends_with("prints the rest.\n"));
+    }
+
+    #[test]
+    fn the_hooks_snippet_has_the_plan_hooks() {
+        let value: serde_json::Value = serde_json::from_str(&hooks_snippet()).unwrap();
+        let hooks = &value["hooks"];
+        assert_eq!(hooks["PostToolUse"][0]["matcher"], "ExitPlanMode");
+        let command = |event: &str, i: usize| {
+            hooks[event][i]["hooks"][0]["command"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert!(command("PostToolUse", 0).ends_with(" event plan-approved"));
+        assert!(command("UserPromptSubmit", 0).ends_with(" event prompt"));
+        assert!(command("SessionStart", 0).ends_with(" event claude-start"));
+    }
 }
