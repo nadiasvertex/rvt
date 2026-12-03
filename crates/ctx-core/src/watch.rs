@@ -361,6 +361,33 @@ pub fn run_command(terminals: &dyn Terminals, args: &[String], set_wait: bool) -
     Ok(code)
 }
 
+/// The hooks that `hooks_snippet` installs, by the argument they pass to `ctx event`.
+const HOOK_KINDS: [&str; 6] = [
+    "claude-start",
+    "claude-end",
+    "claude-stop",
+    "claude-notification",
+    "prompt",
+    "plan-approved",
+];
+
+/// The `settings.json` files under these Claude config directories that run ctx's hooks but
+/// lack some of those `hooks_snippet` now installs, so `ctx hooks` should be merged in again.
+/// Files that run none of ctx's hooks are left alone: those Claude setups do not use them.
+pub fn hooks_lacking(config_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    config_dirs
+        .iter()
+        .map(|dir| dir.join("settings.json"))
+        .filter(|path| {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            let has = |kind: &str| text.contains(&format!(" event {kind}\""));
+            HOOK_KINDS.iter().any(|k| has(k)) && !HOOK_KINDS.iter().all(|k| has(k))
+        })
+        .collect()
+}
+
 pub fn hooks_snippet() -> String {
     let exe = std::env::current_exe()
         .ok()
@@ -560,6 +587,28 @@ mod tests {
         assert_eq!(summary.lines().count(), 40, "{summary}");
         assert!(summary.starts_with("This ctx project has an active plan."));
         assert!(summary.ends_with("prints the rest.\n"));
+    }
+
+    #[test]
+    fn settings_with_older_ctx_hooks_are_found_and_others_left_alone() {
+        let home = TempHome::new("hooks-lacking");
+        let dir = |name: &str, settings: Option<&str>| {
+            let dir = home.dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(text) = settings {
+                std::fs::write(dir.join("settings.json"), text).unwrap();
+            }
+            dir
+        };
+        let old = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+            "command": "/bin/ctx event claude-start"}]}]}}"#;
+        let dirs = [
+            dir("old", Some(old)),
+            dir("current", Some(&hooks_snippet())),
+            dir("none", Some(r#"{"model": "opus"}"#)),
+            dir("missing", None),
+        ];
+        assert_eq!(hooks_lacking(&dirs), [dirs[0].join("settings.json")]);
     }
 
     #[test]

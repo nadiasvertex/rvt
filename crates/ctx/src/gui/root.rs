@@ -25,6 +25,7 @@ use super::dialogs::{
     PickDialog, PromptDialog, WaitDialog,
 };
 use super::icons::{self, icon};
+use super::plan::CONTINUE_PROMPT;
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
 use super::theme::*;
@@ -152,6 +153,8 @@ pub struct Root {
     closed_items_open: bool,
     /// Whether the sidebar lists the unfiled items, or folds them to one line.
     unfiled_open: bool,
+    /// Whether the user hid the home view's warning about Claude hooks that need updating.
+    hooks_hidden: bool,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
     workspaces: HashMap<String, Entity<Workspace>>,
@@ -297,6 +300,7 @@ impl Root {
             journal_open,
             closed_items_open: false,
             unfiled_open: false,
+            hooks_hidden: false,
             drop_at: None,
             workspaces: HashMap::new(),
             claude,
@@ -584,7 +588,11 @@ impl Root {
             }
         }
         let state = self.selected_project().map(|p| p.state);
-        let palette = cx.new(|cx| Palette::new(projects, state, window, cx));
+        let has_plan = self
+            .selected
+            .as_ref()
+            .is_some_and(|s| self.snapshot.plans.contains_key(s));
+        let palette = cx.new(|cx| Palette::new(projects, state, has_plan, window, cx));
         let events = cx.subscribe_in(&palette, window, |root, _, event, window, cx| match event {
             PaletteEvent::Close => root.close_dialog(window, cx),
             PaletteEvent::Run(choice) => {
@@ -633,6 +641,10 @@ impl Root {
                 self.panel_open = false;
                 self.toggle_panel(cx);
             }
+            Choice::Plan { slug } => {
+                self.select(Some(slug), window, cx);
+                self.open_plan(window, cx);
+            }
             Choice::Action(action) => self.run_action(action, window, cx),
         }
     }
@@ -653,6 +665,8 @@ impl Root {
             (Action::Done, Some(s)) => self.done(&s, window, cx),
             (Action::AddItem, Some(s)) => self.add_unfiled(s, window, cx),
             (Action::EditHandoff, Some(s)) => self.edit_handoff(&s, window, cx),
+            (Action::OpenPlan, Some(_)) => self.open_plan(window, cx),
+            (Action::ContinuePlan, Some(s)) => self.continue_plan(&s, window, cx),
             (Action::ShowJournal, Some(_)) => {
                 self.journal_open = true;
                 if !self.panel_open {
@@ -1000,6 +1014,18 @@ impl Root {
         if let Some(ws) = self.workspace_entity().cloned() {
             ws.update(cx, |ws, cx| ws.open_note(path, window, cx));
         }
+    }
+
+    /// Shows the selected project's plan in a tab.
+    fn open_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = self.workspace_entity().cloned() {
+            ws.update(cx, |ws, cx| ws.open_plan(window, cx));
+        }
+    }
+
+    /// Starts Claude on the current step of the project's active plan.
+    fn continue_plan(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_to_claude(slug, CONTINUE_PROMPT.to_string(), window, cx);
     }
 
     fn open_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1471,6 +1497,51 @@ impl Root {
             .child(div().pl(px(20.0)).flex().child(pill(status, chip(tone))))
     }
 
+    /// Says which Claude settings files run older ctx hooks, so approved plans are not captured
+    /// and answers to plan questions do not reach Claude there.
+    fn hooks_warning(&self, cx: &mut Context<Self>) -> Div {
+        let files = self
+            .snapshot
+            .hooks_lacking
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        div()
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded(px(10.0))
+            .bg(rgb(chip(Tone::Warn).0))
+            .child(icon(IconName::TriangleAlert, 16.0, WAIT))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("ctx's Claude hooks need updating"),
+                    )
+                    .child(div().text_color(rgb(SECONDARY)).child(format!(
+                        "{files} runs older ctx hooks. Until it has the new ones, plans you \
+                         approve in plan mode are not added to the project, and your answers \
+                         to a plan's questions do not reach Claude. Run ctx hooks and merge its \
+                         output into the file."
+                    ))),
+            )
+            .child(
+                link("hooks-hide", "Hide").on_click(cx.listener(|root, _, _, cx| {
+                    root.hooks_hidden = true;
+                    cx.notify();
+                })),
+            )
+    }
+
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
         let groups = self.snapshot.groups();
         let members = |g: Group| -> Vec<&Project> {
@@ -1510,6 +1581,9 @@ impl Root {
                         unfiled.len(),
                     ))),
             );
+        if !self.snapshot.hooks_lacking.is_empty() && !self.hooks_hidden {
+            page = page.child(self.hooks_warning(cx));
+        }
         if !ready.is_empty() {
             let mut grid = div().flex().flex_col().gap(px(12.0));
             for pair in ready.chunks(2) {
@@ -2605,6 +2679,48 @@ impl Root {
         let edit = link("handoff-edit", "Edit")
             .on_click(cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)));
         body = body.child(section_with("Handoff", edit).child(fields));
+
+        // Plan.
+        if let Some(plan) = self.snapshot.plans.get(&p.slug) {
+            let (finished, total) = plan.progress();
+            let mut fields = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(field("Plan", &plan.title))
+                .child(field(
+                    "Progress",
+                    &format!("{finished} of {total} steps finished"),
+                ));
+            if let Some(step) = plan.current() {
+                fields = fields.child(field("Step", &format!("{} {}", step.id, step.title)));
+            }
+            let open = plan.open_questions().count();
+            if open > 0 {
+                let text = match open {
+                    1 => "1 question for you".to_string(),
+                    n => format!("{n} questions for you"),
+                };
+                fields = fields.child(colored_field("Questions", &text, WAIT));
+            }
+            if p.state == State::Live {
+                let s = p.slug.clone();
+                fields = fields.child(
+                    div()
+                        .flex()
+                        .gap(px(10.0))
+                        .child(div().w(px(LABEL_WIDTH)).flex_none())
+                        .child(
+                            link("plan-continue", "Continue in Claude").on_click(cx.listener(
+                                move |root, _, window, cx| root.continue_plan(&s, window, cx),
+                            )),
+                        ),
+                );
+            }
+            let open_tab = link("plan-open", "Open")
+                .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx)));
+            body = body.child(section_with("Plan", open_tab).child(fields));
+        }
 
         // Since you left.
         if let Some(since) = self

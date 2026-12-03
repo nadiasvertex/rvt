@@ -32,6 +32,7 @@ icon_assets!(
         Hourglass,
         Inbox,
         Link,
+        ListChecks,
         MessageSquare,
         Play,
         RotateCcw,
@@ -70,6 +71,7 @@ pub const CLAUDE_SESSION: IconName = IconName::Bot;
 pub const NOTE: IconName = IconName::StickyNote;
 pub const FILE: IconName = IconName::FileText;
 pub const REVIEW: IconName = IconName::GitPullRequest;
+pub const PLAN: IconName = IconName::ListChecks;
 /// The home view's Recent activity section.
 pub const RECENT: IconName = IconName::Clock;
 /// The Unfiled sections of the sidebar and the home view.

@@ -73,6 +73,8 @@ pub enum Action {
     WhatsNext,
     EditHandoff,
     AddItem,
+    OpenPlan,
+    ContinuePlan,
 }
 
 impl Action {
@@ -95,6 +97,8 @@ impl Action {
             Action::WhatsNext => "What's next?",
             Action::EditHandoff => "Edit the handoff",
             Action::AddItem => "Add an unfiled item to the project",
+            Action::OpenPlan => "Open the plan",
+            Action::ContinuePlan => "Continue the plan in Claude",
         }
     }
 
@@ -113,7 +117,8 @@ impl Action {
 }
 
 /// The actions that apply with the selected project in `state`, whose label has `query`.
-pub fn actions(query: &str, state: Option<State>) -> Vec<Action> {
+/// `has_plan` says whether the project has an active plan.
+pub fn actions(query: &str, state: Option<State>, has_plan: bool) -> Vec<Action> {
     let mut all = vec![Action::NewProject, Action::ToggleSidebar];
     if let Some(state) = state {
         all.push(Action::Home);
@@ -135,6 +140,12 @@ pub fn actions(query: &str, state: Option<State>) -> Vec<Action> {
             Action::EditHandoff,
             Action::AddItem,
         ]);
+        if has_plan {
+            all.push(Action::OpenPlan);
+            if state == State::Live {
+                all.push(Action::ContinuePlan);
+            }
+        }
     }
     let query = query.trim().to_lowercase();
     all.into_iter()
@@ -149,6 +160,7 @@ pub enum Choice {
     Note { slug: String, path: PathBuf },
     Item { slug: String, key: String },
     Journal { slug: String },
+    Plan { slug: String },
     Action(Action),
 }
 
@@ -158,6 +170,7 @@ enum Group {
     Projects,
     Notes,
     Items,
+    Plans,
     Journal,
     Actions,
 }
@@ -168,6 +181,7 @@ impl Group {
             Group::Projects => "Projects",
             Group::Notes => "Notes",
             Group::Items => "Items",
+            Group::Plans => "Plans",
             Group::Journal => "Journal",
             Group::Actions => "Actions",
         }
@@ -198,6 +212,7 @@ pub struct Palette {
     input: Entity<InputState>,
     projects: Vec<Listed>,
     state: Option<State>,
+    has_plan: bool,
     entries: Vec<Entry>,
     selected: usize,
     _events: Subscription,
@@ -209,12 +224,14 @@ impl Palette {
     pub fn new(
         projects: Vec<Listed>,
         state: Option<State>,
+        has_plan: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Find a project, note, item or journal entry, or type > for actions")
+            InputState::new(window, cx).placeholder(
+                "Find a project, note, item, plan or journal entry, or type > for actions",
+            )
         });
         input.update(cx, |i, cx| i.focus(window, cx));
         let events = cx.subscribe_in(&input, window, |p, input, event, _, cx| {
@@ -228,6 +245,7 @@ impl Palette {
             input,
             projects,
             state,
+            has_plan,
             entries: Vec::new(),
             selected: 0,
             _events: events,
@@ -247,7 +265,10 @@ impl Palette {
             choice: Choice::Action(a),
         };
         if let Some(rest) = text.strip_prefix('>') {
-            self.entries = actions(rest, self.state).into_iter().map(action).collect();
+            self.entries = actions(rest, self.state, self.has_plan)
+                .into_iter()
+                .map(action)
+                .collect();
             return;
         }
         let query = text.trim().to_lowercase();
@@ -289,6 +310,12 @@ impl Palette {
                             key: hit.reference.clone(),
                         },
                     ),
+                    "plan" => (
+                        Group::Plans,
+                        Choice::Plan {
+                            slug: hit.project.clone(),
+                        },
+                    ),
                     "journal" => (
                         Group::Journal,
                         Choice::Journal {
@@ -306,7 +333,7 @@ impl Palette {
                 });
             }
         }
-        let found: Vec<Action> = actions(&query, self.state)
+        let found: Vec<Action> = actions(&query, self.state, self.has_plan)
             .into_iter()
             .take(if query.is_empty() { 0 } else { 5 })
             .collect();
@@ -490,13 +517,28 @@ mod tests {
     #[test]
     fn actions_follow_the_selected_project() {
         assert_eq!(
-            actions("", None),
+            actions("", None, false),
             [Action::NewProject, Action::ToggleSidebar]
         );
-        let live = actions("", Some(State::Live));
+        let live = actions("", Some(State::Live), false);
         assert!(live.contains(&Action::Freeze) && !live.contains(&Action::Thaw));
-        let frozen = actions("", Some(State::Frozen));
+        let frozen = actions("", Some(State::Frozen), false);
         assert!(frozen.contains(&Action::Thaw) && !frozen.contains(&Action::Freeze));
-        assert_eq!(actions("FREEZE", Some(State::Live)), [Action::Freeze]);
+        assert_eq!(
+            actions("FREEZE", Some(State::Live), false),
+            [Action::Freeze]
+        );
+    }
+
+    #[test]
+    fn plan_actions_need_a_plan_and_continuing_needs_a_live_project() {
+        let plan_actions =
+            |state, has_plan| -> Vec<Action> { actions("plan", Some(state), has_plan) };
+        assert!(plan_actions(State::Live, false).is_empty());
+        assert_eq!(
+            plan_actions(State::Live, true),
+            [Action::OpenPlan, Action::ContinuePlan]
+        );
+        assert_eq!(plan_actions(State::Frozen, true), [Action::OpenPlan]);
     }
 }

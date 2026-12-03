@@ -597,6 +597,15 @@ pub fn search_text(plan: &Plan) -> String {
     out
 }
 
+/// The plan on one line, as the sidebar shows it: `Plan 3/7 · s4 Wire the GUI`.
+pub fn status_line(plan: &Plan) -> String {
+    let (finished, total) = plan.progress();
+    match plan.current() {
+        Some(step) => format!("Plan {finished}/{total} · {} {}", step.id, step.title),
+        None => format!("Plan {finished}/{total}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +631,16 @@ mod tests {
         plan.add("Model", "", Position::Last).unwrap();
         plan.add("Commands", "", Position::Last).unwrap();
         plan
+    }
+
+    #[test]
+    fn the_status_line_names_the_current_step() {
+        let mut plan = two_steps();
+        assert_eq!(status_line(&plan), "Plan 0/2 · s1 Model");
+        plan.done(&plan.find_step("s1").unwrap(), "").unwrap();
+        assert_eq!(status_line(&plan), "Plan 1/2 · s2 Commands");
+        plan.done(&plan.find_step("s2").unwrap(), "").unwrap();
+        assert_eq!(status_line(&plan), "Plan 2/2");
     }
 
     #[test]

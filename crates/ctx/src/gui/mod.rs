@@ -9,6 +9,7 @@ mod icons;
 mod keys;
 mod note;
 mod palette;
+mod plan;
 mod pty;
 mod review;
 mod root;

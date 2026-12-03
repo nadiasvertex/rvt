@@ -118,7 +118,10 @@ pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> Str
                     .iter()
                     .filter(|e| snapshot.state(&e.item).is_none_or(|s| s.open))
                     .count();
-                first_change.unwrap_or_else(|| quiet_status(&project.written_next(), open_items))
+                first_change.unwrap_or_else(|| match snapshot.plans.get(&project.slug) {
+                    Some(plan) => ctx_core::planning::status_line(plan),
+                    None => quiet_status(&project.written_next(), open_items),
+                })
             }
         }
         _ => first_change.unwrap_or_else(|| match &project.handoff {

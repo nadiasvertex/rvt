@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 use ctx_core::brief::{self, Assessment};
@@ -16,8 +16,11 @@ use ctx_core::item::{ItemRef, ItemState};
 use ctx_core::live::{self, LiveSession, Status};
 use ctx_core::ops::{self, Since};
 use ctx_core::order::{self, Group};
+use ctx_core::plan::Plan;
+use ctx_core::planning;
 use ctx_core::store::{self, ClaudeSession, Note, Project, State};
 use ctx_core::transcript;
+use ctx_core::watch;
 
 pub struct JournalEntry {
     pub time: Option<NaiveDateTime>,
@@ -44,6 +47,10 @@ pub struct Snapshot {
     /// Titles read from the transcripts of Claude sessions with no name, by session ID. `None`
     /// for a session with no transcript or nothing to call it by.
     pub session_titles: HashMap<String, Option<String>>,
+    /// Each project's active plan.
+    pub plans: HashMap<String, Plan>,
+    /// Claude settings files that run older ctx hooks and lack the newer ones.
+    pub hooks_lacking: Vec<PathBuf>,
 }
 
 impl Snapshot {
@@ -53,10 +60,10 @@ impl Snapshot {
         let projects = store::list();
         let cache = cache::load();
         let unfiled = inbox::unfiled(&inbox::load(), &projects, &cache.items);
-        let running = live::sessions(&ops::claude_config_dirs(
-            cfg.and_then(|c| c.claude.config_path()),
-            &projects,
-        ));
+        let config_dirs =
+            ops::claude_config_dirs(cfg.and_then(|c| c.claude.config_path()), &projects);
+        let running = live::sessions(&config_dirs);
+        let mut plans = HashMap::new();
         let mut since = HashMap::new();
         let mut journals = HashMap::new();
         let mut claude = HashMap::new();
@@ -71,6 +78,9 @@ impl Snapshot {
                         .and_then(|path| transcript::read_title(&path))
                 });
                 session_titles.insert(session.id.clone(), title);
+            }
+            if let Some(plan) = planning::active(&p.slug) {
+                plans.insert(p.slug.clone(), plan);
             }
             let notes = store::notes(&p.slug);
             since.insert(p.slug.clone(), ops::since(p, &cache.items, &notes));
@@ -97,6 +107,8 @@ impl Snapshot {
             notes: all_notes,
             assessments,
             session_titles,
+            plans,
+            hooks_lacking: watch::hooks_lacking(&config_dirs),
         }
     }
 

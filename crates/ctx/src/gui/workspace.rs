@@ -19,6 +19,7 @@ use super::bridge::OpenWorkspace;
 use super::file::{FileEvent, FileView};
 use super::icons::{self, icon};
 use super::note::{NoteEvent, NoteView};
+use super::plan::{CONTINUE_PROMPT, PlanEvent, PlanView};
 use super::pty::{GridSize, Launch, Pty};
 use super::review::{ReviewEvent, ReviewView};
 use super::tabs::{self, Restored, Saved};
@@ -95,6 +96,7 @@ enum Content {
     Note(Entity<NoteView>),
     File(Entity<FileView>),
     Review(Entity<ReviewView>),
+    Plan(Entity<PlanView>),
 }
 
 struct Tab {
@@ -433,6 +435,28 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
+    /// Shows the project's active plan in a tab, reusing the plan's tab when it is open.
+    pub fn open_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = "plan".to_string();
+        if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+            self.activate(i, window, cx);
+            return;
+        }
+        let slug = self.slug.clone();
+        let view = cx.new(|cx| PlanView::new(slug, window, cx));
+        let events = cx.subscribe_in(&view, window, |ws, _, event, window, cx| match event {
+            PlanEvent::OpenFile(path) => ws.open_file(path.clone(), window, cx),
+            PlanEvent::Continue => ws.ask_claude(CONTINUE_PROMPT.to_string(), window, cx),
+        });
+        self.tabs.push(Tab {
+            id,
+            content: Content::Plan(view),
+            name: None,
+            _events: events,
+        });
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
     /// Opens a file in `$VISUAL` or `$EDITOR` in a new tab, or in the default text editor.
     fn edit(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let has_editor = ["VISUAL", "EDITOR"]
@@ -537,6 +561,7 @@ impl Workspace {
             Content::Note(view) => view.read(cx).title(),
             Content::File(view) => view.read(cx).title(),
             Content::Review(view) => view.read(cx).title(),
+            Content::Plan(view) => view.read(cx).title(),
         }
     }
 
@@ -555,7 +580,7 @@ impl Workspace {
             .iter()
             .filter_map(|t| match &t.content {
                 Content::Terminal(_, view) => Some((t.id.clone(), view.read(cx).writer())),
-                Content::Note(_) | Content::File(_) | Content::Review(_) => None,
+                Content::Note(_) | Content::File(_) | Content::Review(_) | Content::Plan(_) => None,
             })
             .collect();
         let open = OpenWorkspace {
@@ -582,7 +607,10 @@ impl Workspace {
                 name: self.shown_name(tab, cx),
             }),
             Content::Review(view) => Some(TabWait::Item(view.read(cx).item().clone())),
-            Content::Terminal(Kind::Shell, _) | Content::Note(_) | Content::File(_) => None,
+            Content::Terminal(Kind::Shell, _)
+            | Content::Note(_)
+            | Content::File(_)
+            | Content::Plan(_) => None,
         }
     }
 
@@ -678,6 +706,7 @@ impl Workspace {
             Content::Note(_) => (icons::NOTE, WAIT),
             Content::File(_) => (icons::FILE, SECONDARY),
             Content::Review(_) => (icons::REVIEW, ACCENT),
+            Content::Plan(_) => (icons::PLAN, LIVE),
         };
         let id = tab.id.clone();
         let label = match renaming {
@@ -863,6 +892,7 @@ impl Render for Workspace {
             Some(Content::Note(view)) => view.clone().into_any_element(),
             Some(Content::File(view)) => view.clone().into_any_element(),
             Some(Content::Review(view)) => view.clone().into_any_element(),
+            Some(Content::Plan(view)) => view.clone().into_any_element(),
             None => self.empty(cx).into_any_element(),
         };
         div()
