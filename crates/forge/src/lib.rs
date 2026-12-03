@@ -4,7 +4,12 @@
 pub mod ado;
 pub mod claude;
 pub mod config;
+pub mod diff;
 pub mod exec;
 pub mod git;
+pub mod github;
 pub mod gitlab;
+pub mod host;
 pub mod model;
+
+pub use host::{Forge, PostTarget};

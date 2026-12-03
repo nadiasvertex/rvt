@@ -1,16 +1,17 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-pub use forge::config::{AdoConfig, GitLabConfig, expand_home};
+use forge::Forge;
+pub use forge::config::{AdoConfig, GitHubConfig, GitLabConfig, expand_home};
 use forge::config::{optional_path, require, require_a_forge};
-use forge::model::Source;
+use forge::model::{Feed, Source};
 
-const DEFAULT_CONFIG: &str = r#"# Fill in [ado], [gitlab], or both. rvt shows PRs and MRs from the ones that are set.
+const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab] and [github]. rvt shows PRs and MRs from the ones that are set.
 
 # [ado]
 # organization = "https://dev.azure.com/your-org"
@@ -25,6 +26,16 @@ const DEFAULT_CONFIG: &str = r#"# Fill in [ado], [gitlab], or both. rvt shows PR
 # [gitlab]
 # host = "gitlab.example.com"
 # group = "your-group"
+
+# [github]
+# # Leave out for github.com. Set it for GitHub Enterprise, and sign in with gh auth login --hostname.
+# host = "github.com"
+# # Show the open PRs of these organizations or users.
+# owners = ["your-org"]
+# # Only these repositories, as owner/name.
+# repos = ["your-org/service"]
+# # Also show open PRs anywhere that you wrote, were asked to review, or reviewed.
+# involved = true
 
 [board]
 # Refresh the board this often, in minutes. 0 turns the timed refresh off.
@@ -61,6 +72,8 @@ pub struct Config {
     #[serde(default)]
     pub gitlab: Option<GitLabConfig>,
     #[serde(default)]
+    pub github: Option<GitHubConfig>,
+    #[serde(default)]
     pub board: BoardConfig,
     #[serde(default)]
     pub review: ReviewConfig,
@@ -82,16 +95,35 @@ impl Config {
         require(&self.gitlab, "gitlab", &self.path)
     }
 
-    /// The forges this config names, in board order.
-    pub fn sources(&self) -> Vec<Source> {
-        let mut sources = Vec::new();
+    pub fn github(&self) -> Result<&GitHubConfig> {
+        require(&self.github, "github", &self.path)
+    }
+
+    /// The forge that `feed` items come from.
+    pub fn forge(&self, feed: &Feed) -> Result<Forge<'_>> {
+        Ok(match feed.source {
+            Source::Ado => Forge::Ado {
+                cfg: self.ado()?,
+                repo_areas: &self.repo_areas,
+            },
+            Source::GitLab => Forge::GitLab(self.gitlab()?),
+            Source::GitHub => Forge::GitHub(self.github()?),
+        })
+    }
+
+    /// The feeds this config names, in board order.
+    pub fn feeds(&self) -> Vec<Feed> {
+        let mut feeds = Vec::new();
         if self.ado.is_some() {
-            sources.push(Source::Ado);
+            feeds.push(Feed::single(Source::Ado));
         }
         if self.gitlab.is_some() {
-            sources.push(Source::GitLab);
+            feeds.push(Feed::single(Source::GitLab));
         }
-        sources
+        if self.github.is_some() {
+            feeds.push(Feed::single(Source::GitHub));
+        }
+        feeds
     }
 }
 
@@ -191,9 +223,22 @@ pub fn load() -> Result<Config> {
     let text =
         fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
     let mut cfg = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
-    require_a_forge(cfg.ado.is_some(), cfg.gitlab.is_some(), &path)?;
+    check(&cfg, &path)?;
     cfg.path = path;
     Ok(cfg)
+}
+
+/// Fails when the config names no forge or its [github] section lists nothing.
+fn check(cfg: &Config, path: &Path) -> Result<()> {
+    require_a_forge(
+        cfg.ado.is_some() || cfg.gitlab.is_some() || cfg.github.is_some(),
+        "[ado], [gitlab] or [github]",
+        path,
+    )?;
+    match &cfg.github {
+        Some(github) => github.check(path),
+        None => Ok(()),
+    }
 }
 
 pub fn parse(text: &str) -> Result<Config> {
@@ -215,6 +260,11 @@ area_root = 'Project\Team'
 [gitlab]
 host = "gitlab.example.com"
 group = "group"
+"#;
+
+    const GITHUB: &str = r#"
+[github]
+owners = ["org"]
 "#;
 
     #[test]
@@ -246,6 +296,7 @@ group = "group"
             .collect();
         assert!(!uncommented.contains("[ado]"), "{uncommented}");
         assert!(!uncommented.contains("[gitlab]"), "{uncommented}");
+        assert!(!uncommented.contains("[github]"), "{uncommented}");
     }
 
     #[test]
@@ -253,16 +304,40 @@ group = "group"
         let cfg = parse(&format!("{ADO}{DEFAULT_CONFIG}")).unwrap();
         assert_eq!(cfg.ado().unwrap().area_root, r"Project\Team");
         assert!(cfg.gitlab().is_err());
-        assert_eq!(cfg.sources(), [Source::Ado]);
+        assert_eq!(cfg.feeds(), [Feed::single(Source::Ado)]);
 
         let cfg = parse(&format!("{GITLAB}{DEFAULT_CONFIG}")).unwrap();
         assert_eq!(cfg.gitlab().unwrap().group, "group");
         let err = cfg.ado().unwrap_err().to_string();
         assert!(err.starts_with("no [ado] section"), "{err}");
-        assert_eq!(cfg.sources(), [Source::GitLab]);
+        assert_eq!(cfg.feeds(), [Feed::single(Source::GitLab)]);
 
         let cfg = parse(&format!("{ADO}{GITLAB}{DEFAULT_CONFIG}")).unwrap();
-        assert_eq!(cfg.sources(), [Source::Ado, Source::GitLab]);
+        assert_eq!(
+            cfg.feeds(),
+            [Feed::single(Source::Ado), Feed::single(Source::GitLab)]
+        );
+
+        let cfg = parse(&format!("{GITHUB}{DEFAULT_CONFIG}")).unwrap();
+        assert_eq!(cfg.github().unwrap().host, "github.com");
+        assert_eq!(cfg.feeds(), [Feed::single(Source::GitHub)]);
+    }
+
+    #[test]
+    fn a_config_needs_a_forge_and_a_github_section_that_lists_something() {
+        let path = Path::new("/c/config.toml");
+        let err = check(&parse(DEFAULT_CONFIG).unwrap(), path).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "/c/config.toml has no [ado], [gitlab] or [github] section. Fill in at least one of them."
+        );
+        assert!(check(&parse(&format!("{GITHUB}{DEFAULT_CONFIG}")).unwrap(), path).is_ok());
+        let empty = parse(&format!("[github]\n{DEFAULT_CONFIG}")).unwrap();
+        let err = check(&empty, path).unwrap_err().to_string();
+        assert!(
+            err.starts_with("[github] in /c/config.toml lists nothing"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -254,7 +254,11 @@ pub fn load() -> Result<Config> {
     let text =
         fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
     let mut cfg = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
-    require_a_forge(cfg.ado.is_some(), cfg.gitlab.is_some(), &path)?;
+    require_a_forge(
+        cfg.ado.is_some() || cfg.gitlab.is_some(),
+        "[ado] or [gitlab]",
+        &path,
+    )?;
     cfg.path = path;
     Ok(cfg)
 }

@@ -1,0 +1,86 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpK0" },
+          "nodes": [
+            {
+              "id": "PRRT_1",
+              "isResolved": true,
+              "path": "src/parse.rs",
+              "line": 14,
+              "originalLine": 12,
+              "comments": {
+                "nodes": [
+                  {
+                    "body": "Should this check for an empty string?",
+                    "createdAt": "2026-11-30T16:31:15Z",
+                    "author": { "login": "asmith", "name": "Alex Smith" }
+                  },
+                  {
+                    "body": "Added a check.",
+                    "createdAt": "2026-11-30T17:59:09Z",
+                    "author": { "login": "jdoe", "name": "Jane Doe" }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_2",
+              "isResolved": false,
+              "path": "src/lib.rs",
+              "line": null,
+              "originalLine": 3,
+              "comments": {
+                "nodes": [
+                  {
+                    "body": "This export is unused.",
+                    "createdAt": "2026-11-30T18:10:00Z",
+                    "author": { "login": "asmith", "name": "Alex Smith" }
+                  }
+                ]
+              }
+            },
+            {
+              "id": "PRRT_3",
+              "isResolved": false,
+              "path": "src/empty.rs",
+              "line": 1,
+              "originalLine": 1,
+              "comments": { "nodes": [] }
+            }
+          ]
+        },
+        "comments": {
+          "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpHO" },
+          "nodes": [
+            {
+              "id": "IC_1",
+              "body": "Benchmarks are attached to the run.",
+              "createdAt": "2026-11-30T16:17:38Z",
+              "author": { "login": "ci-bot", "name": null }
+            }
+          ]
+        },
+        "reviews": {
+          "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpO0" },
+          "nodes": [
+            {
+              "id": "PRR_1",
+              "body": "Looks good once the export goes.",
+              "createdAt": "2026-11-30T18:20:00Z",
+              "author": { "login": "bob", "name": "Bob" }
+            },
+            {
+              "id": "PRR_2",
+              "body": "",
+              "createdAt": "2026-11-30T17:59:09Z",
+              "author": { "login": "jdoe", "name": "Jane Doe" }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

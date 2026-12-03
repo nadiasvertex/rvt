@@ -8,9 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Approval, DetailState, Job, Mode, Pane, Row, View};
-use crate::model::{
-    Category, Cause, Diagnosis, Item, Review, Severity, Source, Status, age, short_title,
-};
+use crate::model::{Category, Cause, Diagnosis, Item, Review, Severity, Status, age, short_title};
 use view::conversation::{self, Viewer};
 use view::markdown;
 use view::text::{fit, rule};
@@ -95,13 +93,6 @@ fn snippet(body: &str) -> String {
         .join(" ")
 }
 
-fn short_source(source: Source) -> &'static str {
-    match source {
-        Source::Ado => "ADO",
-        Source::GitLab => "GitLab",
-    }
-}
-
 pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
     let [header, body, hints] = Layout::vertical([
         Constraint::Length(1),
@@ -140,20 +131,20 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
         Span::styled(" rvt ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
         Span::raw("  "),
     ];
-    for (i, source) in app.sources.iter().enumerate() {
+    for (i, feed) in app.feeds.iter().enumerate() {
         if i > 0 {
             left.push(Span::styled(" · ", DIM));
         }
-        left.push(Span::raw(format!("{} ", short_source(*source))));
-        if app.loading.contains(source) {
+        left.push(Span::raw(format!("{} ", feed.short_label())));
+        if app.loading.contains(feed) {
             left.push(Span::styled(
                 SPINNER[tick % SPINNER.len()],
                 Style::new().fg(ACCENT),
             ));
-        } else if app.errors.contains_key(source) {
+        } else if app.errors.contains_key(feed) {
             left.push(Span::styled("error", Style::new().fg(Color::Red)));
         } else {
-            left.push(Span::raw(app.count(*source).to_string()).bold());
+            left.push(Span::raw(app.count(feed).to_string()).bold());
         }
     }
     left.push(Span::styled(" · ", DIM));
@@ -242,15 +233,15 @@ fn draw_board(frame: &mut Frame, app: &mut App, area: Rect, tick: usize) {
 fn row_line(app: &App, row: &Row, width: usize, tick: usize) -> Line<'static> {
     match row {
         Row::Spacer => Line::raw(""),
-        Row::Section(source) => {
-            let mut spans = vec![Span::styled(source.label().to_uppercase(), DIM.bold())];
-            if let Some(err) = app.errors.get(source) {
+        Row::Section(feed) => {
+            let mut spans = vec![Span::styled(feed.label().to_uppercase(), DIM.bold())];
+            if let Some(err) = app.errors.get(feed) {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled(
-                    fit(err, width.saturating_sub(source.label().len() + 2)),
+                    fit(err, width.saturating_sub(feed.label().len() + 2)),
                     Style::new().fg(Color::Red),
                 ));
-            } else if app.loading.contains(source) && app.count(*source) == 0 {
+            } else if app.loading.contains(feed) && app.count(feed) == 0 {
                 spans.push(Span::styled(
                     format!("  {} loading", SPINNER[tick % SPINNER.len()]),
                     DIM,
@@ -495,7 +486,7 @@ impl DetailInputs {
             diagnosis: app.diagnoses.get(&key).cloned(),
             diagnosing: app.diagnosing.get(&key).cloned(),
             unresolved_only: app.unresolved_only,
-            me: app.me.get(&item.source).cloned(),
+            me: app.me.get(&item.feed()).cloned(),
             width,
             minute: now.timestamp().div_euclid(60),
         }
@@ -1117,7 +1108,7 @@ fn draw_help(frame: &mut Frame) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Comment, Details, ThreadStatus};
+    use crate::model::{Comment, Details, Source, ThreadStatus};
     use view::conversation::Show;
 
     fn text(lines: &[Line]) -> Vec<String> {
@@ -1443,6 +1434,7 @@ mod tests {
     fn long_thread() -> (App, Item) {
         let item = Item {
             source: Source::GitLab,
+            instance: None,
             id: 7,
             project_id: None,
             repo: "repo".into(),

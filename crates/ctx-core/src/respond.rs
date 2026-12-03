@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use forge::Forge;
 use forge::claude::{self, READ_ONLY_TOOLS, Request};
 use forge::git::{Remote, Worktree};
-use forge::model::comments_of;
 pub use forge::model::{Comment, Discussion, DiscussionNote, Item, Status, ThreadStatus};
+use forge::model::{Resolution, comments_of};
 use forge::{ado, git, gitlab};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -202,12 +203,13 @@ fn forge_item(cfg: &Config, item: &ItemRef) -> Result<Item> {
     }
 }
 
-fn me(cfg: &Config, item: &ItemRef) -> Result<String> {
+/// The forge that holds `item`'s threads.
+fn forge<'a>(cfg: &'a Config, item: &ItemRef) -> Result<Forge<'a>> {
     match item {
-        ItemRef::GitlabMr { .. } => cfg.gitlab().and_then(gitlab::current_user),
-        _ => ado::current_user(),
+        ItemRef::AdoPr { .. } => Ok(Forge::ado(cfg.ado()?)),
+        ItemRef::GitlabMr { .. } => Ok(Forge::GitLab(cfg.gitlab()?)),
+        _ => bail!("only PRs and MRs have threads to answer"),
     }
-    .context("could not look up your login")
 }
 
 /// The first working tree that has `branch` checked out.
@@ -475,12 +477,13 @@ pub fn run(
     let project = store::load(slug)?;
     progress("loading the threads".into());
     let pr = forge_item(cfg, item)?;
-    let me = me(cfg, item)?;
-    let discussions = match item {
-        ItemRef::GitlabMr { .. } => cfg.gitlab().and_then(|gl| gitlab::discussions(gl, &pr)),
-        _ => cfg.ado().and_then(|ado| ado::discussions(ado, &pr)),
-    }
-    .context("could not load the threads")?;
+    let forge = forge(cfg, item)?;
+    let me = forge
+        .current_user()
+        .context("could not look up your login")?;
+    let discussions = forge
+        .discussions(&pr)
+        .context("could not load the threads")?;
     let threads: Vec<&Discussion> = discussions
         .iter()
         .filter(|d| d.waits_for_reply(&me, &pr.author))
@@ -553,14 +556,15 @@ pub fn post(
         error: Some(error),
         ..Posted::default()
     };
-    let pr = match forge_item(cfg, &evaluation.item) {
-        Ok(pr) => pr,
+    let loaded = forge(cfg, &evaluation.item)
+        .and_then(|forge| Ok((forge, forge_item(cfg, &evaluation.item)?)));
+    let (forge, pr) = match loaded {
+        Ok(loaded) => loaded,
         Err(e) => {
             let error = format!("{e:#}");
             return picks.iter().map(|i| (*i, failed(error.clone()))).collect();
         }
     };
-    let gitlab = matches!(evaluation.item, ItemRef::GitlabMr { .. });
     picks
         .iter()
         .enumerate()
@@ -575,29 +579,14 @@ pub fn post(
             let mut done = Posted::default();
             if !r.posted {
                 step("posting reply");
-                let sent = if gitlab {
-                    cfg.gitlab()
-                        .and_then(|gl| gitlab::reply(gl, &pr, &r.thread_id, &r.reply))
-                } else {
-                    cfg.ado()
-                        .and_then(|ado| ado::reply(ado, &pr, &r.thread_id, &r.reply))
-                };
-                if let Err(e) = sent {
+                if let Err(e) = forge.reply(&pr, &r.thread_id, &r.reply) {
                     return (i, failed(format!("{e:#}")));
                 }
                 done.replied = true;
             }
             if r.resolve && !r.resolved {
                 step("resolving thread");
-                let sent = if gitlab {
-                    cfg.gitlab()
-                        .and_then(|gl| gitlab::resolve(gl, &pr, &r.thread_id))
-                } else {
-                    cfg.ado().and_then(|ado| {
-                        ado::resolve(ado, &pr, &r.thread_id, ado_status(r.assessment))
-                    })
-                };
-                match sent {
+                match forge.resolve(&pr, &r.thread_id, resolution(r.assessment)) {
                     Ok(()) => done.resolved = true,
                     Err(e) => done.error = Some(format!("could not resolve: {e:#}")),
                 }
@@ -607,11 +596,11 @@ pub fn post(
         .collect()
 }
 
-/// The status an ADO thread gets when it is resolved: "won't fix" when the code stays as it is.
-fn ado_status(assessment: Assessment) -> &'static str {
+/// How a thread is resolved: "won't fix" when the code stays as it is.
+fn resolution(assessment: Assessment) -> Resolution {
     match assessment {
-        Assessment::Disagree => "wontFix",
-        _ => "fixed",
+        Assessment::Disagree => Resolution::WontFix,
+        _ => Resolution::Fixed,
     }
 }
 
@@ -655,14 +644,12 @@ pub struct PrView {
 /// such as ADO's vote and status threads, are left out.
 pub fn fetch(cfg: &Config, item: &ItemRef) -> Result<PrView> {
     let pr = forge_item(cfg, item)?;
-    let threads = match item {
-        ItemRef::GitlabMr { .. } => cfg.gitlab().and_then(|gl| gitlab::discussions(gl, &pr)),
-        _ => cfg.ado().and_then(|ado| ado::discussions(ado, &pr)),
-    }
-    .context("could not load the threads")?
-    .into_iter()
-    .filter(|d| !d.notes.is_empty())
-    .collect();
+    let threads = forge(cfg, item)?
+        .discussions(&pr)
+        .context("could not load the threads")?
+        .into_iter()
+        .filter(|d| !d.notes.is_empty())
+        .collect();
     Ok(PrView { pr, threads })
 }
 
@@ -675,40 +662,19 @@ pub fn reply_to(
     body: &str,
     resolve: bool,
 ) -> Result<()> {
-    let gitlab = matches!(item, ItemRef::GitlabMr { .. });
+    let forge = forge(cfg, item)?;
     if !body.trim().is_empty() {
-        if gitlab {
-            gitlab::reply(cfg.gitlab()?, pr, thread_id, body)?;
-        } else {
-            ado::reply(cfg.ado()?, pr, thread_id, body)?;
-        }
+        forge.reply(pr, thread_id, body)?;
     }
     if resolve {
-        if gitlab {
-            gitlab::resolve(cfg.gitlab()?, pr, thread_id)?;
-        } else {
-            ado::resolve(cfg.ado()?, pr, thread_id, "fixed")?;
-        }
+        forge.resolve(pr, thread_id, Resolution::Fixed)?;
     }
     Ok(())
 }
 
 /// Starts a new comment thread on the PR as a whole.
 pub fn comment(cfg: &Config, item: &ItemRef, pr: &Item, body: &str) -> Result<()> {
-    match item {
-        ItemRef::GitlabMr { .. } => {
-            gitlab::create_discussion(cfg.gitlab()?, pr, &json!({ "body": body }))
-        }
-        _ => ado::create_thread(cfg.ado()?, pr, &comment_thread(body)),
-    }
-}
-
-/// The body of a new ADO thread that holds one comment and sits on no file.
-fn comment_thread(body: &str) -> serde_json::Value {
-    json!({
-        "status": "active",
-        "comments": [{ "parentCommentId": 0, "commentType": "text", "content": body }],
-    })
+    forge(cfg, item)?.comment(pr, body)
 }
 
 /// Posts the checked replies of the project's saved responses for `item` that are not posted
@@ -1059,9 +1025,9 @@ mod tests {
 
     #[test]
     fn a_thread_the_code_does_not_change_for_resolves_as_wont_fix() {
-        assert_eq!(ado_status(Assessment::Disagree), "wontFix");
-        assert_eq!(ado_status(Assessment::Agree), "fixed");
-        assert_eq!(ado_status(Assessment::Answer), "fixed");
+        assert_eq!(resolution(Assessment::Disagree), Resolution::WontFix);
+        assert_eq!(resolution(Assessment::Agree), Resolution::Fixed);
+        assert_eq!(resolution(Assessment::Answer), Resolution::Fixed);
     }
 
     #[test]
@@ -1120,15 +1086,6 @@ mod tests {
         ] {
             assert_eq!(crate::item::parse(&cli_ref(&item), &ctx).unwrap(), item);
         }
-    }
-
-    #[test]
-    fn a_comment_on_the_pr_is_an_active_thread_on_no_file() {
-        let t = comment_thread("Looks good.");
-        assert_eq!(t["status"], "active");
-        assert_eq!(t["comments"][0]["content"], "Looks good.");
-        assert_eq!(t["comments"][0]["parentCommentId"], 0);
-        assert!(t.get("threadContext").is_none(), "{t}");
     }
 
     #[test]

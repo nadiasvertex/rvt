@@ -1,0 +1,80 @@
+{
+  "data": {
+    "search": {
+      "pageInfo": { "hasNextPage": false, "endCursor": "Y3Vyc29yOjM=" },
+      "nodes": [
+        {
+          "id": "PR_kwDOAb2E_c8AAAABT8tKmg",
+          "number": 412,
+          "title": "Parse dates in the import",
+          "body": "Reads ISO dates.",
+          "isDraft": false,
+          "url": "https://github.com/org/service/pull/412",
+          "createdAt": "2026-11-30T19:42:24Z",
+          "mergeable": "UNKNOWN",
+          "reviewDecision": "APPROVED",
+          "headRefName": "import-dates",
+          "baseRefName": "main",
+          "headRefOid": "1dd75d43c300e2dd9d79e041129fd4bcd96c1f89",
+          "repository": { "nameWithOwner": "org/service" },
+          "author": { "login": "jdoe", "name": "Jane Doe" },
+          "reviewRequests": {
+            "nodes": [
+              { "requestedReviewer": { "login": "asmith" } },
+              { "requestedReviewer": { "slug": "platform-team" } }
+            ]
+          },
+          "latestReviews": {
+            "nodes": [
+              { "state": "APPROVED", "author": { "login": "bob" } },
+              { "state": "COMMENTED", "author": { "login": "jdoe" } }
+            ]
+          },
+          "commits": {
+            "nodes": [ { "commit": { "statusCheckRollup": { "state": "SUCCESS" } } } ]
+          }
+        },
+        {
+          "id": "PR_kwDOAto1TM8AAAABT8VQ2A",
+          "number": 98,
+          "title": "Bump serde from 1.0.210 to 1.0.215",
+          "body": null,
+          "isDraft": false,
+          "url": "https://github.com/org/service/pull/98",
+          "createdAt": "2026-12-01T19:16:51Z",
+          "mergeable": "MERGEABLE",
+          "reviewDecision": "REVIEW_REQUIRED",
+          "headRefName": "dependabot/cargo/serde-1.0.215",
+          "baseRefName": "main",
+          "headRefOid": "68a7c667ff84289cb602f1403ae9727fa8c239eb",
+          "repository": { "nameWithOwner": "org/service" },
+          "author": { "login": "dependabot" },
+          "reviewRequests": { "nodes": [] },
+          "latestReviews": { "nodes": [] },
+          "commits": {
+            "nodes": [ { "commit": { "statusCheckRollup": { "state": "FAILURE" } } } ]
+          }
+        },
+        {
+          "id": "PR_kwDOAQnScc6ZAlTE",
+          "number": 5,
+          "title": "Fix the help text",
+          "body": "",
+          "isDraft": false,
+          "url": "https://github.com/elsewhere/tool/pull/5",
+          "createdAt": "2026-11-12T08:00:00Z",
+          "mergeable": "UNKNOWN",
+          "reviewDecision": null,
+          "headRefName": "help",
+          "baseRefName": "main",
+          "headRefOid": "0f3c9e1a",
+          "repository": { "nameWithOwner": "elsewhere/tool" },
+          "author": null,
+          "reviewRequests": { "nodes": [] },
+          "latestReviews": { "nodes": [] },
+          "commits": { "nodes": [ { "commit": { "statusCheckRollup": null } } ] }
+        }
+      ]
+    }
+  }
+}

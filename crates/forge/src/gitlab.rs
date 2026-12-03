@@ -3,11 +3,15 @@ use std::thread;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::config::GitLabConfig;
+pub use crate::diff::FileDiff;
+use crate::diff::{LineKind, line_kind};
 use crate::exec::{self, run_json};
 use crate::model::{
-    Details, Discussion, DiscussionNote, FailedJob, Item, Source, Status, ThreadStatus, comments_of,
+    Details, Discussion, DiscussionNote, FailedJob, Item, NewComment, Source, Status, ThreadStatus,
+    comments_of,
 };
 
 const PAGE_SIZE: usize = 100;
@@ -144,12 +148,45 @@ struct MrDiffRefs {
     diff_refs: Option<DiffRefs>,
 }
 
-/// One file of an MR's diff. `diff` holds the hunks without file headers.
-#[derive(Debug, Clone, Deserialize)]
-pub struct FileDiff {
-    pub old_path: String,
-    pub new_path: String,
-    pub diff: String,
+/// The GitLab position for a comment on a line, or `None` when the line is not in the MR's diff.
+pub fn position(comment: &NewComment, files: &[FileDiff], refs: &DiffRefs) -> Option<Value> {
+    let (path, line) = comment.line.as_ref()?;
+    let file = files.iter().find(|f| f.new_path == *path)?;
+    let mut position = json!({
+        "position_type": "text",
+        "base_sha": refs.base_sha,
+        "start_sha": refs.start_sha,
+        "head_sha": refs.head_sha,
+        "old_path": file.old_path,
+        "new_path": file.new_path,
+        "new_line": line,
+    });
+    if let LineKind::Context { old } = line_kind(&file.diff, *line)? {
+        position["old_line"] = json!(old);
+    }
+    Some(position)
+}
+
+/// The body of a new discussion. A comment whose line is not in the diff becomes a plain note.
+pub fn discussion_body(comment: &NewComment, files: &[FileDiff], refs: &DiffRefs) -> Value {
+    match position(comment, files, refs) {
+        Some(position) => json!({ "body": comment.on_line, "position": position }),
+        None => json!({ "body": comment.off_line }),
+    }
+}
+
+/// The SSH clone URL of the MR's project, from its web URL.
+pub fn clone_url(cfg: &GitLabConfig, item: &Item) -> Result<String> {
+    let path = item
+        .web_url
+        .split("/-/")
+        .next()
+        .and_then(|u| u.split_once("://"))
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .map(|(_, path)| path)
+        .filter(|p| !p.is_empty())
+        .with_context(|| format!("no project path in {}", item.web_url))?;
+    Ok(format!("git@{}:{path}.git", cfg.host))
 }
 
 fn mr_path(item: &Item) -> Result<String> {
@@ -420,6 +457,7 @@ pub fn item_from_mr(mr: Mr, group: &str) -> Item {
     let repo = project_of(&mr.references.full, group);
     Item {
         source: Source::GitLab,
+        instance: None,
         id: mr.iid,
         project_id: Some(mr.project_id),
         group: repo.clone(),
@@ -558,7 +596,7 @@ pub fn project_path(mr: &Mr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::diff::HUNKS;
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(format!(
@@ -752,5 +790,60 @@ mod tests {
         assert!(discussions[0].waits_on("me"));
         assert!(discussions[1].is_resolved());
         assert!(!discussions[1].waits_on("me"));
+    }
+
+    fn comment(file: &str, line: u32) -> NewComment {
+        NewComment {
+            line: Some((file.into(), line)),
+            on_line: "on".into(),
+            off_line: "off".into(),
+        }
+    }
+
+    fn refs() -> DiffRefs {
+        DiffRefs {
+            base_sha: "base".into(),
+            start_sha: "start".into(),
+            head_sha: "head".into(),
+        }
+    }
+
+    fn files() -> Vec<FileDiff> {
+        vec![FileDiff {
+            old_path: "src/old.cpp".into(),
+            new_path: "src/parse.cpp".into(),
+            diff: HUNKS.into(),
+        }]
+    }
+
+    #[test]
+    fn discussions_carry_old_lines_only_for_context_lines() {
+        let added = discussion_body(&comment("src/parse.cpp", 11), &files(), &refs());
+        assert_eq!(added["body"], "on");
+        assert_eq!(added["position"]["new_line"], 11);
+        assert_eq!(added["position"]["old_path"], "src/old.cpp");
+        assert_eq!(added["position"]["head_sha"], "head");
+        assert!(added["position"].get("old_line").is_none(), "{added}");
+
+        let context = discussion_body(&comment("src/parse.cpp", 13), &files(), &refs());
+        assert_eq!(context["position"]["old_line"], 12);
+        assert_eq!(context["position"]["new_line"], 13);
+    }
+
+    #[test]
+    fn comments_off_the_diff_become_plain_notes() {
+        let general = NewComment {
+            line: None,
+            ..comment("src/parse.cpp", 11)
+        };
+        for c in [
+            comment("src/parse.cpp", 14),
+            comment("src/other.cpp", 3),
+            general,
+        ] {
+            let discussion = discussion_body(&c, &files(), &refs());
+            assert!(discussion.get("position").is_none(), "{discussion}");
+            assert_eq!(discussion["body"], "off");
+        }
     }
 }

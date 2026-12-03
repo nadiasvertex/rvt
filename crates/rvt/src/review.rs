@@ -11,8 +11,8 @@ use serde_json::json;
 
 use crate::claude::{self, READ_ONLY_TOOLS};
 use crate::config::{self, Config};
-use crate::model::{Comment, Details, Finding, Item, Review, Severity, Source};
-use crate::{ado, exec, gitlab};
+use crate::exec;
+use crate::model::{Comment, Details, Finding, Item, Review, Severity};
 
 pub fn schema() -> serde_json::Value {
     json!({
@@ -144,43 +144,7 @@ pub fn place(findings: Vec<Finding>, ranges: &HashMap<String, Vec<(u32, u32)>>) 
 }
 
 pub fn clone_url(cfg: &Config, item: &Item) -> Result<String> {
-    match item.source {
-        Source::Ado => {
-            let ado = cfg.ado()?;
-            let org = ado
-                .organization
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or_default();
-            Ok(format!(
-                "git@{}:v3/{org}/{}/{}",
-                ado.ssh_host,
-                ado.project.replace(' ', "%20"),
-                item.repo.replace(' ', "%20")
-            ))
-        }
-        Source::GitLab => {
-            let path = item
-                .web_url
-                .split("/-/")
-                .next()
-                .and_then(|u| u.split_once("://"))
-                .and_then(|(_, rest)| rest.split_once('/'))
-                .map(|(_, path)| path)
-                .filter(|p| !p.is_empty())
-                .with_context(|| format!("no project path in {}", item.web_url))?;
-            Ok(format!("git@{}:{path}.git", cfg.gitlab()?.host))
-        }
-    }
-}
-
-/// The ref that holds the item's head commit on the server.
-fn head_ref(item: &Item) -> String {
-    match item.source {
-        Source::Ado => format!("refs/heads/{}", item.source_branch),
-        Source::GitLab => format!("refs/merge-requests/{}/head", item.id),
-    }
+    cfg.forge(&item.feed())?.clone_url(item)
 }
 
 pub fn safe_name(text: &str) -> String {
@@ -267,15 +231,7 @@ impl Drop for Checkout {
 
 pub fn checkout(cfg: &Config, item: &Item, progress: &dyn Fn(&str)) -> Result<Checkout> {
     let cache = config::cache_dir();
-    let name = safe_name(&format!(
-        "{}-{}",
-        if item.source == Source::Ado {
-            "ado"
-        } else {
-            "gitlab"
-        },
-        item.repo
-    ));
+    let name = safe_name(&format!("{}-{}", item.feed().slug(), item.repo));
     let repo = cache.join("repos").join(format!("{name}.git"));
     let worktree = cache.join("worktrees").join(safe_name(&item.key()));
     let lock = repo_lock(&repo);
@@ -302,7 +258,7 @@ pub fn checkout(cfg: &Config, item: &Item, progress: &dyn Fn(&str)) -> Result<Ch
             "--no-tags",
             "--force",
             "origin",
-            &format!("{}:{head_local}", head_ref(item)),
+            &format!("{}:{head_local}", cfg.forge(&item.feed())?.head_ref(item)),
             &format!("refs/heads/{}:{base_local}", item.target_branch),
         ],
     )?;
@@ -325,10 +281,7 @@ pub fn checkout(cfg: &Config, item: &Item, progress: &dyn Fn(&str)) -> Result<Ch
 
 /// The full description and the comments on an item, from whichever host it lives on.
 pub fn details(cfg: &Config, item: &Item) -> Result<Details> {
-    match item.source {
-        Source::Ado => ado::details(cfg.ado()?, item),
-        Source::GitLab => gitlab::details(cfg.gitlab()?, item),
-    }
+    cfg.forge(&item.feed())?.details(item)
 }
 
 fn quoted(text: &str) -> String {
@@ -460,7 +413,7 @@ pub fn run(cfg: &Config, item: &Item, progress: &dyn Fn(&str)) -> Result<Review>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ThreadStatus;
+    use crate::model::{Source, ThreadStatus};
 
     const DIFF: &str = "\
 diff --git a/src/parse.cpp b/src/parse.cpp
@@ -624,7 +577,10 @@ new file mode 100644
         );
         assert!(clone_url(&cfg, &item(Source::GitLab, "nonsense")).is_err());
         assert!(clone_url(&cfg, &item(Source::GitLab, "https://gitlab.example.com/")).is_err());
-        assert_eq!(head_ref(&mr), "refs/merge-requests/7/head");
+        assert_eq!(
+            cfg.forge(&mr.feed()).unwrap().head_ref(&mr),
+            "refs/merge-requests/7/head"
+        );
     }
 
     #[test]

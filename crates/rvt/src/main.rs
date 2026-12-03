@@ -15,12 +15,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use forge::{ado, claude, exec, gitlab};
+use forge::{claude, exec};
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use app::{App, Command, DetailState};
 use config::Config;
-use model::{Details, Diagnosis, Discussion, Item, Review, Source};
+use model::{Details, Diagnosis, Discussion, Feed, Item, Review};
 
 /// How often the screen redraws while a spinner turns.
 const TICK: Duration = Duration::from_millis(100);
@@ -34,12 +34,12 @@ fn frame_interval(animating: bool) -> Duration {
 enum Msg {
     Input(Event),
     InputFailed(String),
-    Listed(Source, Result<Vec<Item>, String>),
+    Listed(Feed, Result<Vec<Item>, String>),
     Details(String, Result<Details, String>),
     /// Whether an ADO PR's counted builds include a failed one.
     CiFailed(String, bool),
     Discussions(String, Result<Vec<Discussion>, String>),
-    Me(Source, String),
+    Me(Feed, String),
     ReviewProgress(String, String),
     Reviewed(String, Result<Review, String>),
     DiagnosisProgress(String, String),
@@ -70,14 +70,11 @@ fn save_board(items: &[Item]) {
     }
 }
 
-fn spawn_list(cfg: &Arc<Config>, tx: &Sender<Msg>, source: Source) {
+fn spawn_list(cfg: &Arc<Config>, tx: &Sender<Msg>, feed: Feed) {
     let (cfg, tx) = (Arc::clone(cfg), tx.clone());
     thread::spawn(move || {
-        let result = match source {
-            Source::Ado => cfg.ado().and_then(|ado| ado::list(ado, &cfg.repo_areas)),
-            Source::GitLab => cfg.gitlab().and_then(gitlab::list),
-        };
-        let _ = tx.send(Msg::Listed(source, result.map_err(|e| format!("{e:#}"))));
+        let result = cfg.forge(&feed).and_then(|forge| forge.list());
+        let _ = tx.send(Msg::Listed(feed, result.map_err(|e| format!("{e:#}"))));
     });
 }
 
@@ -100,15 +97,12 @@ fn spawn_input(tx: &Sender<Msg>) {
 }
 
 fn spawn_me(cfg: &Arc<Config>, tx: &Sender<Msg>) {
-    for source in cfg.sources() {
+    for feed in cfg.feeds() {
         let (cfg, tx) = (Arc::clone(cfg), tx.clone());
         thread::spawn(move || {
-            let me = match source {
-                Source::Ado => ado::current_user(),
-                Source::GitLab => cfg.gitlab().and_then(gitlab::current_user),
-            };
+            let me = cfg.forge(&feed).and_then(|forge| forge.current_user());
             if let Ok(me) = me {
-                let _ = tx.send(Msg::Me(source, me));
+                let _ = tx.send(Msg::Me(feed, me));
             }
         });
     }
@@ -117,17 +111,16 @@ fn spawn_me(cfg: &Arc<Config>, tx: &Sender<Msg>) {
 fn execute(cfg: &Arc<Config>, tx: &Sender<Msg>, command: Command) {
     match command {
         Command::Refresh => {
-            for source in cfg.sources() {
-                spawn_list(cfg, tx, source);
+            for feed in cfg.feeds() {
+                spawn_list(cfg, tx, feed);
             }
         }
         Command::LoadDetails(item) => {
-            // ADO lists PRs without their builds, so they are checked when details open.
-            if item.source == Source::Ado {
+            if !item.source.lists_ci() {
                 let (cfg, tx, item) = (Arc::clone(cfg), tx.clone(), item.clone());
                 thread::spawn(move || {
-                    if let Ok(policies) = cfg.ado().and_then(|ado| ado::policies(ado, item.id)) {
-                        let failed = !ado::failed_builds(&policies).is_empty();
+                    let failed = cfg.forge(&item.feed()).and_then(|f| f.ci_failed(&item));
+                    if let Ok(failed) = failed {
                         let _ = tx.send(Msg::CiFailed(item.key(), failed));
                     }
                 });
@@ -144,10 +137,7 @@ fn execute(cfg: &Arc<Config>, tx: &Sender<Msg>, command: Command) {
         Command::LoadDiscussions(item) => {
             let (cfg, tx) = (Arc::clone(cfg), tx.clone());
             thread::spawn(move || {
-                let result = match item.source {
-                    Source::Ado => cfg.ado().and_then(|ado| ado::discussions(ado, &item)),
-                    Source::GitLab => cfg.gitlab().and_then(|gl| gitlab::discussions(gl, &item)),
-                };
+                let result = cfg.forge(&item.feed()).and_then(|f| f.discussions(&item));
                 let _ = tx.send(Msg::Discussions(
                     item.key(),
                     result.map_err(|e| format!("{e:#}")),
@@ -206,10 +196,7 @@ fn execute(cfg: &Arc<Config>, tx: &Sender<Msg>, command: Command) {
         Command::Approve(item) => {
             let (cfg, tx) = (Arc::clone(cfg), tx.clone());
             thread::spawn(move || {
-                let result = match item.source {
-                    Source::Ado => cfg.ado().and_then(|ado| ado::approve(ado, &item)),
-                    Source::GitLab => cfg.gitlab().and_then(|gl| gitlab::approve(gl, &item)),
-                };
+                let result = cfg.forge(&item.feed()).and_then(|f| f.approve(&item));
                 let _ = tx.send(Msg::Approved(
                     item.key(),
                     result.map_err(|e| format!("{e:#}")),
@@ -221,19 +208,19 @@ fn execute(cfg: &Arc<Config>, tx: &Sender<Msg>, command: Command) {
 
 fn apply(app: &mut App, msg: Msg) -> Vec<Command> {
     match msg {
-        Msg::Listed(source, Ok(items)) => {
-            app.set_items(source, items);
+        Msg::Listed(feed, Ok(items)) => {
+            app.set_items(&feed, items);
             if app.errors.is_empty() {
                 save_board(&app.items);
             }
             return app.load_discussions();
         }
-        Msg::Listed(source, Err(e)) => app.set_error(source, e),
+        Msg::Listed(feed, Err(e)) => app.set_error(feed, e),
         Msg::Details(key, Ok(d)) => app.set_details(key, DetailState::Loaded(d)),
         Msg::Details(key, Err(e)) => app.set_details(key, DetailState::Failed(e)),
         Msg::CiFailed(key, failed) => app.ci_loaded(key, failed),
-        Msg::Me(source, me) => {
-            app.me.insert(source, me);
+        Msg::Me(feed, me) => {
+            app.me.insert(feed, me);
             app.rebuild();
             return app.load_discussions();
         }
@@ -251,13 +238,13 @@ fn apply(app: &mut App, msg: Msg) -> Vec<Command> {
 }
 
 fn run(cfg: Arc<Config>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<()> {
-    let sources = cfg.sources();
+    let feeds = cfg.feeds();
     let cached = load_cached_board()
         .into_iter()
-        .filter(|item| sources.contains(&item.source))
+        .filter(|item| feeds.contains(&item.feed()))
         .collect();
     let mut app = App::new(cached);
-    app.sources = sources;
+    app.feeds = feeds;
     app.max_parallel = cfg.review.max_parallel;
     app.refresh_interval = cfg.board.refresh_interval();
     app.reviews = review::load_all()
@@ -441,6 +428,21 @@ mod tests {
         assert!(!screen.contains("Body of Overflow."), "{screen}");
     }
 
+    /// The open item with `key`, from the forge its key names.
+    fn live_item(cfg: &Config, key: &str) -> Item {
+        let feed = cfg
+            .feeds()
+            .into_iter()
+            .find(|f| key.starts_with(&format!("{}-", f.slug())))
+            .expect("the key names no configured feed");
+        cfg.forge(&feed)
+            .and_then(|forge| forge.list())
+            .unwrap()
+            .into_iter()
+            .find(|i| i.key() == key)
+            .expect("no such item")
+    }
+
     /// Reviews one live item and prints the findings. Run with
     /// `RVT_REVIEW=gitlab-parser-1403 cargo test live_review -- --ignored --nocapture`.
     #[test]
@@ -448,15 +450,7 @@ mod tests {
     fn live_review() {
         let cfg = config::load().unwrap();
         let key = std::env::var("RVT_REVIEW").expect("set RVT_REVIEW to an item key");
-        let items = if key.starts_with("ado-") {
-            ado::list(cfg.ado().unwrap(), &cfg.repo_areas).unwrap()
-        } else {
-            gitlab::list(cfg.gitlab().unwrap()).unwrap()
-        };
-        let item = items
-            .into_iter()
-            .find(|i| i.key() == key)
-            .expect("no such item");
+        let item = live_item(&cfg, &key);
         let started = std::time::Instant::now();
         let progress = |stage: &str| eprintln!("{:>6.1?} {stage}", started.elapsed());
         let review = review::run(&cfg, &item, &progress).unwrap();
@@ -481,16 +475,7 @@ mod tests {
     fn live_diagnose() {
         let cfg = config::load().unwrap();
         let key = std::env::var("RVT_DIAGNOSE").expect("set RVT_DIAGNOSE to an item key");
-        let items = if key.starts_with("ado-") {
-            ado::list(cfg.ado().unwrap(), &cfg.repo_areas)
-        } else {
-            gitlab::list(cfg.gitlab().unwrap())
-        };
-        let item = items
-            .unwrap()
-            .into_iter()
-            .find(|i| i.key() == key)
-            .expect("no such item");
+        let item = live_item(&cfg, &key);
         let started = std::time::Instant::now();
         let progress = |stage: &str| eprintln!("{:>6.1?} {stage}", started.elapsed());
         let diagnosis = ci::run(&cfg, &item, &progress).unwrap();
@@ -509,17 +494,18 @@ mod tests {
 
     /// Loads the live board and prints it. Run with `cargo test live -- --ignored --nocapture`.
     #[test]
-    #[ignore = "talks to Azure DevOps and GitLab"]
+    #[ignore = "talks to the configured forges"]
     fn live_snapshot() {
         let cfg = Arc::new(config::load().unwrap());
         let (tx, rx) = mpsc::channel();
         let mut app = App::new(Vec::new());
-        app.loading = app::SOURCES.into_iter().collect();
+        app.feeds = cfg.feeds();
+        app.loading = app.feeds.iter().cloned().collect();
         execute(&cfg, &tx, Command::Refresh);
         spawn_me(&cfg, &tx);
         let started = std::time::Instant::now();
         let mut threads_pending = 0;
-        while !app.loading.is_empty() || app.me.len() < 2 || threads_pending > 0 {
+        while !app.loading.is_empty() || app.me.len() < app.feeds.len() || threads_pending > 0 {
             let Ok(msg) = rx.recv_timeout(Duration::from_secs(120)) else {
                 continue;
             };

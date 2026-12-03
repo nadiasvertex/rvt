@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum Source {
     Ado,
     GitLab,
+    GitHub,
 }
 
 impl Source {
@@ -12,6 +13,79 @@ impl Source {
         match self {
             Source::Ado => "Azure DevOps",
             Source::GitLab => "GitLab",
+            Source::GitHub => "GitHub",
+        }
+    }
+
+    /// The board's short name for the forge.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Source::Ado => "ADO",
+            Source::GitLab => "GitLab",
+            Source::GitHub => "GitHub",
+        }
+    }
+
+    /// The forge's name in keys and file names.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Source::Ado => "ado",
+            Source::GitLab => "gitlab",
+            Source::GitHub => "github",
+        }
+    }
+
+    /// What the forge calls a change: `pull request` or `merge request`.
+    pub fn change_noun(self) -> &'static str {
+        match self {
+            Source::Ado | Source::GitHub => "pull request",
+            Source::GitLab => "merge request",
+        }
+    }
+
+    /// Whether listed items carry their CI state. ADO's are checked when their details open.
+    pub fn lists_ci(self) -> bool {
+        match self {
+            Source::Ado => false,
+            Source::GitLab | Source::GitHub => true,
+        }
+    }
+}
+
+/// Where items come from: a forge, and for a forge that can be configured more than once, the
+/// name of one instance. Azure DevOps and GitLab have one instance each and give no name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Feed {
+    pub source: Source,
+    pub instance: Option<String>,
+}
+
+impl Feed {
+    /// The only instance of a forge that is configured once.
+    pub fn single(source: Source) -> Self {
+        Feed {
+            source,
+            instance: None,
+        }
+    }
+
+    /// The feed's name in section headings.
+    pub fn label(&self) -> &str {
+        self.instance.as_deref().unwrap_or(self.source.label())
+    }
+
+    /// The feed's name in the board's header.
+    pub fn short_label(&self) -> &str {
+        self.instance
+            .as_deref()
+            .unwrap_or(self.source.short_label())
+    }
+
+    /// The feed's name in keys and file names: `gitlab`, or `forgejo-Codeberg`.
+    pub fn slug(&self) -> String {
+        match &self.instance {
+            Some(instance) => format!("{}-{instance}", self.source.slug()),
+            None => self.source.slug().to_string(),
         }
     }
 }
@@ -65,7 +139,10 @@ impl Status {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub source: Source,
-    /// ADO pull request id, or GitLab merge request iid.
+    /// The instance of the forge, for forges that can be configured more than once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// ADO pull request id, GitLab merge request iid, or GitHub pull request number.
     pub id: u64,
     /// GitLab project id. Unused for ADO.
     pub project_id: Option<u64>,
@@ -88,17 +165,33 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn key(&self) -> String {
-        match self.source {
-            Source::Ado => format!("ado-{}-{}", self.repo, self.id),
-            Source::GitLab => format!("gitlab-{}-{}", self.repo, self.id),
+    pub fn feed(&self) -> Feed {
+        Feed {
+            source: self.source,
+            instance: self.instance.clone(),
         }
     }
 
+    pub fn key(&self) -> String {
+        format!("{}-{}-{}", self.feed().slug(), self.repo, self.id)
+    }
+
+    /// `PR 12`, `!12` or `#12`.
     pub fn reference(&self) -> String {
         match self.source {
             Source::Ado => format!("PR {}", self.id),
             Source::GitLab => format!("!{}", self.id),
+            Source::GitHub => format!("#{}", self.id),
+        }
+    }
+
+    /// `pull request 12`, `merge request !12` or `pull request #12`.
+    pub fn change(&self) -> String {
+        match self.source {
+            Source::Ado => format!("{} {}", self.source.change_noun(), self.id),
+            Source::GitLab | Source::GitHub => {
+                format!("{} {}", self.source.change_noun(), self.reference())
+            }
         }
     }
 
@@ -230,6 +323,24 @@ impl Comment {
 pub struct Details {
     pub description: String,
     pub comments: Vec<Comment>,
+}
+
+/// How a thread is closed. ADO tells the two apart; GitLab marks both resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Fixed,
+    WontFix,
+}
+
+/// A comment to start a new thread with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewComment {
+    /// The new-side file and line it belongs on, when it belongs on a line.
+    pub line: Option<(String, u32)>,
+    /// The text when it sits on its line.
+    pub on_line: String,
+    /// The text when it does not, which names the place it is about.
+    pub off_line: String,
 }
 
 /// A failed CI job or task, the text of its log, and the reason the forge gives for the failure.
@@ -441,6 +552,7 @@ mod tests {
     fn item_by(author: &str, status: Status) -> Item {
         Item {
             source: Source::Ado,
+            instance: None,
             id: 1,
             project_id: None,
             repo: "repo".into(),
@@ -511,5 +623,32 @@ mod tests {
                 .awaits_my_response("me", &[discussion(false, &["ann"])]),
             "someone else's PR never awaits my response"
         );
+    }
+
+    #[test]
+    fn keys_name_the_instance_only_when_there_is_one() {
+        let ado = item_by("bob", Status::Active);
+        assert_eq!(
+            ado.key(),
+            "ado-repo-1",
+            "keys saved before instances still match"
+        );
+        let second = Item {
+            source: Source::GitLab,
+            instance: Some("Second".into()),
+            ..item_by("bob", Status::Active)
+        };
+        assert_eq!(second.key(), "gitlab-Second-repo-1");
+        assert_eq!(second.feed().label(), "Second");
+        assert_eq!(ado.feed().label(), "Azure DevOps");
+        assert_eq!(ado.feed().short_label(), "ADO");
+    }
+
+    #[test]
+    fn items_saved_without_an_instance_still_load_and_save_without_one() {
+        let json = serde_json::to_value(item_by("bob", Status::Active)).unwrap();
+        assert!(json.get("instance").is_none(), "{json}");
+        let read: Item = serde_json::from_value(json).unwrap();
+        assert_eq!(read.feed(), Feed::single(Source::Ado));
     }
 }
