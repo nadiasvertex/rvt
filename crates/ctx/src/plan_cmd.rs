@@ -143,17 +143,24 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             if let wait::Condition::Claude { terminal } = &mut condition {
                 *terminal = Cli.current_terminal();
             }
-            let (plan, id) = planning::change(&slug, &target()?, &stamp, |p| {
-                let id = p.find_step(&step)?;
-                let changes = p.block(&id, condition)?;
-                Ok((id, changes))
-            })?;
+            let (plan, id, waits) =
+                ops::block_step(&Cli, &slug, &target()?, &step, condition, &stamp)?;
             report(&plan, &id, "blocked");
+            if waits {
+                println!("{slug} now waits on the same; ctx unblocks the step when it is met");
+            }
             Ok(0)
         }
-        "unblock" => step_change(&slug, &target()?, &args, &stamp, "unblocked", |p, id, _| {
-            p.unblock(id)
-        }),
+        "unblock" => {
+            let step = rest(&args)
+                .context("name a step by its ID, such as s3, or the start of its title")?;
+            let (plan, id, cleared) = ops::unblock_step(&Cli, &slug, &target()?, &step, &stamp)?;
+            report(&plan, &id, "unblocked");
+            if cleared {
+                println!("removed {slug}'s wait, which was the step's");
+            }
+            Ok(0)
+        }
         "add" => {
             let body = body(&mut args)?.unwrap_or_default();
             let at = position(&mut args)?.unwrap_or(Where::Last);

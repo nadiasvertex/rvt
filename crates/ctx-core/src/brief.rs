@@ -69,6 +69,13 @@ fn context(project: &Project, since: Option<DateTime<Utc>>) -> String {
     if !next.trim().is_empty() {
         let _ = writeln!(out, "Next step: {}", next.trim());
     }
+    if let Some(plan) = crate::planning::active(&project.slug) {
+        let _ = write!(
+            out,
+            "\nActive {}",
+            crate::planning::show(&plan, crate::planning::Detail::Summary)
+        );
+    }
     if let Some(h) = &project.handoff {
         let _ = writeln!(
             out,
@@ -777,6 +784,24 @@ fn transcript_text(jsonl: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::store::{Entry, State};
+
+    #[test]
+    fn the_brief_context_carries_the_active_plan() {
+        let _home = crate::store::testing::TempHome::new("brief-plan");
+        let project = store::create("Work", None).unwrap();
+        assert!(!context(&project, None).contains("Active Plan"));
+        let mut plan = crate::plan::Plan::new("Ship", crate::plan::PlanStatus::Active);
+        plan.add("Wire it", "", crate::plan::Position::Last)
+            .unwrap();
+        let stamp = crate::plan::Stamp {
+            time: Utc::now(),
+            author: crate::plan::Author::User,
+        };
+        crate::planning::create(&project.slug, plan, &stamp).unwrap();
+        let text = context(&store::load(&project.slug).unwrap(), None);
+        assert!(text.contains("Active Plan: Ship"), "{text}");
+        assert!(text.contains("s1 Wire it [todo]"), "{text}");
+    }
 
     #[test]
     fn a_transcript_gives_its_latest_text_messages() {

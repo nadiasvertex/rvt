@@ -6,13 +6,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
-use crate::item::ItemRef;
+use crate::changes;
+use crate::item::{ItemRef, Tone};
 use crate::plan::markdown;
 use crate::plan::storage::{self, plans_dir};
 use crate::plan::{Author, Change, Plan, PlanStatus, Stamp, Step, StepId, StepStatus};
 use crate::store::{self, Project};
+use crate::wait::Condition;
 
 /// Lines of the goal and of a step's body that `show` prints before cutting them short.
 const GOAL_LINES: usize = 6;
@@ -122,6 +124,7 @@ pub fn create(project: &str, plan: Plan, stamp: &Stamp) -> Result<Plan> {
         &format!("{} steps.", plan.steps.len()),
     )?;
     store::commit(&format!("Add plan {} to {project}", plan.slug));
+    crate::ops::reindex_project(project);
     Ok(plan)
 }
 
@@ -148,7 +151,7 @@ fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Resu
         return Ok(());
     }
     let who = match stamp.author {
-        Author::User => String::new(),
+        Author::User | Author::Ctx => String::new(),
         Author::Claude { .. } => "Claude: ".into(),
     };
     for change in changes {
@@ -191,6 +194,7 @@ fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Resu
         }
     }
     store::commit(&format!("Change plan {} in {project}", plan.slug));
+    crate::ops::reindex_project(project);
     Ok(())
 }
 
@@ -484,6 +488,115 @@ pub fn take_answers(project: &str, stamp: &Stamp) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
+/// Unblocks the steps of the project's active plan that wait on `condition`, now that it is met,
+/// and returns them as `s4 Title`. Conditions are compared by what they say, since the project's
+/// copy also holds the state of the item when the wait was set.
+pub fn unblock_met(project: &str, condition: &Condition) -> Vec<String> {
+    let Some(slug) = active_slug(project) else {
+        return Vec::new();
+    };
+    let said = condition.describe();
+    let stamp = Stamp {
+        time: Utc::now(),
+        author: Author::Ctx,
+    };
+    change(project, &slug, &stamp, |p| {
+        let waiting: Vec<StepId> = p
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.status, StepStatus::Blocked { on } if on.describe() == said))
+            .map(|s| s.id.clone())
+            .collect();
+        let mut changes = Vec::new();
+        for id in &waiting {
+            changes.extend(p.unblock(id)?);
+        }
+        let named = waiting
+            .iter()
+            .filter_map(|id| p.step(id))
+            .map(|s| format!("{} {}", s.id, s.title))
+            .collect();
+        Ok((named, changes))
+    })
+    .map(|(_, named)| named)
+    .unwrap_or_default()
+}
+
+/// What happened to the project's plans after `since` that the user did not do, for "since you
+/// left": steps finished, skipped, blocked, added or rewritten, notes, questions and revisions.
+pub fn changes_since(project: &str, since: Option<DateTime<Utc>>) -> Vec<changes::Change> {
+    let Some(since) = since else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for plan in storage::list(project).0 {
+        let title = |id: &StepId| {
+            plan.step(id)
+                .map(|s| format!("{id} {}", s.title))
+                .unwrap_or_else(|| id.to_string())
+        };
+        for entry in storage::log(project, &plan.slug) {
+            if entry.stamp.time <= since || entry.stamp.author == Author::User {
+                continue;
+            }
+            let (text, tone) = match &entry.change {
+                Change::StepDone { step, .. } => (format!("{} done", title(step)), Tone::Good),
+                Change::StepSkipped { step, reason } => {
+                    (format!("{} skipped: {reason}", title(step)), Tone::Muted)
+                }
+                Change::StepBlocked { step, on } => (
+                    format!("{} blocked on {}", title(step), on.describe()),
+                    Tone::Warn,
+                ),
+                Change::StepUnblocked { step } => {
+                    (format!("{} unblocked", title(step)), Tone::Good)
+                }
+                Change::StepAdded { step, .. } => (format!("{} added", title(step)), Tone::Neutral),
+                Change::StepEdited { step, .. } => {
+                    (format!("{} rewritten", title(step)), Tone::Neutral)
+                }
+                Change::StepNote { step, text } => {
+                    (format!("note on {}: {text}", title(step)), Tone::Neutral)
+                }
+                Change::Asked { question, text } => {
+                    (format!("question {question}: {text}"), Tone::Warn)
+                }
+                Change::Decided { text } => (format!("decided: {text}"), Tone::Neutral),
+                Change::Revised { .. } => ("plan revised".to_string(), Tone::Neutral),
+                Change::Finished => ("plan finished".to_string(), Tone::Good),
+                _ => continue,
+            };
+            found.push(changes::Change {
+                label: format!("plan {}", plan.title),
+                text: crate::item::snippet(&text).chars().take(200).collect(),
+                tone,
+            });
+        }
+    }
+    found
+}
+
+/// The project's plans as text to search: each plan's goal, steps, notes, decisions and questions.
+pub fn search_text(plan: &Plan) -> String {
+    let mut out = plan.goal.clone();
+    for step in &plan.steps {
+        let _ = write!(out, "\n{} {}\n{}", step.id, step.title, step.body);
+        for note in &step.notes {
+            let _ = write!(out, "\n{}", note.text);
+        }
+    }
+    for d in &plan.decisions {
+        let _ = write!(out, "\n{} {}", d.text, d.reason);
+    }
+    for q in &plan.questions {
+        let _ = write!(out, "\n{}", q.text);
+        if let Some(a) = &q.answer {
+            let _ = write!(out, " {}", a.text);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +622,44 @@ mod tests {
         plan.add("Model", "", Position::Last).unwrap();
         plan.add("Commands", "", Position::Last).unwrap();
         plan
+    }
+
+    #[test]
+    fn since_you_left_lists_what_others_did_to_the_plan_after_the_mark() {
+        let _home = TempHome::new("planning-since");
+        store::create("Work", None).unwrap();
+        let plan = create("work", two_steps(), &user()).unwrap();
+        change("work", &plan.slug, &claude(), |p| {
+            Ok(((), p.done(&p.find_step("s1")?, "built")?))
+        })
+        .unwrap();
+        let mark = Utc::now();
+        change("work", &plan.slug, &user(), |p| {
+            Ok(((), p.note(&p.find_step("s2")?, "mine", &user())?))
+        })
+        .unwrap();
+        let later = Stamp {
+            time: Utc::now() + chrono::Duration::seconds(1),
+            author: Author::Claude { session: None },
+        };
+        change("work", &plan.slug, &later, |p| {
+            let mut changes = p.note(&p.find_step("s2")?, "CI is slow", &later)?;
+            changes.extend(p.ask("Tag it?", &later)?.1);
+            Ok(((), changes))
+        })
+        .unwrap();
+        let found: Vec<String> = changes_since("work", Some(mark))
+            .into_iter()
+            .map(|c| format!("{}: {}", c.label, c.text))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "plan Ship plans: note on s2 Commands: CI is slow",
+                "plan Ship plans: question q1: Tag it?"
+            ]
+        );
+        assert!(changes_since("work", None).is_empty());
     }
 
     #[test]

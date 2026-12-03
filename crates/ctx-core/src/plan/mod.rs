@@ -104,6 +104,8 @@ impl fmt::Display for QuestionId {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Author {
     User,
+    /// ctx itself, such as when a step's wait is met.
+    Ctx,
     Claude {
         #[serde(default)]
         session: Option<String>,
@@ -114,6 +116,7 @@ impl fmt::Display for Author {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Author::User => f.write_str("you"),
+            Author::Ctx => f.write_str("ctx"),
             Author::Claude { session: None } => f.write_str("Claude"),
             Author::Claude {
                 session: Some(session),

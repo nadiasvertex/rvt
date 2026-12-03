@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::item::{ItemRef, ItemState};
 use crate::live::{self, LiveSession};
 use crate::order;
+use crate::plan::{Plan, Stamp, StepId, StepStatus};
 use crate::search;
 use crate::store::{
     self, ClaudeSession, Entry, FrozenSession, Handoff, MarkKind, Note, Project, State,
@@ -66,6 +67,7 @@ pub fn since(project: &Project, items: &BTreeMap<String, ItemState>, notes: &[No
     let refs: Vec<&ItemRef> = project.refs().collect();
     let mut found = changes::diff(&refs, &base.items, items);
     found.extend(changes::new_notes(notes, base.time));
+    found.extend(crate::planning::changes_since(&project.slug, base.time));
     Since {
         time: base.time,
         changes: found,
@@ -442,8 +444,70 @@ pub fn evaluate(terminals: &dyn Terminals, slug: &str) -> Option<String> {
     .ok()?;
     let _ = store::append_journal(slug, &format!("ready: {reason}"), "");
     store::commit(&format!("Ready {slug}"));
-    terminals.message(&format!("ctx · {}: {reason}", project.name));
+    let freed = crate::planning::unblock_met(slug, &wait.condition);
+    let message = match freed.as_slice() {
+        [] => format!("ctx · {}: {reason}", project.name),
+        steps => format!(
+            "ctx · {}: {reason}; step {} unblocked",
+            project.name,
+            steps.join(", ")
+        ),
+    };
+    terminals.message(&message);
     Some(reason)
+}
+
+/// Blocks a step of a plan. Unless the project already waits on something, it then waits on the
+/// same condition, so that ctx watches it and unblocks the step when it is met. Returns the plan,
+/// the step and whether the project's wait was set.
+pub fn block_step(
+    terminals: &dyn Terminals,
+    slug: &str,
+    plan: &str,
+    step: &str,
+    condition: Condition,
+    stamp: &Stamp,
+) -> Result<(Plan, StepId, bool)> {
+    let (plan, id) = crate::planning::change(slug, plan, stamp, |p| {
+        let id = p.find_step(step)?;
+        let changes = p.block(&id, condition.clone())?;
+        Ok((id, changes))
+    })?;
+    let waits = store::load(slug)?.waiting();
+    if !waits {
+        set_wait(terminals, slug, Some(condition))?;
+    }
+    Ok((plan, id, !waits))
+}
+
+/// Unblocks a step of a plan, and removes the project's wait when it is the step's. Returns the
+/// plan, the step and whether the wait was removed.
+pub fn unblock_step(
+    terminals: &dyn Terminals,
+    slug: &str,
+    plan: &str,
+    step: &str,
+    stamp: &Stamp,
+) -> Result<(Plan, StepId, bool)> {
+    let (plan, (id, was)) = crate::planning::change(slug, plan, stamp, |p| {
+        let id = p.find_step(step)?;
+        let was = match p.step(&id).map(|s| &s.status) {
+            Some(StepStatus::Blocked { on }) => Some(on.describe()),
+            _ => None,
+        };
+        let changes = p.unblock(&id)?;
+        Ok(((id, was), changes))
+    })?;
+    let project = store::load(slug)?;
+    let ours = project
+        .wait
+        .as_ref()
+        .filter(|w| w.is_waiting())
+        .is_some_and(|w| Some(w.condition.describe()) == was);
+    if ours {
+        set_wait(terminals, slug, None)?;
+    }
+    Ok((plan, id, ours))
 }
 
 pub fn add_item(slug: &str, item: ItemRef) -> Result<bool> {
@@ -781,6 +845,147 @@ mod tests {
     use super::*;
     use crate::item::Tone;
     use crate::store::testing::TempHome;
+
+    /// A front end with no terminals that keeps the messages it is asked to show.
+    #[derive(Default)]
+    struct Quiet {
+        messages: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Terminals for Quiet {
+        fn current_workspace(&self) -> Option<String> {
+            None
+        }
+        fn current_terminal(&self) -> Option<String> {
+            None
+        }
+        fn is_open(&self, _: &Project) -> bool {
+            false
+        }
+        fn open(&self, _: &Project) -> Result<()> {
+            Ok(())
+        }
+        fn show(&self, _: &Project, _: Option<&str>) -> Result<()> {
+            Ok(())
+        }
+        fn show_home(&self) -> Result<()> {
+            Ok(())
+        }
+        fn close(&self, _: &Project) -> Result<()> {
+            Ok(())
+        }
+        fn layout(&self, _: &Project) -> Option<Vec<crate::store::Window>> {
+            None
+        }
+        fn message(&self, text: &str) {
+            self.messages.borrow_mut().push(text.to_string());
+        }
+        fn type_line(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn workspace_of(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn running(&self) -> bool {
+            true
+        }
+    }
+
+    fn plan_of_two() -> Plan {
+        let mut plan = Plan::new("Ship", crate::plan::PlanStatus::Active);
+        plan.add("Build", "", crate::plan::Position::Last).unwrap();
+        plan.add("Release", "", crate::plan::Position::Last)
+            .unwrap();
+        plan
+    }
+
+    fn user() -> Stamp {
+        Stamp {
+            time: Utc::now(),
+            author: crate::plan::Author::User,
+        }
+    }
+
+    fn make_test() -> Condition {
+        Condition::Command {
+            label: "make test".into(),
+        }
+    }
+
+    fn step_status(slug: &str, step: usize) -> StepStatus {
+        crate::planning::active(slug).unwrap().steps[step]
+            .status
+            .clone()
+    }
+
+    #[test]
+    fn a_blocked_step_sets_the_wait_and_is_unblocked_when_the_wait_is_met() {
+        let _home = TempHome::new("ops-step-wait");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let (_, id, waits) =
+            block_step(&terminals, "work", &plan.slug, "s1", make_test(), &user()).unwrap();
+        assert_eq!(id.as_str(), "s1");
+        assert!(waits);
+        let project = store::load("work").unwrap();
+        assert_eq!(project.wait.unwrap().condition.describe(), "make test");
+        assert!(matches!(step_status("work", 0), StepStatus::Blocked { .. }));
+        assert_eq!(evaluate(&terminals, "work"), None);
+        store::record_event(
+            "work",
+            &crate::wait::Event {
+                time: Utc::now() + chrono::Duration::seconds(1),
+                kind: crate::wait::EventKind::CommandExit,
+                terminal: None,
+                session: None,
+                detail: "0".into(),
+            },
+        )
+        .unwrap();
+        assert!(evaluate(&terminals, "work").is_some());
+        assert_eq!(step_status("work", 0), StepStatus::Todo);
+        let messages = terminals.messages.borrow();
+        assert!(
+            messages
+                .last()
+                .unwrap()
+                .ends_with("step s1 Build unblocked"),
+            "{messages:?}"
+        );
+    }
+
+    #[test]
+    fn a_project_that_already_waits_keeps_its_wait() {
+        let _home = TempHome::new("ops-step-wait-kept");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let review = Condition::Manual {
+            text: "jdoe's review".into(),
+        };
+        set_wait(&terminals, "work", Some(review)).unwrap();
+        let (_, _, waits) =
+            block_step(&terminals, "work", &plan.slug, "s2", make_test(), &user()).unwrap();
+        assert!(!waits);
+        let (_, _, cleared) = unblock_step(&terminals, "work", &plan.slug, "s2", &user()).unwrap();
+        assert!(!cleared);
+        let project = store::load("work").unwrap();
+        assert_eq!(project.wait.unwrap().condition.describe(), "jdoe's review");
+    }
+
+    #[test]
+    fn unblocking_a_step_removes_the_wait_it_set() {
+        let _home = TempHome::new("ops-step-unblock");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        block_step(&terminals, "work", &plan.slug, "s1", make_test(), &user()).unwrap();
+        let (_, _, cleared) = unblock_step(&terminals, "work", &plan.slug, "s1", &user()).unwrap();
+        assert!(cleared);
+        assert!(!store::load("work").unwrap().waiting());
+        assert_eq!(step_status("work", 0), StepStatus::Todo);
+    }
 
     #[test]
     fn a_freeze_entry_names_one_wait() {

@@ -79,6 +79,14 @@ fn documents(project: &Project, cache: &BTreeMap<String, ItemState>) -> Vec<Doc>
             body: body.replace("**", ""),
         });
     }
+    for plan in crate::plan::storage::list(&project.slug).0 {
+        docs.push(Doc {
+            kind: "plan",
+            reference: plan.slug.clone(),
+            title: plan.title.clone(),
+            body: crate::planning::search_text(&plan),
+        });
+    }
     for item in project.refs() {
         let state = cache.get(&item.key());
         let body = match (item, state) {
@@ -190,6 +198,28 @@ mod tests {
             Some("\"quoted\"* \"x\"*")
         );
         assert_eq!(fts_query(" - "), None);
+    }
+
+    #[test]
+    fn plans_are_found_by_their_steps_notes_and_decisions() {
+        let _home = TempHome::new("search-plans");
+        let project = store::create("Work", None).unwrap();
+        let mut plan = crate::plan::Plan::new("Ship", crate::plan::PlanStatus::Active);
+        plan.add("Wire the zeppelin", "", crate::plan::Position::Last)
+            .unwrap();
+        let stamp = crate::plan::Stamp {
+            time: chrono::Utc::now(),
+            author: crate::plan::Author::User,
+        };
+        plan.decide("Use quokka", "it is small", &stamp).unwrap();
+        crate::planning::create(&project.slug, plan, &stamp).unwrap();
+        for word in ["zeppelin", "quokka"] {
+            let hits = search(word, Some(&project.slug), 10).unwrap();
+            assert!(
+                hits.iter().any(|h| h.kind == "plan" && h.title == "Ship"),
+                "{word}: {hits:?}"
+            );
+        }
     }
 
     #[test]
