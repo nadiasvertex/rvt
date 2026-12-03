@@ -62,7 +62,7 @@ fn context(project: &Project, since: Option<DateTime<Utc>>) -> String {
         project.name,
         project.state.label()
     );
-    let (doing, next) = (project.written_doing(), project.written_next());
+    let (doing, next) = crate::planning::doing_and_next(project);
     if !doing.trim().is_empty() {
         let _ = writeln!(out, "Doing: {}", doing.trim());
     }

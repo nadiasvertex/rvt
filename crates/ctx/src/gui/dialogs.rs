@@ -773,8 +773,9 @@ impl HandoffDialog {
                     .default_value(value)
             })
         };
-        let doing = field(project.written_doing(), "What you are doing", cx);
-        let next = field(project.written_next(), "The next step", cx);
+        let (doing, next) = ctx_core::planning::doing_and_next(&project);
+        let doing = field(doing, "What you are doing", cx);
+        let next = field(next, "The next step", cx);
         doing.update(cx, |i, cx| i.focus(window, cx));
         HandoffDialog {
             project,

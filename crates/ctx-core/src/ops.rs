@@ -400,7 +400,9 @@ pub fn thaw(slug: &str) -> Result<()> {
     Ok(())
 }
 
+/// Marks a project done, finishing its active plan.
 pub fn done(slug: &str) -> Result<()> {
+    crate::planning::close_with_project(&store::load(slug)?)?;
     set_state(slug, State::Done, "done").map(|_| ())
 }
 

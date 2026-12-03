@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 ctx-core.workspace = true
+serde_json.workspace = true
 
 # The ctx app runs on macOS only for now. Elsewhere ctx is the command line alone.
 [target.'cfg(target_os = "macos")'.dependencies]

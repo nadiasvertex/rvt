@@ -242,9 +242,12 @@ pub struct Plan {
     pub decisions: Vec<Decision>,
     #[serde(default)]
     pub questions: Vec<Question>,
-    /// The number of the next step or question ID.
+    /// The number of the next step ID.
     #[serde(default = "first_id")]
-    pub next_id: u32,
+    pub next_step: u32,
+    /// The number of the next question ID.
+    #[serde(default = "first_id")]
+    pub next_question: u32,
 }
 
 fn first_id() -> u32 {
@@ -315,6 +318,9 @@ pub enum Change {
         question: QuestionId,
         text: String,
     },
+    FileSet {
+        file: std::path::PathBuf,
+    },
     Finished,
     Abandoned,
 }
@@ -344,36 +350,45 @@ impl Plan {
             steps: Vec::new(),
             decisions: Vec::new(),
             questions: Vec::new(),
-            next_id: 1,
+            next_step: 1,
+            next_question: 1,
         }
     }
 
-    fn take_id(&mut self, prefix: char) -> String {
-        let id = format!("{prefix}{}", self.next_id);
-        self.next_id += 1;
+    pub(crate) fn new_step_id(&mut self) -> StepId {
+        let id = StepId(format!("s{}", self.next_step));
+        self.next_step += 1;
         id
     }
 
-    pub(crate) fn new_step_id(&mut self) -> StepId {
-        StepId(self.take_id('s'))
-    }
-
     pub(crate) fn new_question_id(&mut self) -> QuestionId {
-        QuestionId(self.take_id('q'))
+        let id = QuestionId(format!("q{}", self.next_question));
+        self.next_question += 1;
+        id
     }
 
-    /// The step a query names: its ID, or a unique prefix of its title, case ignored.
+    /// The step a query names: its ID, or else a unique start of its title, or else a unique
+    /// start of a word in its title, case ignored.
     pub fn find_step(&self, query: &str) -> Result<StepId> {
         let q = query.trim();
         if let Some(step) = self.steps.iter().find(|s| s.id.as_str() == q) {
             return Ok(step.id.clone());
         }
         let lower = q.to_lowercase();
-        let matches: Vec<&Step> = self
-            .steps
-            .iter()
-            .filter(|s| !lower.is_empty() && s.title.to_lowercase().starts_with(&lower))
-            .collect();
+        let title_starts = |s: &&Step| s.title.to_lowercase().starts_with(&lower);
+        let word_starts = |s: &&Step| {
+            s.title
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w.starts_with(&lower))
+        };
+        let mut matches: Vec<&Step> = Vec::new();
+        if !lower.is_empty() {
+            matches = self.steps.iter().filter(title_starts).collect();
+            if matches.is_empty() {
+                matches = self.steps.iter().filter(word_starts).collect();
+            }
+        }
         match matches.as_slice() {
             [one] => Ok(one.id.clone()),
             [] => bail!(
@@ -732,6 +747,15 @@ impl Plan {
         delivered
     }
 
+    /// Sets the file the plan exports to. A closed plan takes it too, so it can still be written.
+    pub fn set_file(&mut self, file: std::path::PathBuf) -> Vec<Change> {
+        if self.file.as_ref() == Some(&file) {
+            return Vec::new();
+        }
+        self.file = Some(file.clone());
+        vec![Change::FileSet { file }]
+    }
+
     pub fn finish(&mut self) -> Result<Vec<Change>> {
         self.ensure_open()?;
         self.status = PlanStatus::Done;
@@ -852,6 +876,8 @@ mod tests {
         let plan = plan(&["Model the plan", "Move steps", "Hooks"]);
         assert_eq!(plan.find_step("s3").unwrap(), id("s3"));
         assert_eq!(plan.find_step("hoo").unwrap(), id("s3"));
+        assert_eq!(plan.find_step("plan").unwrap(), id("s1"));
+        assert_eq!(plan.find_step("steps").unwrap(), id("s2"));
         let ambiguous = plan.find_step("m").unwrap_err().to_string();
         assert!(ambiguous.contains("s1, s2"), "{ambiguous}");
         assert!(plan.find_step("nothing").is_err());

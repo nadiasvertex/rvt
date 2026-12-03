@@ -1,5 +1,6 @@
 #[cfg(target_os = "macos")]
 mod gui;
+mod plan_cmd;
 
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
@@ -37,6 +38,8 @@ usage:
   ctx respond post <item> post the checked replies to a PR's or MR's review threads, saved
                           in the project's responses for it, and resolve the threads marked
   ctx import <link|words> summarize a Teams thread or email into a note, through Claude
+  ctx update <item>... --step <step>   the same, also finishing a step of the active plan
+  ctx plan <command>      plans in a project, step by step; ctx plan --help lists the commands
   ctx search <words>      search notes, handoffs and items [--all]
   ctx run -- <command>    run a command and wait on it [--no-wait]
   ctx refresh [project]   fetch items now
@@ -154,6 +157,9 @@ fn run(mut args: Vec<String>) -> Result<i32> {
     } else {
         Some(args.remove(0))
     };
+    if command.as_deref() == Some("plan") {
+        return plan_cmd::run(args);
+    }
     if matches!(command.as_deref(), Some("-h" | "--help" | "help")) || wants_help(&args) {
         println!("{USAGE}");
         return Ok(0);
@@ -510,6 +516,7 @@ struct UpdateArgs {
     add: Vec<String>,
     message: Option<String>,
     project: Option<String>,
+    step: Option<String>,
 }
 
 /// Reads `ctx update` arguments. An item may be one argument, such as `pr:12`, or two, such as
@@ -533,6 +540,9 @@ fn update_args(args: &[String]) -> Result<UpdateArgs> {
             }
             "--project" => {
                 out.project = Some(rest.next().context("--project needs a value")?.clone());
+            }
+            "--step" => {
+                out.step = Some(rest.next().context("--step needs a step")?.clone());
             }
             "--add" => {
                 let first = rest.next().context("--add needs an item")?;
@@ -565,8 +575,8 @@ fn cmd_update(cfg: &Config, args: Vec<String>) -> Result<i32> {
         inputs.iter().map(|i| item::parse(i, &context)).collect()
     };
     let (items, add) = (parse(&args.items)?, parse(&args.add)?);
-    if message.trim().is_empty() && add.is_empty() {
-        bail!("nothing to record: give --message, or items to --add");
+    if message.trim().is_empty() && add.is_empty() && args.step.is_none() {
+        bail!("nothing to record: give --message, items to --add, or the --step you finished");
     }
     let projects = store::list();
     let (found, slugs) = match &args.project {
@@ -597,14 +607,36 @@ fn cmd_update(cfg: &Config, args: Vec<String>) -> Result<i32> {
             })?
         }
     };
+    if args.step.is_some() && slugs.len() > 1 {
+        bail!(
+            "the items are in projects {}; name the one whose plan holds the step with --project",
+            slugs.join(", ")
+        );
+    }
     let mut fetch: Vec<ItemRef> = Vec::new();
     for slug in &slugs {
         let mut to_add = add.clone();
         if found == ops::Found::Current {
             to_add.splice(0..0, items.iter().cloned());
         }
-        let added = ops::record_update(slug, &items, &message, &to_add)?;
-        if !message.trim().is_empty() {
+        let journal = if args.step.is_some() {
+            ""
+        } else {
+            message.as_str()
+        };
+        let added = ops::record_update(slug, &items, journal, &to_add)?;
+        if let Some(step) = &args.step {
+            let project = store::load(slug)?;
+            let plan = ctx_core::planning::resolve(slug, None)?;
+            let stamp = ctx_core::planning::stamp(&project);
+            let (plan, id) =
+                ctx_core::planning::finish_step(slug, &plan, step, &items, &message, &stamp)?;
+            let (finished, total) = plan.progress();
+            println!(
+                "finished step {id} of {} ({finished} of {total}) and wrote to the {slug} journal",
+                plan.title
+            );
+        } else if !message.trim().is_empty() {
             println!("wrote to the {slug} journal");
         }
         for item in added {
@@ -708,7 +740,7 @@ mod update_tests {
     fn update_items_may_be_one_word_or_two() {
         let parsed = update_args(
             &[
-                args("PR 12 wi:4 WI 5 --add pr 13 --add !7 --project tables wi"),
+                args("PR 12 wi:4 WI 5 --add pr 13 --add !7 --project tables wi --step s3"),
                 vec!["--message".into(), "Fixed it.".into()],
             ]
             .concat(),
@@ -721,6 +753,7 @@ mod update_tests {
                 add: vec!["pr 13".into(), "!7".into()],
                 message: Some("Fixed it.".into()),
                 project: Some("tables".into()),
+                step: Some("s3".into()),
             }
         );
         assert!(update_args(&args("pr:1 --message")).is_err());

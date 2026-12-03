@@ -1,0 +1,512 @@
+//! Plans in a project: which one is active, how a change to one is recorded in the project's
+//! journal, and what the active plan tells the handoff.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Result, bail};
+use chrono::Utc;
+
+use crate::item::ItemRef;
+use crate::plan::storage::{self, plans_dir};
+use crate::plan::{Author, Change, Plan, PlanStatus, Stamp, Step, StepId, StepStatus};
+use crate::store::{self, Project};
+
+/// Lines of the goal and of a step's body that `show` prints before cutting them short.
+const GOAL_LINES: usize = 6;
+const BODY_LINES: usize = 12;
+const NOTES_SHOWN: usize = 3;
+const UPCOMING_SHOWN: usize = 2;
+
+fn active_path(project: &str) -> PathBuf {
+    plans_dir(project).join("active")
+}
+
+/// The slug of the project's active plan, if it names one that exists and is open.
+pub fn active_slug(project: &str) -> Option<String> {
+    let slug = fs::read_to_string(active_path(project)).ok()?;
+    let slug = slug.trim();
+    storage::load(project, slug)
+        .ok()
+        .filter(|p| !p.status.is_closed())
+        .map(|p| p.slug)
+}
+
+pub fn active(project: &str) -> Option<Plan> {
+    active_slug(project).and_then(|slug| storage::load(project, &slug).ok())
+}
+
+fn set_active(project: &str, plan: Option<&str>) -> Result<()> {
+    let path = active_path(project);
+    match plan {
+        Some(slug) => store::write_atomic(&path, format!("{slug}\n").as_bytes()),
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// Who is making a change from this process: the Claude session in this terminal of the ctx app
+/// when Claude Code runs the command, and otherwise the user.
+pub fn author(project: &Project) -> Author {
+    if std::env::var_os("CLAUDECODE").is_none() {
+        return Author::User;
+    }
+    let terminal = std::env::var("CTX_TERMINAL").ok().filter(|t| !t.is_empty());
+    let session = project
+        .claude_sessions
+        .iter()
+        .filter(|s| s.frozen.is_none() && terminal.is_some() && s.terminal == terminal)
+        .max_by_key(|s| s.started)
+        .map(|s| s.id.clone());
+    Author::Claude { session }
+}
+
+pub fn stamp(project: &Project) -> Stamp {
+    Stamp {
+        time: Utc::now(),
+        author: author(project),
+    }
+}
+
+/// The plan a name picks: a plan's slug or a unique prefix of its slug or title, or the active
+/// plan when no name is given.
+pub fn resolve(project: &str, name: Option<&str>) -> Result<String> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return match active_slug(project) {
+            Some(slug) => Ok(slug),
+            None => bail!(
+                "project {project} has no active plan; ctx plan list shows its plans, and \
+                 --plan picks one"
+            ),
+        };
+    };
+    let (plans, _) = storage::list(project);
+    let lower = name.to_lowercase();
+    if let Some(plan) = plans.iter().find(|p| p.slug == lower) {
+        return Ok(plan.slug.clone());
+    }
+    let matches: Vec<&Plan> = plans
+        .iter()
+        .filter(|p| p.slug.starts_with(&lower) || p.title.to_lowercase().starts_with(&lower))
+        .collect();
+    match matches.as_slice() {
+        [one] => Ok(one.slug.clone()),
+        [] => bail!("project {project} has no plan {name}; ctx plan list shows its plans"),
+        many => bail!(
+            "{name} matches plans {}",
+            many.iter()
+                .map(|p| p.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Adds a plan to the project. An active plan becomes the project's active plan.
+pub fn create(project: &str, plan: Plan, stamp: &Stamp) -> Result<Plan> {
+    let plan = storage::create(project, plan, stamp)?;
+    if plan.status == PlanStatus::Active {
+        set_active(project, Some(&plan.slug))?;
+    }
+    store::append_journal(
+        project,
+        &format!("plan {} added", plan.title),
+        &format!("{} steps.", plan.steps.len()),
+    )?;
+    store::commit(&format!("Add plan {} to {project}", plan.slug));
+    Ok(plan)
+}
+
+/// Changes a plan, then records the change in the project: finished steps and the end of the
+/// plan go to the journal, and the active plan follows the plan's status.
+pub fn change<T>(
+    project: &str,
+    plan: &str,
+    stamp: &Stamp,
+    apply: impl FnOnce(&mut Plan) -> Result<(T, Vec<Change>)>,
+) -> Result<(Plan, T)> {
+    let mut changes = Vec::new();
+    let (plan, value) = storage::update(project, plan, stamp, |p| {
+        let (value, made) = apply(p)?;
+        changes = made.clone();
+        Ok((value, made))
+    })?;
+    record(project, &plan, stamp, &changes)?;
+    Ok((plan, value))
+}
+
+fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let who = match stamp.author {
+        Author::User => String::new(),
+        Author::Claude { .. } => "Claude: ".into(),
+    };
+    for change in changes {
+        match change {
+            Change::StepDone { step, message } => {
+                let title = plan
+                    .step(step)
+                    .map(|s| s.title.as_str())
+                    .unwrap_or_default();
+                store::append_journal(
+                    project,
+                    &format!("{who}{}, step {step} {title} done", plan.title),
+                    message,
+                )?;
+            }
+            Change::StepSkipped { step, reason } => {
+                let title = plan
+                    .step(step)
+                    .map(|s| s.title.as_str())
+                    .unwrap_or_default();
+                store::append_journal(
+                    project,
+                    &format!("{who}{}, step {step} {title} skipped", plan.title),
+                    reason,
+                )?;
+            }
+            Change::Activated => set_active(project, Some(&plan.slug))?,
+            Change::Finished | Change::Abandoned => {
+                if active_slug(project).is_none_or(|s| s == plan.slug) {
+                    set_active(project, None)?;
+                }
+                let (finished, total) = plan.progress();
+                store::append_journal(
+                    project,
+                    &format!("plan {} {}", plan.title, plan.status.label()),
+                    &format!("{finished} of {total} steps finished."),
+                )?;
+            }
+            _ => {}
+        }
+    }
+    store::commit(&format!("Change plan {} in {project}", plan.slug));
+    Ok(())
+}
+
+/// Makes a plan the project's active one, activating a draft.
+pub fn activate(project: &str, plan: &str, stamp: &Stamp) -> Result<Plan> {
+    let (plan, ()) = change(project, plan, stamp, |p| Ok(((), p.activate()?)))?;
+    set_active(project, Some(&plan.slug))?;
+    Ok(plan)
+}
+
+/// Finishes a step after work that touched items: links the items to the step and writes one
+/// journal entry that names them.
+pub fn finish_step(
+    project: &str,
+    plan: &str,
+    step: &str,
+    items: &[ItemRef],
+    message: &str,
+    stamp: &Stamp,
+) -> Result<(Plan, StepId)> {
+    change(project, plan, stamp, |p| {
+        let id = p.find_step(step)?;
+        let mut changes = Vec::new();
+        for item in items {
+            changes.extend(p.link(&id, item.clone())?);
+        }
+        let labels: Vec<String> = items.iter().map(ItemRef::label).collect();
+        let message = if labels.is_empty() {
+            message.trim().to_string()
+        } else {
+            format!("{}\n\nItems: {}.", message.trim(), labels.join(", "))
+        };
+        changes.extend(p.done(&id, &message)?);
+        Ok((id, changes))
+    })
+}
+
+/// Finishes the project's active plan, for a project marked done.
+pub fn close_with_project(project: &Project) -> Result<()> {
+    let Some(plan) = active_slug(&project.slug) else {
+        return Ok(());
+    };
+    change(&project.slug, &plan, &stamp(project), |p| {
+        Ok(((), p.finish()?))
+    })?;
+    Ok(())
+}
+
+/// What the user is doing and the next step: what they wrote, or else the active plan's current
+/// and next steps.
+pub fn doing_and_next(project: &Project) -> (String, String) {
+    let (doing, next) = (project.written_doing(), project.written_next());
+    if !doing.trim().is_empty() && !next.trim().is_empty() {
+        return (doing, next);
+    }
+    let Some(plan) = active(&project.slug) else {
+        return (doing, next);
+    };
+    let (plan_doing, plan_next) = plan_doing_and_next(&plan);
+    (
+        if doing.trim().is_empty() {
+            plan_doing
+        } else {
+            doing
+        },
+        if next.trim().is_empty() {
+            plan_next
+        } else {
+            next
+        },
+    )
+}
+
+fn plan_doing_and_next(plan: &Plan) -> (String, String) {
+    let line = |s: &Step| format!("{} (step {} of plan {})", s.title, s.id, plan.title);
+    let current = plan.current();
+    let doing = current
+        .filter(|s| s.status == StepStatus::Doing)
+        .map(line)
+        .unwrap_or_default();
+    let next = match current {
+        Some(s) if s.status != StepStatus::Doing => Some(s),
+        _ => plan.upcoming().next(),
+    };
+    (doing, next.map(line).unwrap_or_default())
+}
+
+/// How much of a plan `show` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// The goal, the current step, the next steps and open questions, short enough to put in
+    /// every Claude session's context.
+    Summary,
+    /// Every step with its body, checks and notes, and the decisions.
+    Full,
+}
+
+/// The plan as text for Claude or a terminal.
+pub fn show(plan: &Plan, detail: Detail) -> String {
+    let mut out = String::new();
+    let (finished, total) = plan.progress();
+    let _ = writeln!(
+        out,
+        "Plan: {} ({}, {finished} of {total} steps finished; --plan {})",
+        plan.title,
+        plan.status.label(),
+        plan.slug
+    );
+    if let Some(file) = &plan.file {
+        let _ = writeln!(out, "File: {}", file.display());
+    }
+    if !plan.goal.trim().is_empty() {
+        out.push('\n');
+        match detail {
+            Detail::Summary => push_lines(&mut out, &plan.goal, GOAL_LINES, ""),
+            Detail::Full => push_lines(&mut out, &plan.goal, usize::MAX, ""),
+        }
+    }
+    match detail {
+        Detail::Summary => {
+            if let Some(current) = plan.current() {
+                out.push_str("\nCurrent step:\n");
+                push_step(&mut out, current, BODY_LINES, NOTES_SHOWN);
+            }
+            let upcoming: Vec<&Step> = plan.upcoming().take(UPCOMING_SHOWN).collect();
+            if !upcoming.is_empty() {
+                out.push_str("\nThen:\n");
+                for step in upcoming {
+                    let _ = writeln!(out, "  {} {} [{}]", step.id, step.title, status(step));
+                }
+            }
+        }
+        Detail::Full => {
+            out.push_str("\nSteps:\n");
+            for step in &plan.steps {
+                push_step(&mut out, step, usize::MAX, usize::MAX);
+            }
+            if !plan.decisions.is_empty() {
+                out.push_str("\nDecisions:\n");
+                for d in &plan.decisions {
+                    let _ = writeln!(out, "  - {} {}", d.text, d.reason);
+                }
+            }
+        }
+    }
+    let open: Vec<_> = plan.open_questions().collect();
+    if !open.is_empty() {
+        out.push_str("\nOpen questions for the user:\n");
+        for q in open {
+            let _ = writeln!(out, "  {} {}", q.id, q.text);
+        }
+    }
+    out
+}
+
+fn status(step: &Step) -> String {
+    match &step.status {
+        StepStatus::Blocked { on } => format!("blocked on {}", on.describe()),
+        other => other.label().to_string(),
+    }
+}
+
+fn push_step(out: &mut String, step: &Step, body_lines: usize, notes: usize) {
+    let _ = writeln!(out, "  {} {} [{}]", step.id, step.title, status(step));
+    push_lines(out, &step.body, body_lines, "    ");
+    for (i, check) in step.checks.iter().enumerate() {
+        let tick = if check.done { 'x' } else { ' ' };
+        let _ = writeln!(out, "    check {}: [{tick}] {}", i + 1, check.text);
+    }
+    for item in &step.items {
+        let _ = writeln!(out, "    item: {}", item.label());
+    }
+    let skip = step.notes.len().saturating_sub(notes);
+    for note in &step.notes[skip..] {
+        let _ = writeln!(
+            out,
+            "    note ({}, {}): {}",
+            note.stamp.author,
+            note.stamp.time.format("%Y-%m-%d %H:%M"),
+            note.text
+        );
+    }
+}
+
+fn push_lines(out: &mut String, text: &str, max: usize, indent: &str) {
+    let lines: Vec<&str> = text.trim().lines().collect();
+    for line in lines.iter().take(max) {
+        let _ = writeln!(out, "{indent}{line}");
+    }
+    if lines.len() > max {
+        let _ = writeln!(out, "{indent}… ({} more lines)", lines.len() - max);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::Position;
+    use crate::store::testing::TempHome;
+
+    fn user() -> Stamp {
+        Stamp {
+            time: Utc::now(),
+            author: Author::User,
+        }
+    }
+
+    fn claude() -> Stamp {
+        Stamp {
+            time: Utc::now(),
+            author: Author::Claude { session: None },
+        }
+    }
+
+    fn two_steps() -> Plan {
+        let mut plan = Plan::new("Ship plans", PlanStatus::Active);
+        plan.add("Model", "", Position::Last).unwrap();
+        plan.add("Commands", "", Position::Last).unwrap();
+        plan
+    }
+
+    #[test]
+    fn a_new_active_plan_becomes_the_active_one_and_a_draft_does_not() {
+        let _home = TempHome::new("planning-active");
+        store::create("Work", None).unwrap();
+        let draft = create("work", Plan::new("Later", PlanStatus::Draft), &user()).unwrap();
+        assert_eq!(active_slug("work"), None);
+        assert!(resolve("work", None).is_err());
+        let plan = create("work", two_steps(), &user()).unwrap();
+        assert_eq!(active_slug("work").as_deref(), Some("ship-plans"));
+        assert_eq!(resolve("work", Some("lat")).unwrap(), draft.slug);
+        activate("work", &draft.slug, &user()).unwrap();
+        assert_eq!(active_slug("work").as_deref(), Some("later"));
+        assert_eq!(resolve("work", Some("SHIP")).unwrap(), plan.slug);
+    }
+
+    #[test]
+    fn finishing_steps_writes_the_journal_and_the_last_one_ends_the_plan() {
+        let _home = TempHome::new("planning-journal");
+        store::create("Work", None).unwrap();
+        let plan = create("work", two_steps(), &user()).unwrap();
+        let item = ItemRef::AdoPr { id: 4711 };
+        finish_step(
+            "work",
+            &plan.slug,
+            "model",
+            &[item],
+            "Model in place.",
+            &claude(),
+        )
+        .unwrap();
+        let journal = store::journal("work");
+        assert!(
+            journal.contains("Claude: Ship plans, step s1 Model done"),
+            "{journal}"
+        );
+        assert!(
+            journal.contains("Model in place.\n\nItems: PR 4711."),
+            "{journal}"
+        );
+        assert_eq!(active_slug("work").as_deref(), Some("ship-plans"));
+        change("work", &plan.slug, &user(), |p| {
+            let id = p.find_step("s2")?;
+            Ok(((), p.done(&id, "")?))
+        })
+        .unwrap();
+        assert_eq!(active_slug("work"), None);
+        assert!(store::journal("work").contains("plan Ship plans done"));
+    }
+
+    #[test]
+    fn a_project_marked_done_finishes_its_active_plan() {
+        let _home = TempHome::new("planning-project-done");
+        let project = store::create("Work", None).unwrap();
+        let plan = create("work", two_steps(), &user()).unwrap();
+        close_with_project(&project).unwrap();
+        assert_eq!(
+            storage::load("work", &plan.slug).unwrap().status,
+            PlanStatus::Done
+        );
+        assert_eq!(active_slug("work"), None);
+        close_with_project(&project).unwrap();
+    }
+
+    #[test]
+    fn the_handoff_falls_back_to_the_plan() {
+        let _home = TempHome::new("planning-handoff");
+        let project = store::create("Work", None).unwrap();
+        assert_eq!(doing_and_next(&project), (String::new(), String::new()));
+        let plan = create("work", two_steps(), &user()).unwrap();
+        let (doing, next) = doing_and_next(&project);
+        assert_eq!(doing, "");
+        assert_eq!(next, "Model (step s1 of plan Ship plans)");
+        change("work", &plan.slug, &user(), |p| {
+            let id = p.find_step("s1")?;
+            Ok(((), p.start(&id)?))
+        })
+        .unwrap();
+        let (doing, next) = doing_and_next(&project);
+        assert_eq!(doing, "Model (step s1 of plan Ship plans)");
+        assert_eq!(next, "Commands (step s2 of plan Ship plans)");
+        let written = store::update("work", |p| p.next = "Ask Ana".into()).unwrap();
+        assert_eq!(doing_and_next(&written).1, "Ask Ana");
+    }
+
+    #[test]
+    fn the_summary_stays_short() {
+        let mut plan = two_steps();
+        plan.slug = "ship-plans".into();
+        plan.goal = "line\n".repeat(50);
+        let body = "detail\n".repeat(50);
+        let id = plan.find_step("s1").unwrap();
+        plan.edit(&id, &body).unwrap();
+        for n in 0..10 {
+            plan.note(&id, &format!("note {n}"), &user()).unwrap();
+        }
+        plan.ask("Keep tmux?", &user()).unwrap();
+        let summary = show(&plan, Detail::Summary);
+        assert!(summary.lines().count() <= 40, "{summary}");
+        assert!(summary.contains("note 9") && !summary.contains("note 6"));
+        assert!(summary.contains("q1 Keep tmux?"));
+        assert!(show(&plan, Detail::Full).lines().count() > 100);
+    }
+}

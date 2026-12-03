@@ -13,6 +13,7 @@ pub mod ops;
 pub mod order;
 pub mod paths;
 pub mod plan;
+pub mod planning;
 pub mod prompt;
 pub mod refresh;
 pub mod respond;

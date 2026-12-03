@@ -20,7 +20,7 @@ pub fn next_step(project: &Project, step: &str) -> String {
          I track this project with ctx. Use the ctx skill to find out more about it before you \
          start, and to record what you finish.\n\n",
     );
-    let doing = project.written_doing();
+    let (doing, _) = crate::planning::doing_and_next(project);
     if !doing.trim().is_empty() {
         let _ = writeln!(out, "What I am doing: {}\n", doing.trim());
     }
