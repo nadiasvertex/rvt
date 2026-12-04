@@ -472,6 +472,20 @@ impl Plan {
             .collect()
     }
 
+    /// The step's needs that no other need of it already implies: when s3 needs s1 and s2, and
+    /// s2 needs s1, only s2 is left.
+    pub fn direct_needs<'a>(&self, step: &'a Step) -> Vec<&'a StepId> {
+        step.needs
+            .iter()
+            .filter(|need| {
+                !step
+                    .needs
+                    .iter()
+                    .any(|other| other != *need && self.reaches(other, need))
+            })
+            .collect()
+    }
+
     /// Steps that need the given one, in plan order.
     pub fn needed_by(&self, id: &StepId) -> impl Iterator<Item = &Step> {
         self.steps.iter().filter(move |s| s.needs.contains(id))
@@ -1223,5 +1237,16 @@ mod tests {
             plan.steps[0].needs.is_empty(),
             "C's need is replaced by the text's"
         );
+    }
+
+    #[test]
+    fn a_need_implied_through_another_need_is_not_direct() {
+        let mut plan = plan(&["A", "B", "C", "D"]);
+        plan.set_needs(&id("s2"), vec![id("s1")]).unwrap();
+        plan.set_needs(&id("s3"), vec![id("s2")]).unwrap();
+        plan.set_needs(&id("s4"), vec![id("s1"), id("s3"), id("s2")])
+            .unwrap();
+        assert_eq!(plan.direct_needs(&plan.steps[3]), [&id("s3")]);
+        assert_eq!(plan.direct_needs(&plan.steps[2]), [&id("s2")]);
     }
 }

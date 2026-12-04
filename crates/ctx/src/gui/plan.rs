@@ -435,7 +435,7 @@ impl PlanView {
                                 .text_color(rgb(WAIT))
                                 .child(question.id.to_string()),
                         )
-                        .child(div().flex_1().child(question.text.clone())),
+                        .child(div().flex_1().min_w(px(0.0)).child(question.text.clone())),
                 );
             if let Some(input) = self.answers.get(&question.id) {
                 let id = question.id.clone();
@@ -444,7 +444,7 @@ impl PlanView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().flex_1().child(Input::new(input)))
+                        .child(div().flex_1().min_w(px(0.0)).child(Input::new(input)))
                         .child(
                             primary(
                                 SharedString::from(format!("plan-answer-{}", question.id)),
@@ -476,7 +476,7 @@ impl PlanView {
                                     .text_color(rgb(MUTED))
                                     .child(question.id.to_string()),
                             )
-                            .child(div().flex_1().child(question.text.clone())),
+                            .child(div().flex_1().min_w(px(0.0)).child(question.text.clone())),
                     )
                     .child(div().pl(px(28.0)).text_color(rgb(SECONDARY)).child(format!(
                                 "{} answered: {}",
@@ -649,8 +649,9 @@ impl Lane {
     }
 }
 
-/// The arcs of a plan's step list, one lane per needed step. Lanes whose rows do not overlap
-/// share a column, so the gutter stays narrow.
+/// The arcs of a plan's step list, one lane per needed step. A need that another need already
+/// implies gets no arc. Lanes whose rows do not overlap share a column, so the gutter stays
+/// narrow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Graph {
     lanes: Vec<Lane>,
@@ -664,6 +665,7 @@ impl Graph {
         for (from, needed) in plan.steps.iter().enumerate() {
             let to: Vec<(usize, Edge)> = plan
                 .needed_by(&needed.id)
+                .filter(|s| plan.direct_needs(s).contains(&&needed.id))
                 .filter_map(|s| {
                     let edge = if s.status.is_finished() {
                         Edge::Spent
@@ -852,5 +854,16 @@ mod tests {
         assert!(edges.contains(&(0, 2, Edge::Ready)));
         assert!(edges.contains(&(1, 3, Edge::Ready)));
         assert!(Graph::of(&plan(&[], &[])).lanes.is_empty());
+    }
+
+    #[test]
+    fn a_need_another_need_implies_gets_no_arc() {
+        let graph = Graph::of(&plan(&[("s2", &["s1"]), ("s3", &["s1", "s2"])], &[]));
+        let edges: Vec<(usize, usize)> = graph
+            .lanes
+            .iter()
+            .flat_map(|l| l.to.iter().map(move |(row, _)| (l.from, *row)))
+            .collect();
+        assert_eq!(edges, [(0, 1), (1, 2)]);
     }
 }
