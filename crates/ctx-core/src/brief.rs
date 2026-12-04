@@ -69,12 +69,21 @@ fn context(project: &Project, since: Option<DateTime<Utc>>) -> String {
     if !next.trim().is_empty() {
         let _ = writeln!(out, "Next step: {}", next.trim());
     }
-    if let Some(plan) = crate::planning::active(&project.slug) {
+    let plan = crate::planning::active(&project.slug);
+    if let Some(plan) = &plan {
         let _ = write!(
             out,
             "\nActive {}",
-            crate::planning::show(&plan, crate::planning::Detail::Summary)
+            crate::planning::show(plan, crate::planning::Detail::Summary)
         );
+    }
+    if let Some(left) = &project.left_off {
+        let stale = plan
+            .as_ref()
+            .and_then(|p| crate::planning::left_off_stale(left, p))
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "\nLeft off{stale}: {}", left.text.trim());
     }
     if let Some(h) = &project.handoff {
         let _ = writeln!(
@@ -348,6 +357,8 @@ impl Stage {
 pub struct Draft {
     pub doing: String,
     pub next: String,
+    /// Where the user left off, beside what the active plan records. Empty without a plan.
+    pub left_off: String,
     /// A wait condition in the form `ctx wait` takes, checked by its parser.
     pub wait: Option<String>,
 }
@@ -366,10 +377,19 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
     let sessions = claude_text(cfg, &project);
     stage(Stage::ReadingProject);
     let journal = recent_journal(slug, 8);
+    let planned = crate::planning::active(slug).is_some();
+    let what = if planned {
+        "The project follows the active plan below, which already records the step in progress \
+         and the next step. Write where the user left off, in one to three plain sentences: only \
+         what the plan does not record, such as work half done, uncommitted changes, a failing \
+         test or a thread to pick up. Leave doing and next empty."
+    } else {
+        "Write what they were doing, in one or two plain sentences, and the next step, in one \
+         sentence. Leave left_off empty."
+    };
     let prompt = format!(
         "The user is setting this project aside and needs a handoff for when they come back. \
-         Using only the facts below, write what they were doing, in one or two plain sentences, \
-         and the next step, in one sentence. If the project is clearly waiting on something, \
+         Using only the facts below: {what} If the project is clearly waiting on something, \
          suggest a wait condition in one of these forms, using an item label from the list: \
          `activity <item>` (any comment, vote or change of state), `closed <item>`, `ci <item>`, `state <item> <state>`, `until <30m, 2h, \
          3d, a weekday or YYYY-MM-DD>`, or a short free-text description. Otherwise leave wait \
@@ -383,9 +403,10 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
         "properties": {
             "doing": { "type": "string" },
             "next": { "type": "string" },
+            "left_off": { "type": "string" },
             "wait": { "type": "string" }
         },
-        "required": ["doing", "next", "wait"]
+        "required": ["doing", "next", "left_off", "wait"]
     });
     stage(Stage::Writing);
     let value = ask(
@@ -400,6 +421,7 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
     Ok(Draft {
         doing: field("doing"),
         next: field("next"),
+        left_off: field("left_off"),
         wait: checked_wait(&project, &field("wait")),
     })
 }
@@ -673,8 +695,17 @@ fn assess_prompt(
         },
         None => "Written wait: none".to_string(),
     };
+    let planned = crate::planning::active(&project.slug).is_some();
+    let plan_rule = if planned {
+        "The active plan below gives the order of the work: its step in progress and next step \
+         are the written Doing and Next, and each wait belongs to a blocked step. When the next \
+         thing to do is a step of the plan, name it by its ID, such as s4, at the start of next. \
+         handoff_current is about the Left off note and the blocked steps' waits.\n\n"
+    } else {
+        ""
+    };
     format!(
-        "The user is coming back to this project and cannot tell what the next step is. What \
+        "{plan_rule}The user is coming back to this project and cannot tell what the next step is. What \
          they wrote they were doing, the next step and the wait may be out of date. The item states, comments, \
          builds and commits below are current; the handoff and journal are what they wrote \
          earlier. Where the two disagree, trust the current facts.\n\n\
@@ -790,6 +821,7 @@ mod tests {
         let _home = crate::store::testing::TempHome::new("brief-plan");
         let project = store::create("Work", None).unwrap();
         assert!(!context(&project, None).contains("Active Plan"));
+        assert!(!assess_prompt(&project, "", "", "", "", Utc::now()).contains("ID, such as s4"));
         let mut plan = crate::plan::Plan::new("Ship", crate::plan::PlanStatus::Active);
         plan.add("Wire it", "", crate::plan::Position::Last)
             .unwrap();
@@ -801,6 +833,40 @@ mod tests {
         let text = context(&store::load(&project.slug).unwrap(), None);
         assert!(text.contains("Active Plan: Ship"), "{text}");
         assert!(text.contains("s1 Wire it [todo]"), "{text}");
+        let project = store::load(&project.slug).unwrap();
+        let prompt = assess_prompt(&project, "", "", "", "", Utc::now());
+        assert!(prompt.contains("name it by its ID, such as s4"), "{prompt}");
+    }
+
+    #[test]
+    fn the_brief_context_says_where_the_user_left_off_and_whether_it_is_stale() {
+        let _home = crate::store::testing::TempHome::new("brief-left-off");
+        let project = store::create("Work", None).unwrap();
+        let mut plan = crate::plan::Plan::new("Ship", crate::plan::PlanStatus::Active);
+        plan.add("Wire it", "", crate::plan::Position::Last)
+            .unwrap();
+        plan.add("Test it", "", crate::plan::Position::Last)
+            .unwrap();
+        let stamp = crate::plan::Stamp {
+            time: Utc::now(),
+            author: crate::plan::Author::User,
+        };
+        let plan = crate::planning::create(&project.slug, plan, &stamp).unwrap();
+        crate::ops::set_left_off(&project.slug, "half way through the parser").unwrap();
+        let text = context(&store::load(&project.slug).unwrap(), None);
+        assert!(
+            text.contains("\nLeft off: half way through the parser\n"),
+            "{text}"
+        );
+        crate::planning::change(&project.slug, &plan.slug, &stamp, |p| {
+            Ok(((), p.done(&p.find_step("s1")?, "")?))
+        })
+        .unwrap();
+        let text = context(&store::load(&project.slug).unwrap(), None);
+        assert!(
+            text.contains("Left off (written at s1; the plan is now at s2): half way"),
+            "{text}"
+        );
     }
 
     #[test]
