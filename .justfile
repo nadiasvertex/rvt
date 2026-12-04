@@ -19,9 +19,8 @@ check-core:
 
 # Build rvt and ctx and copy them to ~/bin.
 install: build
-    mkdir -p ~/bin
-    install -m 755 target/release/rvt ~/bin/rvt
-    install -m 755 target/release/ctx ~/bin/ctx
+    cargo install --path ./crates/rvt
+    cargo install --path ./crates/ctx
 
 # Raise the workspace version in Cargo.toml by "major", "minor" or "patch".
 bump-version part:
