@@ -143,7 +143,7 @@ pub fn change<T>(
             .steps
             .iter()
             .filter_map(|s| match &s.status {
-                StepStatus::Blocked { on } => Some((s.id.clone(), on.describe())),
+                StepStatus::Blocked { on, .. } => Some((s.id.clone(), on.describe())),
                 _ => None,
             })
             .collect();
@@ -384,7 +384,7 @@ pub fn show(plan: &Plan, detail: Detail) -> String {
 fn status(plan: &Plan, step: &Step) -> String {
     let waiting = plan.waiting_on(step);
     match &step.status {
-        StepStatus::Blocked { on } => format!("blocked on {}", on.describe()),
+        StepStatus::Blocked { on, .. } => format!("blocked on {}", on.describe()),
         StepStatus::Todo if !waiting.is_empty() => format!("waiting on {}", join_ids(&waiting)),
         other => other.label().to_string(),
     }
@@ -549,7 +549,9 @@ pub fn unblock_met(project: &str, condition: &Condition) -> Vec<String> {
         let waiting: Vec<StepId> = p
             .steps
             .iter()
-            .filter(|s| matches!(&s.status, StepStatus::Blocked { on } if on.describe() == said))
+            .filter(
+                |s| matches!(&s.status, StepStatus::Blocked { on, .. } if on.describe() == said),
+            )
             .map(|s| s.id.clone())
             .collect();
         let mut changes = Vec::new();
@@ -649,7 +651,7 @@ pub fn waiting_line(plan: &Plan, condition: &Condition) -> Option<String> {
     let step = plan
         .steps
         .iter()
-        .find(|s| matches!(&s.status, StepStatus::Blocked { on } if on.describe() == said))?;
+        .find(|s| matches!(&s.status, StepStatus::Blocked { on, .. } if on.describe() == said))?;
     let (finished, total) = plan.progress();
     Some(format!(
         "Plan {finished}/{total} · {} blocked on {said}",

@@ -492,7 +492,7 @@ pub fn unblock_step(
     let (plan, (id, was)) = crate::planning::change(slug, plan, stamp, |p| {
         let id = p.find_step(step)?;
         let was = match p.step(&id).map(|s| &s.status) {
-            Some(StepStatus::Blocked { on }) => Some(on.describe()),
+            Some(StepStatus::Blocked { on, .. }) => Some(on.describe()),
             _ => None,
         };
         let changes = p.unblock(&id)?;

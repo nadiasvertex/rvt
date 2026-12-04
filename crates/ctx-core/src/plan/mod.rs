@@ -45,7 +45,12 @@ pub enum StepStatus {
     Doing,
     Done,
     Skipped,
-    Blocked { on: Condition },
+    Blocked {
+        on: Condition,
+        /// When the step was blocked, which a wait on it counts activity from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<DateTime<Utc>>,
+    },
 }
 
 impl StepStatus {
@@ -342,6 +347,7 @@ pub enum Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Position {
     First,
+    Before(StepId),
     After(StepId),
     Last,
 }
@@ -438,30 +444,50 @@ impl Plan {
         }
     }
 
-    /// The step being worked on: the first one in progress, else the first unfinished one whose
-    /// needs are finished, else the first one not finished.
+    /// The step being worked on: the first one in progress, else the first ready one, else the
+    /// first one not finished.
     pub fn current(&self) -> Option<&Step> {
         self.steps
             .iter()
             .find(|s| s.status == StepStatus::Doing)
-            .or_else(|| {
-                self.steps
-                    .iter()
-                    .find(|s| !s.status.is_finished() && self.waiting_on(s).is_empty())
-            })
+            .or_else(|| self.steps.iter().find(|s| self.is_ready(s)))
             .or_else(|| self.steps.iter().find(|s| !s.status.is_finished()))
     }
 
-    /// Unfinished steps after the current one: those whose needs are finished first, then the
-    /// ones still waiting, each in plan order.
+    /// Unfinished steps after the current one: the ready ones first, then the ones that are
+    /// blocked or wait on their needs, each in plan order.
     pub fn upcoming(&self) -> impl Iterator<Item = &Step> {
         let current = self.current().map(|s| s.id.clone());
         let (ready, waiting): (Vec<&Step>, Vec<&Step>) = self
             .steps
             .iter()
             .filter(|s| !s.status.is_finished() && Some(&s.id) != current.as_ref())
-            .partition(|s| self.waiting_on(s).is_empty());
+            .partition(|s| self.is_ready(s));
         ready.into_iter().chain(waiting)
+    }
+
+    /// A step that can be worked on now: to do or in progress, with its needs finished.
+    pub fn is_ready(&self, step: &Step) -> bool {
+        matches!(step.status, StepStatus::Todo | StepStatus::Doing)
+            && self.waiting_on(step).is_empty()
+    }
+
+    /// The blocked step the plan waits on when no step is ready: the first one in plan order.
+    pub fn stalled_on(&self) -> Option<&Step> {
+        if self.steps.iter().any(|s| self.is_ready(s)) {
+            return None;
+        }
+        self.steps
+            .iter()
+            .find(|s| matches!(s.status, StepStatus::Blocked { .. }))
+    }
+
+    /// Steps blocked on a condition outside the plan.
+    pub fn blocked(&self) -> impl Iterator<Item = (&Step, &Condition, Option<DateTime<Utc>>)> {
+        self.steps.iter().filter_map(|s| match &s.status {
+            StepStatus::Blocked { on, since } => Some((s, on, *since)),
+            _ => None,
+        })
     }
 
     /// The step's needs that are not finished yet. A skipped step counts as finished.
@@ -620,7 +646,10 @@ impl Plan {
         if step.status.is_finished() {
             bail!("step {id} is {}; it cannot be blocked", step.status.label());
         }
-        step.status = StepStatus::Blocked { on: on.clone() };
+        step.status = StepStatus::Blocked {
+            on: on.clone(),
+            since: Some(Utc::now()),
+        };
         Ok(vec![Change::StepBlocked {
             step: id.clone(),
             on,
@@ -662,10 +691,26 @@ impl Plan {
         Ok((id.clone(), vec![Change::StepAdded { step: id, title }]))
     }
 
+    /// Adds a step to do next: after the step in progress, or else before the current step.
+    pub fn add_next(&mut self, title: &str, body: &str) -> Result<(StepId, Vec<Change>)> {
+        let at = match self.steps.iter().find(|s| s.status == StepStatus::Doing) {
+            Some(doing) => Position::After(doing.id.clone()),
+            None => match self.current() {
+                Some(current) => Position::Before(current.id.clone()),
+                None => Position::Last,
+            },
+        };
+        self.add(title, body, at)
+    }
+
     fn index_for(&self, at: &Position) -> Result<usize> {
         Ok(match at {
             Position::First => 0,
             Position::Last => self.steps.len(),
+            Position::Before(other) => match self.steps.iter().position(|s| &s.id == other) {
+                Some(i) => i,
+                None => bail!("plan {} has no step {other}", self.title),
+            },
             Position::After(other) => match self.steps.iter().position(|s| &s.id == other) {
                 Some(i) => i + 1,
                 None => bail!("plan {} has no step {other}", self.title),
@@ -1132,7 +1177,9 @@ mod tests {
             text: "answer from the reviewer".into(),
         };
         plan.block(&id("s1"), on.clone()).unwrap();
-        assert_eq!(plan.steps[0].status, StepStatus::Blocked { on });
+        assert!(
+            matches!(&plan.steps[0].status, StepStatus::Blocked { on: o, since: Some(_) } if *o == on)
+        );
         plan.unblock(&id("s1")).unwrap();
         assert_eq!(plan.steps[0].status, StepStatus::Todo);
         plan.done(&id("s1"), "").unwrap();
@@ -1199,6 +1246,45 @@ mod tests {
         plan.skip(&id("s2"), "not needed").unwrap();
         assert_eq!(plan.current().unwrap().id, id("s1"));
         assert!(plan.waiting_on(&plan.steps[0]).is_empty());
+    }
+
+    fn manual(text: &str) -> Condition {
+        Condition::Manual { text: text.into() }
+    }
+
+    #[test]
+    fn the_current_step_skips_a_blocked_step_when_a_later_one_is_ready() {
+        let mut plan = plan(&["A", "B"]);
+        plan.block(&id("s1"), manual("review")).unwrap();
+        assert_eq!(plan.current().unwrap().id, id("s2"));
+        let upcoming: Vec<&str> = plan.upcoming().map(|s| s.id.as_str()).collect();
+        assert_eq!(upcoming, ["s1"]);
+        assert!(plan.stalled_on().is_none());
+    }
+
+    #[test]
+    fn a_plan_with_no_ready_step_is_stalled_on_its_first_blocked_step() {
+        let mut plan = plan(&["A", "B", "C"]);
+        plan.done(&id("s1"), "").unwrap();
+        plan.block(&id("s2"), manual("review")).unwrap();
+        plan.set_needs(&id("s3"), vec![id("s2")]).unwrap();
+        assert_eq!(plan.stalled_on().unwrap().id, id("s2"));
+        plan.block(&id("s3"), manual("CI")).unwrap();
+        assert_eq!(plan.stalled_on().unwrap().id, id("s2"));
+        plan.unblock(&id("s2")).unwrap();
+        assert!(plan.stalled_on().is_none());
+    }
+
+    #[test]
+    fn a_step_added_next_goes_after_the_step_in_progress_or_before_the_current_step() {
+        let mut plan = plan(&["A", "B", "C"]);
+        plan.done(&id("s1"), "").unwrap();
+        let (detour, _) = plan.add_next("Detour", "").unwrap();
+        assert_eq!(ids(&plan), ["s1", "s4", "s2", "s3"]);
+        assert_eq!(plan.current().unwrap().id, detour);
+        plan.start(&id("s2")).unwrap();
+        plan.add_next("Another", "").unwrap();
+        assert_eq!(ids(&plan), ["s1", "s4", "s2", "s5", "s3"]);
     }
 
     #[test]

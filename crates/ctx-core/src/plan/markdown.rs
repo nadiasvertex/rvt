@@ -429,6 +429,7 @@ fn read_status(line: &str) -> Option<StepStatus> {
             on: Condition::Manual {
                 text: String::new(),
             },
+            since: None,
         })
     } else {
         lower
@@ -437,6 +438,7 @@ fn read_status(line: &str) -> Option<StepStatus> {
                 on: Condition::Manual {
                     text: text["blocked on ".len()..].trim().to_string(),
                 },
+                since: None,
             })
     }
 }
@@ -447,7 +449,7 @@ fn status_line(status: &StepStatus) -> Option<String> {
         StepStatus::Doing => "Status: in progress.".into(),
         StepStatus::Done => "Status: done.".into(),
         StepStatus::Skipped => "Status: skipped.".into(),
-        StepStatus::Blocked { on } => {
+        StepStatus::Blocked { on, .. } => {
             let on = on.describe();
             if on.trim().is_empty() {
                 "Status: blocked.".into()
@@ -699,7 +701,12 @@ Needs: step 1.
         let again = read(&text);
         assert_eq!(again.steps[0].status, StepStatus::Done);
         assert_eq!(again.steps[0].body, "Move `tilde`.");
-        assert_eq!(again.steps[1].status, plan.steps[1].status);
+        let on = |status: &StepStatus| match status {
+            StepStatus::Blocked { on, .. } => Some(on.clone()),
+            _ => None,
+        };
+        assert_eq!(on(&again.steps[1].status), on(&plan.steps[1].status));
+        assert!(on(&again.steps[1].status).is_some());
         assert_eq!(export(&again), text);
     }
 

@@ -317,7 +317,7 @@ impl PlanView {
             .pl(px(58.0))
             .pr(px(16.0))
             .pb(px(12.0));
-        if let StepStatus::Blocked { on } = &step.status {
+        if let StepStatus::Blocked { on, .. } = &step.status {
             detail = detail.child(
                 div()
                     .text_color(rgb(WAIT))
@@ -789,6 +789,7 @@ mod tests {
     fn every_step_status_has_its_own_chip() {
         let blocked = StepStatus::Blocked {
             on: ctx_core::wait::Condition::Manual { text: "CI".into() },
+            since: None,
         };
         let labels: HashSet<&str> = [
             StepStatus::Todo,
