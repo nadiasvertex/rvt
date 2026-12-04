@@ -486,7 +486,14 @@ pub fn show(plan: &Plan, detail: Detail) -> String {
 fn status(plan: &Plan, step: &Step) -> String {
     let waiting = plan.waiting_on(step);
     match &step.status {
-        StepStatus::Blocked { on, .. } => format!("blocked on {}", on.describe()),
+        StepStatus::Blocked { on, since } => match since {
+            Some(since) => format!(
+                "blocked on {} since {}",
+                on.describe(),
+                since.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+            ),
+            None => format!("blocked on {}", on.describe()),
+        },
         StepStatus::Todo if !waiting.is_empty() => format!("waiting on {}", join_ids(&waiting)),
         other => other.label().to_string(),
     }
@@ -726,10 +733,20 @@ pub fn waiting_line(plan: &Plan, condition: &Condition) -> Option<String> {
 }
 
 /// The plan on one line, as the sidebar shows it: `Plan 3/7 · s4 Wire the GUI`.
+/// A step blocked while another is ready is named after it: `· s4 waits on PR 4720`.
 pub fn status_line(plan: &Plan) -> String {
     let (finished, total) = plan.progress();
-    match plan.current() {
-        Some(step) => format!("Plan {finished}/{total} · {} {}", step.id, step.title),
+    let current = plan.current();
+    let blocked = plan
+        .blocked()
+        .find(|(s, _, _)| Some(&s.id) != current.map(|c| &c.id))
+        .map(|(s, on, _)| format!(" · {} waits on {}", s.id, on.describe()))
+        .unwrap_or_default();
+    match current {
+        Some(step) => format!(
+            "Plan {finished}/{total} · {} {}{blocked}",
+            step.id, step.title
+        ),
         None => format!("Plan {finished}/{total}"),
     }
 }
@@ -783,6 +800,15 @@ mod tests {
     fn the_status_line_names_the_current_step() {
         let mut plan = two_steps();
         assert_eq!(status_line(&plan), "Plan 0/2 · s1 Model");
+        let review = Condition::Manual {
+            text: "the review".into(),
+        };
+        plan.block(&plan.find_step("s1").unwrap(), review).unwrap();
+        assert_eq!(
+            status_line(&plan),
+            "Plan 0/2 · s2 Commands · s1 waits on the review"
+        );
+        plan.unblock(&plan.find_step("s1").unwrap()).unwrap();
         plan.done(&plan.find_step("s1").unwrap(), "").unwrap();
         assert_eq!(status_line(&plan), "Plan 1/2 · s2 Commands");
         plan.done(&plan.find_step("s2").unwrap(), "").unwrap();

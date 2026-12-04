@@ -27,6 +27,7 @@ usage:
   ctx plan block <step> <condition>   block a step on what ctx wait takes; unblock <step> undoes it
   ctx plan add <title> [--after S | --first] [--body TEXT | --body -] [--needs S,S]
   ctx plan needs <step> <step>...     the steps a step needs finished first; --none clears them
+  ctx plan next <title> [--body TEXT]  add a step to do next, after the step in progress
   ctx plan edit <step> [--title T] [--body TEXT | --body -]
   ctx plan move <step> (--after S | --first | --last)
   ctx plan decide TEXT [--why TEXT]   record a decision
@@ -179,6 +180,15 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 Ok((id, changes))
             })?;
             report(&plan, &id, "added");
+            Ok(0)
+        }
+        "next" => {
+            let body = body(&mut args)?.unwrap_or_default();
+            let title =
+                rest(&args).context("usage: ctx plan next <title> [--body TEXT | --body -]")?;
+            let (plan, id) =
+                planning::change(&slug, &target()?, &stamp, |p| p.add_next(&title, &body))?;
+            report(&plan, &id, "added as the next step");
             Ok(0)
         }
         "edit" => {

@@ -7,7 +7,9 @@ description: Read and update the user's ctx projects. Use when a prompt says to 
 
 The user tracks their work with `ctx`. A project holds PRs, MRs, work items, branches, files and
 links. It keeps a handoff (what the user is doing and the next step), an optional wait condition,
-a journal, and notes. The ctx app runs a workspace of terminals for each project, and Claude
+a journal, and notes. With an active plan, the plan's step in progress and next step are the
+handoff, the user adds a Left off note for what the plan doesn't record, and each wait belongs to
+a step of the plan. The ctx app runs a workspace of terminals for each project, and Claude
 often runs in one of them.
 
 ## The current project
@@ -128,13 +130,15 @@ ctx plan done s4 -m "<summary>"         # when the step is finished
   changed and what is left. `ctx plan done` writes the journal entry, so it replaces
   `ctx update` when the step touched no item. When it did touch one, run
   `ctx update <item>... --step s4 --message "<summary>"` instead.
-- The current step is the one in progress, else the first step whose needs are all finished.
-  Don't start a step that waits on unfinished needs unless the user asks; `ctx plan start` warns
-  when it does.
+- The current step is the one in progress, else the first step that is not blocked and whose
+  needs are all finished. Don't start a step that waits on unfinished needs unless the user asks;
+  `ctx plan start` warns when it does.
 - If a step turns out not to be needed, run `ctx plan skip s4 -m "<reason>"`.
 - If a step waits on something outside your control, run `ctx plan block s4 <condition>` with a
   condition as `ctx wait` takes it, such as `ci pr:4711` for an item of the project, or free
-  text. `ctx plan unblock s4` undoes it.
+  text. ctx watches every blocked step and unblocks it when the condition is met, and the
+  project only counts as waiting while no other step is ready, so carry on with a ready step.
+  `ctx plan unblock s4` undoes it. With an active plan, `ctx wait` blocks the current step.
 
 Finishing or skipping the last open step finishes the plan. Don't run `ctx plan finish` or
 `--abandon`, and don't make another plan active, unless the user asks.
@@ -155,6 +159,7 @@ Change the plan rather than working around it, so it stays true to the work:
 
 ```sh
 ctx plan add "<title>" --after s4 --body -     # a new step, body on stdin
+ctx plan next "<title>"                        # a detour to do next, after the step in progress
 ctx plan edit s5 --body -                      # replace a step's body
 ctx plan edit s5 --title "<title>"
 ctx plan move s6 --after s3
@@ -162,7 +167,9 @@ ctx plan needs s6 s3 s4                        # s6 cannot start before s3 and s
 ctx plan needs s6 --none
 ```
 
-Say what you changed in one line. For a large rewrite, tell the user first.
+When the user wants something done before the plan's next step, add it with `ctx plan next`
+rather than working on it outside the plan. Say what you changed in one line. For a large
+rewrite, tell the user first.
 
 ### Export
 
@@ -176,7 +183,8 @@ Run these when the user asks for them or the task calls for them:
 
 - `ctx link <item>` adds a PR, work item, MR, branch, path or URL to the project.
 - `ctx clip --title T --source ai` saves stdin as a note, such as findings worth keeping.
-- `ctx wait <condition>` sets what the project waits on: `activity <item>` (any comment, vote or
+- `ctx wait <condition>` sets what the project waits on, or with an active plan what its current
+  step waits on: `activity <item>` (any comment, vote or
   change of state), `closed <item>`, `ci <item>`, `state <item> <state>`,
   `until <30m|2h|3d|thu|YYYY-MM-DD>`, `claude`, or free text. `ctx wait --clear` removes it.
 - `ctx run -- <command>` runs a long command and makes the project wait until it exits.
