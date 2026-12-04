@@ -755,6 +755,8 @@ impl Render for NewProjectDialog {
 /// Edits what the user is doing and the next step, without freezing the project.
 pub struct HandoffDialog {
     project: Project,
+    /// The active plan's step in progress and next step, which stand in for Doing and Next.
+    steps: Option<PlanSteps>,
     doing: Entity<TextareaState>,
     next: Entity<TextareaState>,
     error: Option<String>,
@@ -762,6 +764,65 @@ pub struct HandoffDialog {
 }
 
 impl EventEmitter<DialogEvent> for HandoffDialog {}
+
+/// What the active plan says the user is doing and does next, shown in place of the fields.
+#[derive(Clone)]
+struct PlanSteps {
+    doing: String,
+    next: String,
+    /// The step a wait set now would block.
+    current: String,
+}
+
+impl PlanSteps {
+    fn of(project: &Project) -> Option<PlanSteps> {
+        let plan = ctx_core::planning::active(&project.slug)?;
+        let (doing, next) = ctx_core::planning::doing_and_next(project);
+        let current = plan
+            .current()
+            .map(|s| format!("{} {}", s.id, s.title))
+            .unwrap_or_default();
+        Some(PlanSteps {
+            doing,
+            next,
+            current,
+        })
+    }
+
+    fn view(&self) -> Div {
+        let row = |label: &str, value: &str| {
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .flex_none()
+                        .text_color(rgb(MUTED))
+                        .child(label.to_string()),
+                )
+                .child(div().flex_1().min_w(px(0.0)).child(value.to_string()))
+        };
+        let none = |text: &str| {
+            if text.trim().is_empty() {
+                "Nothing".to_string()
+            } else {
+                text.to_string()
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(label("From the plan"))
+            .child(row("Doing", &none(&self.doing)))
+            .child(row("Next", &none(&self.next)))
+    }
+}
 
 impl HandoffDialog {
     pub fn new(project: Project, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -773,12 +834,35 @@ impl HandoffDialog {
                     .default_value(value)
             })
         };
-        let (doing, next) = ctx_core::planning::doing_and_next(&project);
-        let doing = field(doing, "What you are doing", cx);
-        let next = field(next, "The next step", cx);
+        let steps = PlanSteps::of(&project);
+        let (doing, next) = match &steps {
+            Some(_) => {
+                let left = project
+                    .left_off
+                    .as_ref()
+                    .map(|l| l.text.clone())
+                    .unwrap_or_default();
+                (
+                    field(
+                        left,
+                        "What the plan does not record: work half done, a thread to pick up",
+                        cx,
+                    ),
+                    field(String::new(), "", cx),
+                )
+            }
+            None => {
+                let (doing, next) = ctx_core::planning::doing_and_next(&project);
+                (
+                    field(doing, "What you are doing", cx),
+                    field(next, "The next step", cx),
+                )
+            }
+        };
         doing.update(cx, |i, cx| i.focus(window, cx));
         HandoffDialog {
             project,
+            steps,
             doing,
             next,
             error: None,
@@ -790,10 +874,15 @@ impl HandoffDialog {
         let slug = self.project.slug.clone();
         let doing = self.doing.read(cx).value().to_string();
         let next = self.next.read(cx).value().to_string();
+        let planned = self.steps.is_some();
         self.busy = true;
         self.error = None;
         let task = run(cx, move || {
-            ops::set_handoff(&slug, &doing, &next)?;
+            if planned {
+                ops::set_left_off(&slug, &doing)?;
+            } else {
+                ops::set_handoff(&slug, &doing, &next)?;
+            }
             Ok(None)
         });
         cx.spawn(async move |this, cx| {
@@ -814,20 +903,35 @@ impl HandoffDialog {
 
 impl Render for HandoffDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(label("Doing"))
-            .child(Textarea::new(&self.doing))
-            .child(label("Next"))
-            .child(Textarea::new(&self.next))
-            .child(
-                div()
-                    .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
-                    .child("To change what the project waits on, use Wait…"),
-            );
+        let body = match &self.steps {
+            Some(steps) => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(steps.view())
+                .child(label("Left off"))
+                .child(Textarea::new(&self.doing))
+                .child(
+                    div()
+                        .text_size(px(SIZE_SM))
+                        .text_color(rgb(MUTED))
+                        .child("To do something before the next step, add a step to the plan."),
+                ),
+            None => div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(label("Doing"))
+                .child(Textarea::new(&self.doing))
+                .child(label("Next"))
+                .child(Textarea::new(&self.next))
+                .child(
+                    div()
+                        .text_size(px(SIZE_SM))
+                        .text_color(rgb(MUTED))
+                        .child("To change what the project waits on, use Wait…"),
+                ),
+        };
         let buttons = div()
             .flex()
             .gap(px(8.0))
@@ -848,6 +952,108 @@ impl Render for HandoffDialog {
             520.0,
         )
         .on_action(cx.listener(|d, _: &Confirm, _, cx| d.save(cx)))
+    }
+}
+
+/// Adds a step to the active plan to do next, for something the user does before the plan's
+/// next step, so the plan records the detour.
+pub struct NextStepDialog {
+    project: Project,
+    plan: String,
+    title: Entity<InputState>,
+    error: Option<String>,
+    busy: bool,
+}
+
+impl EventEmitter<DialogEvent> for NextStepDialog {}
+
+impl NextStepDialog {
+    pub fn new(
+        project: Project,
+        plan: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title =
+            cx.new(|cx| InputState::new(window, cx).placeholder("What to do before the next step"));
+        title.update(cx, |i, cx| i.focus(window, cx));
+        NextStepDialog {
+            project,
+            plan,
+            title,
+            error: None,
+            busy: false,
+        }
+    }
+
+    fn add(&mut self, cx: &mut Context<Self>) {
+        let title = self.title.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            self.error = Some("Give the step a title.".into());
+            cx.notify();
+            return;
+        }
+        let (slug, plan) = (self.project.slug.clone(), self.plan.clone());
+        self.busy = true;
+        self.error = None;
+        let task = run(cx, move || {
+            let stamp = ctx_core::plan::Stamp {
+                time: Utc::now(),
+                author: ctx_core::plan::Author::User,
+            };
+            ctx_core::planning::change(&slug, &plan, &stamp, |p| p.add_next(&title, ""))?;
+            Ok(None)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |d, cx| {
+                d.busy = false;
+                match result {
+                    Ok(_) => cx.emit(DialogEvent::Close),
+                    Err(e) => d.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl Render for NextStepDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(label("Step"))
+            .child(Input::new(&self.title))
+            .child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(MUTED))
+                    .child("It goes right after the step in progress, or before the next one."),
+            );
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("next-step-cancel", "Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            )
+            .child(
+                primary("next-step-add", if self.busy { "Adding…" } else { "Add" })
+                    .child(keys("⌘↩"))
+                    .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
+            );
+        frame(
+            &format!("Do something else first in {}", self.project.name),
+            body,
+            self.error.as_deref(),
+            buttons,
+            480.0,
+        )
+        .on_action(cx.listener(|d, _: &Confirm, _, cx| d.add(cx)))
     }
 }
 
@@ -945,6 +1151,8 @@ enum DraftMessage {
 /// Freezes a project with a handoff that Claude drafts and the user checks.
 pub struct FreezeDialog {
     project: Project,
+    /// With an active plan, its steps stand in for Doing and Next, and `doing` holds Left off.
+    steps: Option<PlanSteps>,
     config: Arc<Option<Config>>,
     bridge: Bridge,
     doing: Entity<TextareaState>,
@@ -980,10 +1188,15 @@ impl FreezeDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let steps = PlanSteps::of(&project);
+        let doing_hint = match steps {
+            Some(_) => "What the plan does not record: work half done, a thread to pick up",
+            None => "What you were doing",
+        };
         let doing = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 6)
-                .placeholder("What you were doing")
+                .placeholder(doing_hint)
         });
         let next = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1004,6 +1217,7 @@ impl FreezeDialog {
             .is_some_and(|c| c.workspace.close_on_freeze);
         let mut dialog = FreezeDialog {
             project,
+            steps,
             config,
             bridge,
             doing,
@@ -1117,10 +1331,13 @@ impl FreezeDialog {
                 self.draft = DraftState::Arrived;
                 self.filling = true;
                 if !self.touched[0] {
-                    self.doing
-                        .update(cx, |i, cx| i.set_value(draft.doing.clone(), window, cx));
+                    let text = match self.steps {
+                        Some(_) => draft.left_off.clone(),
+                        None => draft.doing.clone(),
+                    };
+                    self.doing.update(cx, |i, cx| i.set_value(text, window, cx));
                 }
-                if !self.touched[1] {
+                if !self.touched[1] && self.steps.is_none() {
                     self.next
                         .update(cx, |i, cx| i.set_value(draft.next.clone(), window, cx));
                 }
@@ -1162,12 +1379,22 @@ impl FreezeDialog {
                 return;
             }
         };
-        let handoff = Handoff {
-            time: Utc::now(),
-            doing: self.doing.read(cx).value().trim().to_string(),
-            next: self.next.read(cx).value().trim().to_string(),
-            waiting,
-            left_off: String::new(),
+        let written = self.doing.read(cx).value().trim().to_string();
+        let handoff = match &self.steps {
+            Some(steps) => Handoff {
+                time: Utc::now(),
+                doing: steps.doing.clone(),
+                next: steps.next.clone(),
+                waiting,
+                left_off: written,
+            },
+            None => Handoff {
+                time: Utc::now(),
+                doing: written,
+                next: self.next.read(cx).value().trim().to_string(),
+                waiting,
+                left_off: String::new(),
+            },
         };
         self.busy = true;
         self.error = None;
@@ -1313,16 +1540,27 @@ impl Render for FreezeDialog {
             .children(self.progress_view(cx))
             // The last handoff comes first, as the context for writing the new one.
             .children(last)
-            .child(label("Doing"))
+            .children(self.steps.as_ref().map(PlanSteps::view))
+            .child(label(if self.steps.is_some() {
+                "Left off"
+            } else {
+                "Doing"
+            }))
             .child(Textarea::new(&self.doing))
-            .child(label("Next"))
-            .child(Textarea::new(&self.next))
+            .when(self.steps.is_none(), |d| {
+                d.child(label("Next")).child(Textarea::new(&self.next))
+            })
             .child(
                 div()
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(label("Waiting on"))
+                    .child(label(&match &self.steps {
+                        Some(steps) if !steps.current.is_empty() => {
+                            format!("Waiting on, which blocks {}", steps.current)
+                        }
+                        _ => "Waiting on".to_string(),
+                    }))
                     .when(!self.choices.is_empty(), |d| {
                         d.child(
                             link(

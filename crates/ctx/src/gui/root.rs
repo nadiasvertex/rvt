@@ -12,6 +12,7 @@ use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
 use ctx_core::ops;
 use ctx_core::order::{self, Group};
+use ctx_core::plan::{Plan, Step, StepStatus};
 use ctx_core::store::{Project, State};
 use ctx_core::wait;
 use gpui_kit::component::tooltip::Tooltip;
@@ -21,8 +22,8 @@ use gpui_kit::*;
 use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
-    self, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog, Pick,
-    PickDialog, PromptDialog, WaitDialog,
+    self, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog,
+    NextStepDialog, Pick, PickDialog, PromptDialog, WaitDialog,
 };
 use super::icons::{self, icon};
 use super::plan::CONTINUE_PROMPT;
@@ -834,6 +835,21 @@ impl Root {
             return;
         };
         let dialog = cx.new(|cx| HandoffDialog::new(project, window, cx));
+        self.show_dialog(dialog, window, cx);
+    }
+
+    fn add_next_step(
+        &mut self,
+        slug: &str,
+        plan: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.load(slug, cx) else {
+            return;
+        };
+        let plan = plan.to_string();
+        let dialog = cx.new(|cx| NextStepDialog::new(project, plan, window, cx));
         self.show_dialog(dialog, window, cx);
     }
 
@@ -1858,8 +1874,11 @@ impl Root {
             (p.cleared().unwrap_or("ready").to_string(), Tone::Busy)
         };
         let handoff = p.handoff.as_ref().filter(|_| !live);
-        let next = p.written_next();
-        let doing = Some(p.written_doing()).filter(|d| !d.trim().is_empty());
+        let (doing, next) = match self.snapshot.plans.get(&p.slug) {
+            Some(plan) => ctx_core::planning::plan_doing_and_next(plan),
+            None => (p.written_doing(), p.written_next()),
+        };
+        let doing = Some(doing).filter(|d| !d.trim().is_empty());
         let written = doing.is_some() || !next.trim().is_empty();
         let changes = self
             .snapshot
@@ -2165,8 +2184,12 @@ impl Root {
             .flex_col()
             .gap(px(6.0))
             .when(behind, |d| d.opacity(0.6));
-        let written_doing = p.written_doing();
-        let written_next = p.written_next();
+        // With an active plan, its steps are what the user is doing and does next.
+        let plan = self.snapshot.plans.get(&p.slug);
+        let (written_doing, written_next) = match plan {
+            Some(plan) => ctx_core::planning::plan_doing_and_next(plan),
+            None => (p.written_doing(), p.written_next()),
+        };
         // An answer saved before ctx asked about Doing has none, and says nothing about it.
         let doing_differs = !a.doing.is_empty() && !same(&a.doing, &written_doing);
         let written_wait = p
@@ -2189,7 +2212,9 @@ impl Root {
         // Once the user takes Claude's Doing, Next and wait, the handoff matches, whatever the
         // check found. An answer without Doing cannot tell, since its note may be about Doing.
         let settled = !a.doing.is_empty() && rows.is_empty();
-        let next_differs = !a.next.is_empty() && !same(&a.next, &written_next);
+        let names_step =
+            plan.is_some_and(|plan| ctx_core::planning::names_open_step(plan, &a.next));
+        let next_differs = !a.next.is_empty() && !names_step && !same(&a.next, &written_next);
         let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
         let current_wait = p
             .wait
@@ -2292,7 +2317,41 @@ impl Root {
         }
         card = card.child(fields);
         let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(SIZE_SM));
-        if doing_differs || next_differs {
+        if let Some(plan) = plan {
+            // The plan keeps its steps: Claude's next step is added to it, and Claude's Doing
+            // becomes where the user left off.
+            if next_differs {
+                let (s, plan, title) = (p.slug.clone(), plan.slug.clone(), a.next.clone());
+                buttons = buttons.child(button("next-add", "Add as the next step").on_click(
+                    cx.listener(move |root, _, _, cx| {
+                        root.act_on_answer(&s, cx);
+                        let (s, plan, title) = (s.clone(), plan.clone(), title.clone());
+                        root.run_op("add the step", cx, move |_| {
+                            let stamp = ctx_core::plan::Stamp {
+                                time: Utc::now(),
+                                author: ctx_core::plan::Author::User,
+                            };
+                            ctx_core::planning::change(&s, &plan, &stamp, |p| {
+                                p.add_next(&title, "")
+                            })
+                            .map(|_| ())
+                        });
+                    }),
+                ));
+            }
+            if doing_differs {
+                let (s, doing) = (p.slug.clone(), a.doing.clone());
+                buttons = buttons.child(button("next-left-off", "Use as Left off").on_click(
+                    cx.listener(move |root, _, _, cx| {
+                        root.act_on_answer(&s, cx);
+                        let (s, doing) = (s.clone(), doing.clone());
+                        root.run_op("update where you left off", cx, move |_| {
+                            ops::set_left_off(&s, &doing)
+                        });
+                    }),
+                ));
+            }
+        } else if doing_differs || next_differs {
             // Takes Claude's Doing and Next together, keeping what the user wrote where Claude
             // says nothing.
             let s = p.slug.clone();
@@ -2607,6 +2666,106 @@ impl Root {
             })
     }
 
+    /// The handoff of a project with an active plan: the plan's step in progress and next step,
+    /// where the user left off, and the steps that wait on something.
+    fn plan_handoff(
+        &self,
+        p: &Project,
+        plan: &Plan,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (finished, total) = plan.progress();
+        let line = |s: &Step| format!("{} {}", s.id, s.title);
+        let current = plan.current();
+        let doing = current.filter(|s| s.status == StepStatus::Doing);
+        let next = match current {
+            Some(s) if s.status != StepStatus::Doing && plan.is_ready(s) => Some(s),
+            _ => plan.upcoming().find(|s| plan.is_ready(s)),
+        };
+        let mut fields = div().flex().flex_col().gap(px(6.0)).child(field(
+            "Plan",
+            &format!("{} · {finished} of {total} steps finished", plan.title),
+        ));
+        if let Some(s) = doing {
+            fields = fields.child(field("Doing", &line(s)));
+        }
+        fields = match next {
+            Some(s) => fields.child(field("Next", &line(s))),
+            None => fields.child(muted_field("Next", "No step is ready.")),
+        };
+        let mut links = div().flex().gap(px(14.0)).child(
+            link("handoff-detour", "Do something else first…").on_click(cx.listener({
+                let (s, plan) = (p.slug.clone(), plan.slug.clone());
+                move |root, _, window, cx| root.add_next_step(&s, &plan, window, cx)
+            })),
+        );
+        // Claude can only start in a live project's workspace.
+        if p.state == State::Live {
+            let s = p.slug.clone();
+            links = links.child(link("plan-continue", "Continue in Claude").on_click(
+                cx.listener(move |root, _, window, cx| root.continue_plan(&s, window, cx)),
+            ));
+        }
+        fields = fields.child(
+            div()
+                .flex()
+                .gap(px(10.0))
+                .child(div().w(px(LABEL_WIDTH)).flex_none())
+                .child(links),
+        );
+        if let Some(left) = &p.left_off {
+            fields = match ctx_core::planning::left_off_stale(left, plan) {
+                None => fields.child(field("Left off", &left.text)),
+                Some(stale) => {
+                    fields.child(muted_field("Left off", &format!("{} ({stale})", left.text)))
+                }
+            };
+        }
+        for (step, on, since) in plan.blocked() {
+            let when = since
+                .map(|t| format!(", since {}", text::ago(t, now)))
+                .unwrap_or_default();
+            fields = fields.child(colored_field(
+                "Waiting on",
+                &format!("{} for {}{when}", on.describe(), step.id),
+                WAIT,
+            ));
+        }
+        if let Some(cleared) = p.wait.as_ref().and_then(|w| w.cleared.as_ref())
+            && plan.blocked().next().is_none()
+        {
+            fields = fields.child(muted_field(
+                "Waiting on",
+                &format!(
+                    "Nothing now. Cleared {}: {}",
+                    text::ago(cleared.at, now),
+                    cleared.reason
+                ),
+            ));
+        }
+        let open = plan.open_questions().count();
+        if open > 0 {
+            let text = match open {
+                1 => "1 question for you".to_string(),
+                n => format!("{n} questions for you"),
+            };
+            fields = fields.child(colored_field("Questions", &text, WAIT));
+        }
+        let s = p.slug.clone();
+        let controls = div()
+            .flex()
+            .gap(px(14.0))
+            .child(link("handoff-edit", "Edit").on_click(
+                cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)),
+            ))
+            .child(
+                link("plan-open", "Open the plan")
+                    .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx))),
+            );
+        section_with("Handoff", controls).child(fields)
+    }
+
     fn panel_body(
         &self,
         p: &Project,
@@ -2628,98 +2787,62 @@ impl Root {
             body = body.child(card);
         }
 
-        // Handoff.
-        let next = p.written_next();
-        let doing = p.written_doing();
-        let mut fields = div().flex().flex_col().gap(px(6.0));
-        if !doing.trim().is_empty() {
-            fields = fields.child(field("Doing", &doing));
-        }
-        if !next.trim().is_empty() {
-            fields = fields.child(field("Next", &next));
-            // Claude can only start in a live project's workspace.
-            if p.state == State::Live {
-                let s = p.slug.clone();
-                fields = fields.child(
-                    div()
-                        .flex()
-                        .gap(px(10.0))
-                        .child(div().w(px(LABEL_WIDTH)).flex_none())
-                        .child(
-                            link("handoff-ask-claude", "Ask Claude to do this…").on_click(
-                                cx.listener(move |root, _, window, cx| {
-                                    root.ask_claude(&s, window, cx)
-                                }),
-                            ),
-                        ),
-                );
-            }
-        }
-        match &p.wait {
-            Some(w) if w.is_waiting() => {
-                fields = fields.child(field("Waiting on", &w.condition.describe()))
-            }
-            Some(w) => {
-                let text = match &w.cleared {
-                    Some(c) => format!(
-                        "Nothing now. Cleared {}: {}",
-                        text::ago(c.at, now),
-                        c.reason
-                    ),
-                    None => "Nothing now.".to_string(),
-                };
-                fields = fields.child(muted_field("Waiting on", &text))
-            }
-            None => {}
-        }
-        if doing.trim().is_empty() && next.trim().is_empty() && p.wait.is_none() {
-            fields = fields.child(div().text_color(rgb(SECONDARY)).child("No handoff yet."));
-        }
-        let s = p.slug.clone();
-        let edit = link("handoff-edit", "Edit")
-            .on_click(cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)));
-        body = body.child(section_with("Handoff", edit).child(fields));
-
-        // Plan.
+        // Handoff. With an active plan the plan says where the work is, and the handoff adds
+        // where the user left off.
         if let Some(plan) = self.snapshot.plans.get(&p.slug) {
-            let (finished, total) = plan.progress();
-            let mut fields = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(field("Plan", &plan.title))
-                .child(field(
-                    "Progress",
-                    &format!("{finished} of {total} steps finished"),
-                ));
-            if let Some(step) = plan.current() {
-                fields = fields.child(field("Step", &format!("{} {}", step.id, step.title)));
+            body = body.child(self.plan_handoff(p, plan, now, cx));
+        } else {
+            let next = p.written_next();
+            let doing = p.written_doing();
+            let mut fields = div().flex().flex_col().gap(px(6.0));
+            if !doing.trim().is_empty() {
+                fields = fields.child(field("Doing", &doing));
             }
-            let open = plan.open_questions().count();
-            if open > 0 {
-                let text = match open {
-                    1 => "1 question for you".to_string(),
-                    n => format!("{n} questions for you"),
-                };
-                fields = fields.child(colored_field("Questions", &text, WAIT));
+            if !next.trim().is_empty() {
+                fields = fields.child(field("Next", &next));
+                // Claude can only start in a live project's workspace.
+                if p.state == State::Live {
+                    let s = p.slug.clone();
+                    fields = fields.child(
+                        div()
+                            .flex()
+                            .gap(px(10.0))
+                            .child(div().w(px(LABEL_WIDTH)).flex_none())
+                            .child(
+                                link("handoff-ask-claude", "Ask Claude to do this…").on_click(
+                                    cx.listener(move |root, _, window, cx| {
+                                        root.ask_claude(&s, window, cx)
+                                    }),
+                                ),
+                            ),
+                    );
+                }
             }
-            if p.state == State::Live {
-                let s = p.slug.clone();
-                fields = fields.child(
-                    div()
-                        .flex()
-                        .gap(px(10.0))
-                        .child(div().w(px(LABEL_WIDTH)).flex_none())
-                        .child(
-                            link("plan-continue", "Continue in Claude").on_click(cx.listener(
-                                move |root, _, window, cx| root.continue_plan(&s, window, cx),
-                            )),
+            match &p.wait {
+                Some(w) if w.is_waiting() => {
+                    fields = fields.child(field("Waiting on", &w.condition.describe()))
+                }
+                Some(w) => {
+                    let text = match &w.cleared {
+                        Some(c) => format!(
+                            "Nothing now. Cleared {}: {}",
+                            text::ago(c.at, now),
+                            c.reason
                         ),
-                );
+                        None => "Nothing now.".to_string(),
+                    };
+                    fields = fields.child(muted_field("Waiting on", &text))
+                }
+                None => {}
             }
-            let open_tab = link("plan-open", "Open")
-                .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx)));
-            body = body.child(section_with("Plan", open_tab).child(fields));
+            if doing.trim().is_empty() && next.trim().is_empty() && p.wait.is_none() {
+                fields = fields.child(div().text_color(rgb(SECONDARY)).child("No handoff yet."));
+            }
+            let s = p.slug.clone();
+            let edit = link("handoff-edit", "Edit").on_click(
+                cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)),
+            );
+            body = body.child(section_with("Handoff", edit).child(fields));
         }
 
         // Since you left.

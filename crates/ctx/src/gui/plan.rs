@@ -14,6 +14,7 @@ use ctx_core::item::Tone;
 use ctx_core::plan::storage;
 use ctx_core::plan::{Author, Plan, QuestionId, Stamp, Step, StepId, StepStatus};
 use ctx_core::planning;
+use ctx_core::wait::Condition;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::prelude::*;
@@ -25,9 +26,13 @@ use super::theme::*;
 const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// The height of a step's row, where the gutter's arcs meet it.
 const ROW_HEIGHT: f32 = 36.0;
+/// The outline of the current step's card: the accent, dimmed toward the background.
+const CURRENT_BORDER: u32 = 0x355a8c;
 /// The space between the gutter's lanes, and the widest the gutter grows.
 const LANE_GAP: f32 = 10.0;
 const GUTTER_MAX: f32 = 90.0;
+/// The column at the gutter's left edge where the marker points at the current step.
+const MARKER_WIDTH: f32 = 12.0;
 
 /// What Claude is asked when the user continues the plan from the app.
 pub const CONTINUE_PROMPT: &str = "Continue the active plan from its current step.";
@@ -279,7 +284,8 @@ impl PlanView {
                     .flex_none()
                     .w(px(26.0))
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(if current { ACCENT } else { MUTED }))
+                    .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(step.id.to_string()),
             )
             .child(
@@ -294,13 +300,22 @@ impl PlanView {
                     .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(step.title.clone()),
             )
+            .when(current, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(SIZE_XS))
+                        .text_color(rgb(ACCENT))
+                        .child("current"),
+                )
+            })
             .child(pill(label, chip(tone)));
         let mut card = div()
             .flex()
             .flex_col()
             .rounded(px(8.0))
             .when(current, |d| {
-                d.bg(rgb(CARD)).border_1().border_color(rgb(BORDER))
+                d.bg(rgb(CARD)).border_1().border_color(rgb(CURRENT_BORDER))
             })
             .child(row);
         if open {
@@ -317,12 +332,17 @@ impl PlanView {
             .pl(px(58.0))
             .pr(px(16.0))
             .pb(px(12.0));
-        if let StepStatus::Blocked { on, .. } = &step.status {
-            detail = detail.child(
-                div()
-                    .text_color(rgb(WAIT))
-                    .child(format!("Blocked on {}", on.describe())),
-            );
+        if let StepStatus::Blocked { on, since } = &step.status {
+            let when = since
+                .map(|t| format!(", since {}", super::text::ago(t, Utc::now())))
+                .unwrap_or_default();
+            detail = detail.child(div().text_color(rgb(WAIT)).child(match on {
+                Condition::Manual { .. } => format!("Blocked on {}{when}.", on.describe()),
+                _ => format!(
+                    "Blocked on {}{when}. ctx unblocks it when that happens.",
+                    on.describe()
+                ),
+            }));
         }
         if !step.needs.is_empty() {
             let waiting = plan.waiting_on(step);
@@ -573,7 +593,7 @@ impl Render for PlanView {
                     list = list.child(self.step(&plan, step, cx));
                 }
                 let graph = Graph::of(&plan);
-                let steps = if graph.lanes.is_empty() {
+                let steps = if graph.lanes.is_empty() && graph.current.is_none() {
                     list
                 } else {
                     let rows: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::default();
@@ -651,11 +671,12 @@ impl Lane {
 
 /// The arcs of a plan's step list, one lane per needed step. A need that another need already
 /// implies gets no arc. Lanes whose rows do not overlap share a column, so the gutter stays
-/// narrow.
+/// narrow. A marker left of the lanes points at the current step's row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Graph {
     lanes: Vec<Lane>,
     columns: usize,
+    current: Option<usize>,
 }
 
 impl Graph {
@@ -703,6 +724,7 @@ impl Graph {
         Graph {
             lanes,
             columns: ends.len(),
+            current: plan.current().and_then(|s| row(&s.id)),
         }
     }
 
@@ -711,7 +733,17 @@ impl Graph {
     }
 
     fn width(&self) -> f32 {
-        self.columns as f32 * self.gap() + LANE_GAP
+        let lanes = if self.lanes.is_empty() {
+            0.0
+        } else {
+            self.columns as f32 * self.gap() + LANE_GAP
+        };
+        let marker = if self.current.is_some() {
+            MARKER_WIDTH
+        } else {
+            0.0
+        };
+        lanes + marker
     }
 
     /// Draws the lanes beside rows whose bounds the step list reported; nothing before it has.
@@ -719,6 +751,17 @@ impl Graph {
         let right = bounds.right() - px(2.0);
         let gap = self.gap();
         let y = |row: usize| rows.get(row).map(|b| b.top() + px(ROW_HEIGHT / 2.0));
+        if let Some(at) = self.current.and_then(y) {
+            let tip = bounds.left() + px(MARKER_WIDTH - 2.0);
+            let mut marker = PathBuilder::fill();
+            marker.move_to(point(tip, at));
+            marker.line_to(point(tip - px(7.0), at - px(5.0)));
+            marker.line_to(point(tip - px(7.0), at + px(5.0)));
+            marker.close();
+            if let Ok(path) = marker.build() {
+                window.paint_path(path, rgb(ACCENT));
+            }
+        }
         let colour = |edge: Edge| match edge {
             Edge::Spent => FAINT,
             Edge::Pending => MUTED,
@@ -838,6 +881,16 @@ mod tests {
         assert_eq!(graph.columns, 1, "{graph:?}");
         let graph = Graph::of(&plan(&[("s3", &["s1"]), ("s4", &["s3"])], &[]));
         assert_eq!(graph.columns, 2, "lanes meeting at s3's row: {graph:?}");
+    }
+
+    #[test]
+    fn the_marker_points_at_the_current_step_and_leaves_a_finished_plan() {
+        assert_eq!(Graph::of(&plan(&[], &[])).current, Some(0));
+        let graph = Graph::of(&plan(&[("s2", &["s3"])], &["s1"]));
+        assert_eq!(graph.current, Some(2), "s2 waits on s3, so s3 is current");
+        let finished = Graph::of(&plan(&[], &["s1", "s2", "s3", "s4", "s5"]));
+        assert_eq!(finished.current, None);
+        assert_eq!(finished.width(), 0.0);
     }
 
     #[test]

@@ -419,8 +419,16 @@ fn cmd_list() -> Result<i32> {
                     None => line.push_str(&format!(" · waiting: {}", w.condition.describe())),
                 }
             }
-            if !p.next.is_empty() {
-                line.push_str(&format!(" · next: {}", p.next));
+            let waiting_on = p.wait.as_ref().filter(|w| w.is_waiting());
+            match ctx_core::planning::active(&p.slug) {
+                Some(plan) => {
+                    let plan_line = waiting_on
+                        .and_then(|w| ctx_core::planning::waiting_line(&plan, &w.condition))
+                        .unwrap_or_else(|| ctx_core::planning::status_line(&plan));
+                    line.push_str(&format!(" · {plan_line}"));
+                }
+                None if !p.next.is_empty() => line.push_str(&format!(" · next: {}", p.next)),
+                None => {}
             }
             println!("{line}");
         }

@@ -381,6 +381,18 @@ pub fn doing_and_next(project: &Project) -> (String, String) {
     }
 }
 
+/// Whether `text` starts with the ID of the plan's step in progress or of a step ready to do
+/// next, as Claude is asked to write a next step that is a step of the plan.
+pub fn names_open_step(plan: &Plan, text: &str) -> bool {
+    let Some(first) = text.split(|c: char| !c.is_ascii_alphanumeric()).next() else {
+        return false;
+    };
+    plan.steps
+        .iter()
+        .filter(|s| s.status == StepStatus::Doing || plan.is_ready(s))
+        .any(|s| s.id.as_str().eq_ignore_ascii_case(first))
+}
+
 /// Says that the Left off note is out of date when the plan's current step is no longer the one
 /// it was written at: `written at s3; the plan is now at s5`.
 pub fn left_off_stale(left: &store::LeftOff, plan: &Plan) -> Option<String> {
@@ -401,7 +413,8 @@ pub fn left_off_stale(left: &store::LeftOff, plan: &Plan) -> Option<String> {
     }
 }
 
-fn plan_doing_and_next(plan: &Plan) -> (String, String) {
+/// The plan's step in progress and its next step, each as `Title (step s4 of plan P)`.
+pub fn plan_doing_and_next(plan: &Plan) -> (String, String) {
     let line = |s: &Step| format!("{} (step {} of plan {})", s.title, s.id, plan.title);
     let current = plan.current();
     let doing = current
@@ -950,6 +963,17 @@ mod tests {
             (String::new(), String::new()),
             "closing the plan clears the older written next step"
         );
+    }
+
+    #[test]
+    fn a_next_step_that_starts_with_a_ready_step_id_names_it() {
+        let mut plan = two_steps();
+        assert!(names_open_step(&plan, "s2: wire the commands"));
+        assert!(names_open_step(&plan, "S1 Model the plan"));
+        assert!(!names_open_step(&plan, "s12 is not a step"));
+        assert!(!names_open_step(&plan, "Ask Ana about s1"));
+        plan.done(&plan.find_step("s1").unwrap(), "").unwrap();
+        assert!(!names_open_step(&plan, "s1 again"));
     }
 
     #[test]
