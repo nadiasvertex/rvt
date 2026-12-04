@@ -80,6 +80,7 @@ mod tests {
             doing: "Reworking the tokenizer".into(),
             next: String::new(),
             handoff: None,
+            left_off: None,
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),

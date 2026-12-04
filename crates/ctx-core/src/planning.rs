@@ -277,6 +277,7 @@ fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Resu
             Change::Finished | Change::Abandoned => {
                 if active_slug(project).is_none_or(|s| s == plan.slug) {
                     set_active(project, None)?;
+                    clear_written_handoff(project)?;
                 }
                 let (finished, total) = plan.progress();
                 store::append_journal(
@@ -290,6 +291,39 @@ fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Resu
     }
     store::commit(&format!("Change plan {} in {project}", plan.slug));
     crate::ops::reindex_project(project);
+    Ok(())
+}
+
+/// Clears the Doing and Next the user wrote, which are older than the plan that just closed, so
+/// the project asks for a next step. The journal keeps the text.
+fn clear_written_handoff(project: &str) -> Result<()> {
+    let p = store::load(project)?;
+    let (doing, next) = (p.written_doing(), p.written_next());
+    if doing.trim().is_empty() && next.trim().is_empty() && p.left_off.is_none() {
+        return Ok(());
+    }
+    let shown = store::Handoff {
+        time: Utc::now(),
+        doing,
+        next,
+        waiting: String::new(),
+        left_off: p.left_off.map(|l| l.text).unwrap_or_default(),
+    };
+    store::append_journal(
+        project,
+        "handoff cleared: the plan is closed",
+        &store::handoff_body(&shown),
+    )?;
+    store::update(project, |p| {
+        p.doing.clear();
+        p.next.clear();
+        p.left_off = None;
+        if let Some(h) = p.handoff.as_mut() {
+            h.doing.clear();
+            h.next.clear();
+            h.left_off.clear();
+        }
+    })?;
     Ok(())
 }
 
@@ -338,29 +372,33 @@ pub fn close_with_project(project: &Project) -> Result<()> {
     Ok(())
 }
 
-/// What the user is doing and the next step: what they wrote, or else the active plan's current
-/// and next steps.
+/// What the user is doing and the next step: the active plan's step in progress and next step,
+/// or what the user wrote when no plan is active.
 pub fn doing_and_next(project: &Project) -> (String, String) {
-    let (doing, next) = (project.written_doing(), project.written_next());
-    if !doing.trim().is_empty() && !next.trim().is_empty() {
-        return (doing, next);
+    match active(&project.slug) {
+        Some(plan) => plan_doing_and_next(&plan),
+        None => (project.written_doing(), project.written_next()),
     }
-    let Some(plan) = active(&project.slug) else {
-        return (doing, next);
-    };
-    let (plan_doing, plan_next) = plan_doing_and_next(&plan);
-    (
-        if doing.trim().is_empty() {
-            plan_doing
-        } else {
-            doing
-        },
-        if next.trim().is_empty() {
-            plan_next
-        } else {
-            next
-        },
-    )
+}
+
+/// Says that the Left off note is out of date when the plan's current step is no longer the one
+/// it was written at: `written at s3; the plan is now at s5`.
+pub fn left_off_stale(left: &store::LeftOff, plan: &Plan) -> Option<String> {
+    if left.plan.as_deref() != Some(plan.slug.as_str()) {
+        return Some(match &left.plan {
+            Some(_) => format!("written for another plan than {}", plan.title),
+            None => "written before the plan".to_string(),
+        });
+    }
+    let written = left.step.as_ref()?;
+    match plan.current() {
+        Some(now) if &now.id == written => None,
+        Some(now) => Some(format!(
+            "written at {written}; the plan is now at {}",
+            now.id
+        )),
+        None => Some(format!("written at {written}; the plan is finished")),
+    }
 }
 
 fn plan_doing_and_next(plan: &Plan) -> (String, String) {
@@ -853,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn the_handoff_falls_back_to_the_plan() {
+    fn the_plan_gives_doing_and_next_over_what_the_user_wrote() {
         let _home = TempHome::new("planning-handoff");
         let project = store::create("Work", None).unwrap();
         assert_eq!(doing_and_next(&project), (String::new(), String::new()));
@@ -870,7 +908,40 @@ mod tests {
         assert_eq!(doing, "Model (step s1 of plan Ship plans)");
         assert_eq!(next, "Commands (step s2 of plan Ship plans)");
         let written = store::update("work", |p| p.next = "Ask Ana".into()).unwrap();
-        assert_eq!(doing_and_next(&written).1, "Ask Ana");
+        assert_eq!(
+            doing_and_next(&written).1,
+            "Commands (step s2 of plan Ship plans)"
+        );
+        change("work", &plan.slug, &user(), |p| {
+            let mut changes = p.done(&p.find_step("s1")?, "")?;
+            changes.extend(p.done(&p.find_step("s2")?, "")?);
+            Ok(((), changes))
+        })
+        .unwrap();
+        let closed = store::load("work").unwrap();
+        assert_eq!(
+            doing_and_next(&closed),
+            (String::new(), String::new()),
+            "closing the plan clears the older written next step"
+        );
+    }
+
+    #[test]
+    fn a_left_off_note_is_stale_once_the_current_step_moves_on() {
+        let mut plan = two_steps();
+        plan.slug = "ship-plans".into();
+        let left = store::LeftOff {
+            time: Utc::now(),
+            text: "half way".into(),
+            plan: Some("ship-plans".into()),
+            step: Some(plan.find_step("s1").unwrap()),
+        };
+        assert_eq!(left_off_stale(&left, &plan), None);
+        plan.done(&plan.find_step("s1").unwrap(), "").unwrap();
+        assert_eq!(
+            left_off_stale(&left, &plan).as_deref(),
+            Some("written at s1; the plan is now at s2")
+        );
     }
 
     #[test]

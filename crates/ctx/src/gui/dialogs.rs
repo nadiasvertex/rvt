@@ -1167,6 +1167,7 @@ impl FreezeDialog {
             doing: self.doing.read(cx).value().trim().to_string(),
             next: self.next.read(cx).value().trim().to_string(),
             waiting,
+            left_off: String::new(),
         };
         self.busy = true;
         self.error = None;
@@ -1413,6 +1414,7 @@ mod tests {
             doing: String::new(),
             next: String::new(),
             handoff: None,
+            left_off: None,
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
@@ -1452,6 +1454,7 @@ mod tests {
             doing: String::new(),
             next: String::new(),
             handoff: None,
+            left_off: None,
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),

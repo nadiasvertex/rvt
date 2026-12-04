@@ -170,20 +170,51 @@ pub fn freeze(
     let mark = store::mark_now(&project, &cache.items);
     store::save_mark(slug, MarkKind::Snapshot, &mark)?;
     store::save_mark(slug, MarkKind::Visit, &mark)?;
-    let keep = project
-        .wait
-        .clone()
-        .filter(|w| condition.as_ref() == Some(&w.condition) && w.is_waiting());
-    let wait = keep.or_else(|| condition.map(Wait::new));
-    let body = freeze_body(&handoff, wait.as_ref().map(|w| &w.condition));
+    let plan = crate::planning::active(slug);
+    let body = freeze_body(&handoff, condition.as_ref());
     store::append_journal(slug, "frozen", &body)?;
-    let project = store::update(slug, |p| {
+    let left_off = left_off(&handoff.left_off, plan.as_ref());
+    if let (Some(plan), Some(left)) = (&plan, &left_off)
+        && let Some(step) = &left.step
+    {
+        let stamp = Stamp {
+            time: Utc::now(),
+            author: crate::plan::Author::User,
+        };
+        let text = format!("Left off: {}", left.text);
+        crate::planning::change(slug, &plan.slug, &stamp, |p| {
+            Ok(((), p.note(step, &text, &stamp)?))
+        })?;
+    }
+    let wait = match &plan {
+        Some(_) => project.wait.clone(),
+        None => {
+            let keep = project
+                .wait
+                .clone()
+                .filter(|w| condition.as_ref() == Some(&w.condition) && w.is_waiting());
+            keep.or_else(|| condition.clone().map(Wait::new))
+        }
+    };
+    store::update(slug, |p| {
         p.state = State::Frozen;
-        p.doing = handoff.doing.clone();
-        p.next = handoff.next.clone();
+        if plan.is_none() {
+            p.doing = handoff.doing.clone();
+            p.next = handoff.next.clone();
+        }
+        p.left_off = left_off.clone();
         p.handoff = Some(handoff);
         p.wait = wait;
     })?;
+    if let Some(plan) = &plan {
+        let carried = plan
+            .blocked()
+            .any(|(_, on, _)| Some(on) == condition.as_ref());
+        if !carried && (condition.is_some() || project.waiting()) {
+            wait_on(terminals, slug, condition)?;
+        }
+    }
+    let project = store::load(slug)?;
     store::commit(&format!("Freeze {slug}"));
     let _ = search::index_project(&project, &cache.items);
     if cfg.claude.summarize_on_freeze {
@@ -639,6 +670,32 @@ pub fn dismiss(slug: &str, key: &str) -> Result<()> {
 
 /// Rewrites what the user is doing and the next step. The last handoff takes the same text, so
 /// a field cleared here stays clear rather than showing the handoff's text again.
+/// The Left off note for `text`, naming the active plan's current step. Empty text is none.
+fn left_off(text: &str, plan: Option<&Plan>) -> Option<store::LeftOff> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| store::LeftOff {
+        time: Utc::now(),
+        text: text.to_string(),
+        plan: plan.map(|p| p.slug.clone()),
+        step: plan.and_then(Plan::current).map(|s| s.id.clone()),
+    })
+}
+
+/// Rewrites where the user left off. Empty text removes the note.
+pub fn set_left_off(slug: &str, text: &str) -> Result<()> {
+    let plan = crate::planning::active(slug);
+    let note = left_off(text, plan.as_ref());
+    store::update(slug, |p| {
+        if let Some(h) = p.handoff.as_mut() {
+            h.left_off = text.trim().to_string();
+        }
+        p.left_off = note;
+    })?;
+    store::commit(&format!("Edit where {slug} left off"));
+    reindex_project(slug);
+    Ok(())
+}
+
 pub fn set_handoff(slug: &str, doing: &str, next: &str) -> Result<()> {
     let (doing, next) = (doing.trim().to_string(), next.trim().to_string());
     store::update(slug, |p| {
@@ -1192,12 +1249,47 @@ mod tests {
     }
 
     #[test]
+    fn freezing_with_a_plan_notes_where_the_user_left_off_on_the_current_step() {
+        let _home = TempHome::new("ops-freeze-left-off");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let handoff = Handoff {
+            time: Utc::now(),
+            doing: String::new(),
+            next: String::new(),
+            waiting: String::new(),
+            left_off: "tests red, uncommitted".into(),
+        };
+        let cfg = crate::config::parse("[claude]\nsummarize_on_freeze = false\n").unwrap();
+        freeze(
+            &cfg,
+            &terminals,
+            "work",
+            handoff,
+            Some(manual("jdoe")),
+            false,
+        )
+        .unwrap();
+        let project = store::load("work").unwrap();
+        let left = project.left_off.unwrap();
+        assert_eq!(left.step.unwrap().as_str(), "s1");
+        let plan = crate::plan::storage::load("work", &plan.slug).unwrap();
+        assert_eq!(
+            plan.steps[0].notes[0].text,
+            "Left off: tests red, uncommitted"
+        );
+        assert!(matches!(plan.steps[0].status, StepStatus::Blocked { .. }));
+    }
+
+    #[test]
     fn a_freeze_entry_names_one_wait() {
         let handoff = Handoff {
             time: Utc::now(),
             doing: "a meeting".into(),
             next: String::new(),
             waiting: "jdoe to approve".into(),
+            left_off: String::new(),
         };
         assert_eq!(
             freeze_body(&handoff, None),
@@ -1258,6 +1350,7 @@ mod tests {
             doing: String::new(),
             next: String::new(),
             handoff: None,
+            left_off: None,
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
@@ -1470,6 +1563,7 @@ mod tests {
                 doing: "table tests".into(),
                 next: "write the round-trip test".into(),
                 waiting: String::new(),
+                left_off: String::new(),
             });
         })
         .unwrap();

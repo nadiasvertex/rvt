@@ -9,6 +9,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::item::{ItemRef, ItemState};
+use crate::plan::StepId;
 use crate::wait::{Event, Wait};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +39,21 @@ pub struct Handoff {
     pub next: String,
     #[serde(default)]
     pub waiting: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub left_off: String,
+}
+
+/// What the user wrote about where they left off: what the plan does not record, such as work
+/// half done or a thread to pick up. It names the step of the plan that was current then, so it
+/// can be shown as out of date once the plan moves on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeftOff {
+    pub time: DateTime<Utc>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +178,9 @@ pub struct Project {
     pub next: String,
     #[serde(default)]
     pub handoff: Option<Handoff>,
+    /// Where the user left off, beside what the active plan records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_off: Option<LeftOff>,
     #[serde(default)]
     pub wait: Option<Wait>,
     #[serde(default)]
@@ -378,6 +397,7 @@ pub fn create(name: &str, dir: Option<PathBuf>) -> Result<Project> {
         doing: String::new(),
         next: String::new(),
         handoff: None,
+        left_off: None,
         wait: None,
         claude_sessions: Vec::new(),
         dismissed: Vec::new(),
@@ -462,6 +482,7 @@ pub fn handoff_body(h: &Handoff) -> String {
     for (label, text) in [
         ("Doing", &h.doing),
         ("Next", &h.next),
+        ("Left off", &h.left_off),
         ("Waiting on", &h.waiting),
     ] {
         if !text.trim().is_empty() {
@@ -836,6 +857,7 @@ mod tests {
             doing: "table tests".into(),
             next: "write round-trip test".into(),
             waiting: String::new(),
+            left_off: String::new(),
         });
         project.layout = vec![Window {
             name: "edit".into(),
@@ -873,6 +895,7 @@ mod tests {
             doing: String::new(),
             next: String::new(),
             handoff: None,
+            left_off: None,
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
