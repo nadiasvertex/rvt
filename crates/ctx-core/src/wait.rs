@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::item::{Ci, ItemState};
+use crate::plan::StepId;
 
 /// Something a project waits on. Every kind except `Manual` can clear itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +141,9 @@ pub struct Wait {
     pub condition: Condition,
     #[serde(default)]
     pub cleared: Option<Cleared>,
+    /// The step of the active plan whose block this wait shows, when the plan set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepId>,
 }
 
 impl Wait {
@@ -148,6 +152,17 @@ impl Wait {
             set: Utc::now(),
             condition,
             cleared: None,
+            step: None,
+        }
+    }
+
+    /// The wait on a step blocked on `condition` since `since`, so `check` can watch it.
+    pub fn on_step(step: StepId, condition: Condition, since: Option<DateTime<Utc>>) -> Self {
+        Wait {
+            set: since.unwrap_or(DateTime::UNIX_EPOCH),
+            condition,
+            cleared: None,
+            step: Some(step),
         }
     }
 
@@ -414,6 +429,7 @@ mod tests {
             set,
             condition,
             cleared: None,
+            step: None,
         }
     }
 

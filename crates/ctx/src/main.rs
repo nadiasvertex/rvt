@@ -369,8 +369,10 @@ fn open_tty() -> Result<Tty> {
 fn cmd_wait(mut args: Vec<String>) -> Result<i32> {
     let slug = flag_project(&mut args)?;
     if take_flag(&mut args, "--clear") {
-        ops::set_wait(&Cli, &slug, None)?;
-        println!("{slug} no longer waits");
+        match ops::wait_on(&Cli, &slug, None)? {
+            Some(step) => println!("{slug} no longer waits; step {step} is unblocked"),
+            None => println!("{slug} no longer waits"),
+        }
         return Ok(0);
     }
     // A mistyped option would otherwise become a free-text wait.
@@ -386,8 +388,12 @@ fn cmd_wait(mut args: Vec<String>) -> Result<i32> {
             .filter(|_| !take_flag(&mut args, "--any"));
     }
     let described = condition.describe();
-    ops::set_wait(&Cli, &slug, Some(condition))?;
-    println!("{slug} waits on {described}");
+    match ops::wait_on(&Cli, &slug, Some(condition))? {
+        Some(step) => println!(
+            "step {step} of {slug}'s plan waits on {described}; ctx unblocks it when it is met"
+        ),
+        None => println!("{slug} waits on {described}"),
+    }
     Ok(0)
 }
 

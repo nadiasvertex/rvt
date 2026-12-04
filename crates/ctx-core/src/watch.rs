@@ -115,7 +115,9 @@ fn refresh_round(cfg: &Config, round: u32, quiet: &mut HashMap<String, u32>) {
 
 fn check_all(terminals: &dyn Terminals) {
     for project in store::list() {
-        if project.state != State::Done && project.waiting() {
+        let watched = project.waiting()
+            || crate::planning::active(&project.slug).is_some_and(|p| p.blocked().next().is_some());
+        if project.state != State::Done && watched {
             ops::evaluate(terminals, &project.slug);
         }
     }

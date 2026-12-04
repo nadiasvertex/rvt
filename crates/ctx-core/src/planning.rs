@@ -14,7 +14,7 @@ use crate::plan::markdown;
 use crate::plan::storage::{self, plans_dir};
 use crate::plan::{Author, Change, Plan, PlanStatus, Stamp, Step, StepId, StepStatus};
 use crate::store::{self, Project};
-use crate::wait::Condition;
+use crate::wait::{Condition, Wait};
 
 /// Lines of the goal and of a step's body that `show` prints before cutting them short.
 const GOAL_LINES: usize = 6;
@@ -118,6 +118,7 @@ pub fn create(project: &str, plan: Plan, stamp: &Stamp) -> Result<Plan> {
     if plan.status == PlanStatus::Active {
         set_active(project, Some(&plan.slug))?;
     }
+    sync_wait(project)?;
     store::append_journal(
         project,
         &format!("plan {} added", plan.title),
@@ -137,44 +138,107 @@ pub fn change<T>(
     apply: impl FnOnce(&mut Plan) -> Result<(T, Vec<Change>)>,
 ) -> Result<(Plan, T)> {
     let mut changes = Vec::new();
-    let mut released = Vec::new();
     let (plan, value) = storage::update(project, plan, stamp, |p| {
-        let blocked: Vec<(StepId, String)> = p
-            .steps
-            .iter()
-            .filter_map(|s| match &s.status {
-                StepStatus::Blocked { on, .. } => Some((s.id.clone(), on.describe())),
-                _ => None,
-            })
-            .collect();
         let (value, made) = apply(p)?;
-        released = blocked
-            .into_iter()
-            .filter(|(id, _)| p.step(id).is_some_and(|s| s.status.is_finished()))
-            .map(|(_, said)| said)
-            .collect();
         changes = made.clone();
         Ok((value, made))
     })?;
     record(project, &plan, stamp, &changes)?;
-    release_wait(project, &released)?;
+    sync_wait(project)?;
     Ok((plan, value))
 }
 
-/// Removes the project's wait when it is the condition of a blocked step that was just finished
-/// or skipped, since nothing waits on it any more.
-fn release_wait(project: &str, released: &[String]) -> Result<()> {
-    let waits_on_step = store::load(project)?
+/// Makes the project's wait follow its active plan. When no step is ready, the project waits on
+/// the condition of the step the plan is stalled on; once a step is ready, a wait the plan set
+/// goes, while a cleared one stays to say why the project is ready. A wait set before the plan
+/// kept waits on its steps moves onto the current step first, so it is still watched.
+pub fn sync_wait(project: &str) -> Result<()> {
+    let Some(slug) = active_slug(project) else {
+        return drop_plan_wait(project);
+    };
+    let waiting = store::load(project)?.wait.filter(Wait::is_waiting);
+    if let Some(wait) = &waiting {
+        adopt_wait(project, &slug, wait)?;
+    }
+    let plan = storage::load(project, &slug)?;
+    let wanted = plan.stalled_on().and_then(|step| match &step.status {
+        StepStatus::Blocked { on, since } => {
+            Some(Wait::on_step(step.id.clone(), on.clone(), *since))
+        }
+        _ => None,
+    });
+    let same = |a: &Wait, b: &Wait| a.step == b.step && a.condition == b.condition;
+    let (heading, wait) = match (&waiting, wanted) {
+        (Some(now), Some(wanted)) if same(now, &wanted) => return Ok(()),
+        (_, Some(wanted)) => (
+            format!(
+                "waiting on {}, which step {} waits on",
+                wanted.condition.describe(),
+                wanted.step.as_ref().map(StepId::as_str).unwrap_or_default()
+            ),
+            Some(Wait {
+                set: Utc::now(),
+                ..wanted
+            }),
+        ),
+        (Some(_), None) => ("wait removed: a step is ready".to_string(), None),
+        (None, None) => return Ok(()),
+    };
+    store::append_journal(project, &heading, "")?;
+    store::update(project, |p| p.wait = wait)?;
+    store::commit(&format!("Wait in {project}"));
+    Ok(())
+}
+
+/// Removes a wait the active plan set once no plan is active.
+fn drop_plan_wait(project: &str) -> Result<()> {
+    let ours = store::load(project)?
         .wait
-        .as_ref()
-        .filter(|w| w.is_waiting())
-        .is_some_and(|w| released.contains(&w.condition.describe()));
-    if waits_on_step {
-        store::append_journal(project, "wait removed", "")?;
+        .is_some_and(|w| w.is_waiting() && w.step.is_some());
+    if ours {
+        store::append_journal(project, "wait removed: the plan is closed", "")?;
         store::update(project, |p| p.wait = None)?;
         store::commit(&format!("Wait in {project}"));
     }
     Ok(())
+}
+
+/// Puts a wait no blocked step carries onto the current step, and gives a blocked step with the
+/// same condition but no time the wait's.
+fn adopt_wait(project: &str, slug: &str, wait: &Wait) -> Result<()> {
+    let plan = storage::load(project, slug)?;
+    let carried = plan.blocked().find(|(_, on, _)| **on == wait.condition);
+    let stamp = Stamp {
+        time: Utc::now(),
+        author: Author::Ctx,
+    };
+    let target = match carried {
+        Some((_, _, Some(_))) => return Ok(()),
+        Some((step, _, None)) => step.id.clone(),
+        None if wait.step.is_some() => return Ok(()),
+        None => match plan.current() {
+            Some(step) => step.id.clone(),
+            None => return Ok(()),
+        },
+    };
+    let condition = wait.condition.clone();
+    let set = wait.set;
+    let (plan, changes) = storage::update(project, slug, &stamp, |p| {
+        let changes = match p.step(&target).map(|s| &s.status) {
+            Some(StepStatus::Blocked { .. }) => vec![Change::StepBlocked {
+                step: target.clone(),
+                on: condition.clone(),
+            }],
+            _ => p.block(&target, condition.clone())?,
+        };
+        if let Some(step) = p.steps.iter_mut().find(|s| s.id == target)
+            && let StepStatus::Blocked { since, .. } = &mut step.status
+        {
+            *since = Some(set);
+        }
+        Ok((changes.clone(), changes))
+    })?;
+    record(project, &plan, &stamp, &changes)
 }
 
 fn record(project: &str, plan: &Plan, stamp: &Stamp, changes: &[Change]) -> Result<()> {
@@ -531,42 +595,6 @@ pub fn take_answers(project: &str, stamp: &Stamp) -> Result<Option<String>> {
         );
     }
     Ok(Some(out))
-}
-
-/// Unblocks the steps of the project's active plan that wait on `condition`, now that it is met,
-/// and returns them as `s4 Title`. Conditions are compared by what they say, since the project's
-/// copy also holds the state of the item when the wait was set.
-pub fn unblock_met(project: &str, condition: &Condition) -> Vec<String> {
-    let Some(slug) = active_slug(project) else {
-        return Vec::new();
-    };
-    let said = condition.describe();
-    let stamp = Stamp {
-        time: Utc::now(),
-        author: Author::Ctx,
-    };
-    change(project, &slug, &stamp, |p| {
-        let waiting: Vec<StepId> = p
-            .steps
-            .iter()
-            .filter(
-                |s| matches!(&s.status, StepStatus::Blocked { on, .. } if on.describe() == said),
-            )
-            .map(|s| s.id.clone())
-            .collect();
-        let mut changes = Vec::new();
-        for id in &waiting {
-            changes.extend(p.unblock(id)?);
-        }
-        let named = waiting
-            .iter()
-            .filter_map(|id| p.step(id))
-            .map(|s| format!("{} {}", s.id, s.title))
-            .collect();
-        Ok((named, changes))
-    })
-    .map(|(_, named)| named)
-    .unwrap_or_default()
 }
 
 /// What happened to the project's plans after `since` that the user did not do, for "since you
