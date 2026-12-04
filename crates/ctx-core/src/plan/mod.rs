@@ -159,6 +159,9 @@ pub struct Step {
     pub items: Vec<ItemRef>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// Steps that must be finished before this one starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<StepId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +313,10 @@ pub enum Change {
         step: StepId,
         item: ItemRef,
     },
+    StepNeeds {
+        step: StepId,
+        needs: Vec<StepId>,
+    },
     Decided {
         text: String,
     },
@@ -431,20 +438,43 @@ impl Plan {
         }
     }
 
-    /// The step being worked on: the first one in progress, else the first one not finished.
+    /// The step being worked on: the first one in progress, else the first unfinished one whose
+    /// needs are finished, else the first one not finished.
     pub fn current(&self) -> Option<&Step> {
         self.steps
             .iter()
             .find(|s| s.status == StepStatus::Doing)
+            .or_else(|| {
+                self.steps
+                    .iter()
+                    .find(|s| !s.status.is_finished() && self.waiting_on(s).is_empty())
+            })
             .or_else(|| self.steps.iter().find(|s| !s.status.is_finished()))
     }
 
-    /// Unfinished steps after the current one, in order.
+    /// Unfinished steps after the current one: those whose needs are finished first, then the
+    /// ones still waiting, each in plan order.
     pub fn upcoming(&self) -> impl Iterator<Item = &Step> {
         let current = self.current().map(|s| s.id.clone());
-        self.steps
+        let (ready, waiting): (Vec<&Step>, Vec<&Step>) = self
+            .steps
             .iter()
-            .filter(move |s| !s.status.is_finished() && Some(&s.id) != current.as_ref())
+            .filter(|s| !s.status.is_finished() && Some(&s.id) != current.as_ref())
+            .partition(|s| self.waiting_on(s).is_empty());
+        ready.into_iter().chain(waiting)
+    }
+
+    /// The step's needs that are not finished yet. A skipped step counts as finished.
+    pub fn waiting_on<'a>(&self, step: &'a Step) -> Vec<&'a StepId> {
+        step.needs
+            .iter()
+            .filter(|need| self.step(need).is_some_and(|s| !s.status.is_finished()))
+            .collect()
+    }
+
+    /// Steps that need the given one, in plan order.
+    pub fn needed_by(&self, id: &StepId) -> impl Iterator<Item = &Step> {
+        self.steps.iter().filter(move |s| s.needs.contains(id))
     }
 
     /// Finished steps and all steps.
@@ -609,6 +639,7 @@ impl Plan {
                 checks,
                 items: Vec::new(),
                 notes: Vec::new(),
+                needs: Vec::new(),
             },
         );
         if self.status == PlanStatus::Done {
@@ -685,6 +716,71 @@ impl Plan {
         };
         self.steps.insert(index, step);
         Ok(vec![Change::StepMoved { step: id.clone() }])
+    }
+
+    /// Replaces the steps a step needs. A missing step, the step itself and a need that would
+    /// make a cycle are refused.
+    pub fn set_needs(&mut self, id: &StepId, needs: Vec<StepId>) -> Result<Vec<Change>> {
+        self.ensure_open()?;
+        if self.step(id).is_none() {
+            bail!("plan {} has no step {id}", self.title);
+        }
+        let mut unique: Vec<StepId> = Vec::new();
+        for need in needs {
+            if &need == id {
+                bail!("step {id} cannot need itself");
+            }
+            if self.step(&need).is_none() {
+                bail!("plan {} has no step {need}", self.title);
+            }
+            if self.reaches(&need, id) {
+                bail!("step {need} already needs {id}, so {id} cannot need {need}");
+            }
+            if !unique.contains(&need) {
+                unique.push(need);
+            }
+        }
+        let step = self.step_mut(id)?;
+        if step.needs == unique {
+            return Ok(Vec::new());
+        }
+        step.needs = unique.clone();
+        Ok(vec![Change::StepNeeds {
+            step: id.clone(),
+            needs: unique,
+        }])
+    }
+
+    /// Adds a need read from a plan's text, leaving out one that is missing, the step itself or
+    /// would make a cycle.
+    pub(crate) fn add_need(&mut self, id: &StepId, need: StepId) {
+        if &need == id || self.step(&need).is_none() || self.reaches(&need, id) {
+            return;
+        }
+        if let Ok(step) = self.step_mut(id)
+            && !step.needs.contains(&need)
+        {
+            step.needs.push(need);
+        }
+    }
+
+    /// Whether `from` needs `to`, directly or through other steps.
+    fn reaches(&self, from: &StepId, to: &StepId) -> bool {
+        let mut seen: Vec<&StepId> = Vec::new();
+        let mut pending = vec![from];
+        while let Some(at) = pending.pop() {
+            if at == to {
+                return true;
+            }
+            if seen.contains(&at) {
+                continue;
+            }
+            seen.push(at);
+            if let Some(step) = self.step(at) {
+                pending.extend(step.needs.iter());
+            }
+        }
+        false
     }
 
     pub fn link(&mut self, id: &StepId, item: ItemRef) -> Result<Vec<Change>> {
@@ -790,7 +886,12 @@ impl Plan {
         self.ensure_open()?;
         let mut old: Vec<Step> = std::mem::take(&mut self.steps);
         let mut steps = Vec::with_capacity(newer.steps.len());
+        let text_has_needs = newer.steps.iter().any(|s| !s.needs.is_empty());
+        let mut text_needs: Vec<(StepId, Vec<StepId>)> = Vec::new();
+        let mut renamed: Vec<(StepId, StepId)> = Vec::new();
         for incoming in newer.steps {
+            let incoming_id = incoming.id.clone();
+            let incoming_needs = incoming.needs.clone();
             let key = incoming.title.trim().to_lowercase();
             let matched = old
                 .iter()
@@ -816,11 +917,39 @@ impl Plan {
                 }
                 None => Step {
                     id: self.new_step_id(),
+                    needs: Vec::new(),
                     ..incoming
                 },
             });
+            let id = steps
+                .last()
+                .map(|s| s.id.clone())
+                .unwrap_or(incoming_id.clone());
+            renamed.push((incoming_id, id.clone()));
+            text_needs.push((id, incoming_needs));
         }
         self.steps = steps;
+        if text_has_needs {
+            for step in &mut self.steps {
+                step.needs.clear();
+            }
+            for (id, needs) in text_needs {
+                let mapped = needs.iter().filter_map(|need| {
+                    renamed
+                        .iter()
+                        .find(|(from, _)| from == need)
+                        .map(|(_, to)| to.clone())
+                });
+                for need in mapped.collect::<Vec<_>>() {
+                    self.add_need(&id, need);
+                }
+            }
+        } else {
+            let ids: Vec<StepId> = self.steps.iter().map(|s| s.id.clone()).collect();
+            for step in &mut self.steps {
+                step.needs.retain(|need| ids.contains(need));
+            }
+        }
         self.title = newer.title;
         self.goal = newer.goal;
         self.sections = newer.sections;
@@ -1031,6 +1160,68 @@ mod tests {
             vec![Change::Revised {
                 dropped: vec!["Hooks".into()]
             }]
+        );
+    }
+
+    #[test]
+    fn needs_refuse_missing_steps_the_step_itself_and_cycles() {
+        let mut plan = plan(&["A", "B", "C"]);
+        plan.set_needs(&id("s3"), vec![id("s2")]).unwrap();
+        plan.set_needs(&id("s2"), vec![id("s1"), id("s1")]).unwrap();
+        assert_eq!(plan.steps[1].needs, [id("s1")]);
+        assert!(plan.set_needs(&id("s1"), vec![id("s3")]).is_err());
+        assert!(plan.set_needs(&id("s1"), vec![id("s1")]).is_err());
+        assert!(plan.set_needs(&id("s1"), vec![id("s9")]).is_err());
+        assert!(plan.steps[0].needs.is_empty());
+    }
+
+    #[test]
+    fn the_current_step_skips_steps_waiting_on_their_needs() {
+        let mut plan = plan(&["A", "B", "C"]);
+        plan.set_needs(&id("s1"), vec![id("s2")]).unwrap();
+        assert_eq!(plan.current().unwrap().id, id("s2"));
+        let upcoming: Vec<&str> = plan.upcoming().map(|s| s.id.as_str()).collect();
+        assert_eq!(upcoming, ["s3", "s1"]);
+        plan.skip(&id("s2"), "not needed").unwrap();
+        assert_eq!(plan.current().unwrap().id, id("s1"));
+        assert!(plan.waiting_on(&plan.steps[0]).is_empty());
+    }
+
+    #[test]
+    fn a_step_saved_without_needs_loads() {
+        let step: Step =
+            toml::from_str("id = \"s1\"\ntitle = \"A\"\nstatus = { state = \"todo\" }\n").unwrap();
+        assert!(step.needs.is_empty());
+        let text = toml::to_string(&step).unwrap();
+        assert!(!text.contains("needs"));
+    }
+
+    #[test]
+    fn revising_keeps_needs_unless_the_text_names_some() {
+        let mut plan = plan(&["A", "B", "C"]);
+        plan.set_needs(&id("s3"), vec![id("s1"), id("s2")]).unwrap();
+        let mut newer = Plan::new("P", PlanStatus::Active);
+        for title in ["C", "A"] {
+            newer.add(title, "", Position::Last).unwrap();
+        }
+        plan.revise(newer).unwrap();
+        assert_eq!(
+            plan.steps[0].needs,
+            [id("s1")],
+            "the need on dropped B goes"
+        );
+        let mut newer = Plan::new("P", PlanStatus::Active);
+        for title in ["C", "A", "D"] {
+            newer.add(title, "", Position::Last).unwrap();
+        }
+        newer.set_needs(&id("s2"), vec![id("s3")]).unwrap();
+        plan.revise(newer).unwrap();
+        let a = plan.steps.iter().find(|s| s.title == "A").unwrap();
+        let d = plan.steps.iter().find(|s| s.title == "D").unwrap();
+        assert_eq!(a.needs, std::slice::from_ref(&d.id));
+        assert!(
+            plan.steps[0].needs.is_empty(),
+            "C's need is replaced by the text's"
         );
     }
 }

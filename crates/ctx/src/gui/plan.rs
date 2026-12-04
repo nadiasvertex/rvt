@@ -2,9 +2,11 @@
 //! the decisions and the questions for the user. The tab reads the plan again when it changes, so
 //! it follows Claude's progress. Answering a question is the only change it makes.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
@@ -21,6 +23,11 @@ use super::theme::*;
 
 /// How often the tab checks whether the plan changed.
 const CHECK_EVERY: Duration = Duration::from_secs(1);
+/// The height of a step's row, where the gutter's arcs meet it.
+const ROW_HEIGHT: f32 = 36.0;
+/// The space between the gutter's lanes, and the widest the gutter grows.
+const LANE_GAP: f32 = 10.0;
+const GUTTER_MAX: f32 = 90.0;
 
 /// What Claude is asked when the user continues the plan from the app.
 pub const CONTINUE_PROMPT: &str = "Continue the active plan from its current step.";
@@ -253,7 +260,7 @@ impl PlanView {
     fn step(&self, plan: &Plan, step: &Step, cx: &mut Context<Self>) -> Div {
         let current = plan.current().map(|s| &s.id) == Some(&step.id);
         let open = current != self.toggled.contains(&step.id);
-        let (label, tone) = step_chip(&step.status);
+        let (label, tone) = step_chip(&step.status, !plan.waiting_on(step).is_empty());
         let id = step.id.clone();
         let row = div()
             .id(SharedString::from(format!("plan-step-{}", step.id)))
@@ -261,7 +268,7 @@ impl PlanView {
             .items_center()
             .gap(px(10.0))
             .px(px(12.0))
-            .py(px(8.0))
+            .h(px(ROW_HEIGHT))
             .rounded(px(6.0))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(RAISED)))
@@ -315,6 +322,31 @@ impl PlanView {
                 div()
                     .text_color(rgb(WAIT))
                     .child(format!("Blocked on {}", on.describe())),
+            );
+        }
+        if !step.needs.is_empty() {
+            let waiting = plan.waiting_on(step);
+            let names: Vec<String> = step
+                .needs
+                .iter()
+                .map(|need| match plan.step(need) {
+                    Some(s) => format!("{} {}", s.id, s.title),
+                    None => need.to_string(),
+                })
+                .collect();
+            detail = detail.child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(if waiting.is_empty() { SECONDARY } else { WAIT }))
+                    .child(if waiting.is_empty() {
+                        format!("Needed {}, all finished", names.join(", "))
+                    } else {
+                        format!(
+                            "Needs {}; waiting on {}",
+                            names.join(", "),
+                            planning::join_ids(&waiting)
+                        )
+                    }),
             );
         }
         if !step.body.trim().is_empty() {
@@ -494,9 +526,10 @@ impl PlanView {
     }
 }
 
-/// The chip a step's status shows as.
-fn step_chip(status: &StepStatus) -> (&'static str, Tone) {
+/// The chip a step's status shows as. A step to do whose needs are not finished is waiting.
+fn step_chip(status: &StepStatus, waiting: bool) -> (&'static str, Tone) {
     match status {
+        StepStatus::Todo if waiting => ("waiting", Tone::Muted),
         StepStatus::Todo => ("to do", Tone::Neutral),
         StepStatus::Doing => ("doing", Tone::Busy),
         StepStatus::Done => ("done", Tone::Good),
@@ -535,10 +568,34 @@ impl Render for PlanView {
                 if let Some(questions) = self.questions(&plan, cx) {
                     page = page.child(questions);
                 }
-                let mut steps = div().flex().flex_col().gap(px(2.0));
+                let mut list = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
                 for step in &plan.steps {
-                    steps = steps.child(self.step(&plan, step, cx));
+                    list = list.child(self.step(&plan, step, cx));
                 }
+                let graph = Graph::of(&plan);
+                let steps = if graph.lanes.is_empty() {
+                    list
+                } else {
+                    let rows: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::default();
+                    let seen = rows.clone();
+                    let list = list.on_children_prepainted(move |bounds, _, _| {
+                        *seen.borrow_mut() = bounds;
+                    });
+                    let width = graph.width();
+                    div()
+                        .flex()
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    graph.paint(bounds, &rows.borrow(), window)
+                                },
+                            )
+                            .flex_none()
+                            .w(px(width)),
+                        )
+                        .child(list)
+                };
                 page = page.child(
                     div()
                         .flex()
@@ -562,13 +619,169 @@ impl Render for PlanView {
     }
 }
 
+/// How an arc into a step is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    /// The step it enters is finished.
+    Spent,
+    /// The needed step is finished and the step it enters is not.
+    Ready,
+    /// Neither is finished.
+    Pending,
+}
+
+/// One needed step's lane in the gutter: the row of the needed step and the rows of the steps
+/// that need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Lane {
+    column: usize,
+    from: usize,
+    to: Vec<(usize, Edge)>,
+}
+
+impl Lane {
+    fn span(&self) -> (usize, usize) {
+        self.to
+            .iter()
+            .fold((self.from, self.from), |(lo, hi), (row, _)| {
+                (lo.min(*row), hi.max(*row))
+            })
+    }
+}
+
+/// The arcs of a plan's step list, one lane per needed step. Lanes whose rows do not overlap
+/// share a column, so the gutter stays narrow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Graph {
+    lanes: Vec<Lane>,
+    columns: usize,
+}
+
+impl Graph {
+    fn of(plan: &Plan) -> Graph {
+        let row = |id: &StepId| plan.steps.iter().position(|s| &s.id == id);
+        let mut lanes: Vec<Lane> = Vec::new();
+        for (from, needed) in plan.steps.iter().enumerate() {
+            let to: Vec<(usize, Edge)> = plan
+                .needed_by(&needed.id)
+                .filter_map(|s| {
+                    let edge = if s.status.is_finished() {
+                        Edge::Spent
+                    } else if needed.status.is_finished() {
+                        Edge::Ready
+                    } else {
+                        Edge::Pending
+                    };
+                    row(&s.id).map(|r| (r, edge))
+                })
+                .collect();
+            if !to.is_empty() {
+                lanes.push(Lane {
+                    column: 0,
+                    from,
+                    to,
+                });
+            }
+        }
+        lanes.sort_by_key(|l| l.span());
+        let mut ends: Vec<usize> = Vec::new();
+        for lane in &mut lanes {
+            let (lo, hi) = lane.span();
+            match ends.iter().position(|end| *end < lo) {
+                Some(column) => {
+                    lane.column = column;
+                    ends[column] = hi;
+                }
+                None => {
+                    lane.column = ends.len();
+                    ends.push(hi);
+                }
+            }
+        }
+        Graph {
+            lanes,
+            columns: ends.len(),
+        }
+    }
+
+    fn gap(&self) -> f32 {
+        LANE_GAP.min((GUTTER_MAX - LANE_GAP) / self.columns.max(1) as f32)
+    }
+
+    fn width(&self) -> f32 {
+        self.columns as f32 * self.gap() + LANE_GAP
+    }
+
+    /// Draws the lanes beside rows whose bounds the step list reported; nothing before it has.
+    fn paint(&self, bounds: Bounds<Pixels>, rows: &[Bounds<Pixels>], window: &mut Window) {
+        let right = bounds.right() - px(2.0);
+        let gap = self.gap();
+        let y = |row: usize| rows.get(row).map(|b| b.top() + px(ROW_HEIGHT / 2.0));
+        let colour = |edge: Edge| match edge {
+            Edge::Spent => FAINT,
+            Edge::Pending => MUTED,
+            Edge::Ready => LIVE,
+        };
+        let radius = px(4.0);
+        for pass in [Edge::Spent, Edge::Pending, Edge::Ready] {
+            for lane in &self.lanes {
+                let x = right - px(6.0 + lane.column as f32 * gap);
+                let Some(start) = y(lane.from) else {
+                    continue;
+                };
+                for (row, edge) in lane.to.iter().filter(|(_, e)| *e == pass) {
+                    let Some(end) = y(*row) else {
+                        continue;
+                    };
+                    let down: f32 = if end > start { 1.0 } else { -1.0 };
+                    let mut line = PathBuilder::stroke(px(1.5));
+                    line.move_to(point(right, start));
+                    line.line_to(point(x + radius, start));
+                    line.curve_to(point(x, start + radius * down), point(x, start));
+                    line.line_to(point(x, end - radius * down));
+                    line.curve_to(point(x + radius, end), point(x, end));
+                    line.line_to(point(right - px(4.0), end));
+                    if let Ok(path) = line.build() {
+                        window.paint_path(path, rgb(colour(*edge)));
+                    }
+                    let mut head = PathBuilder::fill();
+                    head.move_to(point(right, end));
+                    head.line_to(point(right - px(5.0), end - px(3.5)));
+                    head.line_to(point(right - px(5.0), end + px(3.5)));
+                    head.close();
+                    if let Ok(path) = head.build() {
+                        window.paint_path(path, rgb(colour(*edge)));
+                    }
+                }
+                let mut dot = PathBuilder::fill();
+                let r = px(2.5);
+                dot.move_to(point(right - r * 2.0, start));
+                dot.arc_to(point(r, r), px(0.0), false, true, point(right, start));
+                dot.arc_to(
+                    point(r, r),
+                    px(0.0),
+                    false,
+                    true,
+                    point(right - r * 2.0, start),
+                );
+                dot.close();
+                if pass == Edge::Ready
+                    && let Ok(path) = dot.build()
+                {
+                    window.paint_path(path, rgb(SECONDARY));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
-    use ctx_core::plan::StepStatus;
+    use ctx_core::plan::{Plan, PlanStatus, Position, StepId, StepStatus};
 
-    use super::step_chip;
+    use super::{Edge, Graph, step_chip};
 
     #[test]
     fn every_step_status_has_its_own_chip() {
@@ -583,8 +796,61 @@ mod tests {
             blocked,
         ]
         .iter()
-        .map(|s| step_chip(s).0)
+        .map(|s| step_chip(s, false).0)
+        .chain([step_chip(&StepStatus::Todo, true).0])
         .collect();
-        assert_eq!(labels.len(), 5);
+        assert_eq!(labels.len(), 6);
+    }
+
+    fn plan(needs: &[(&str, &[&str])], done: &[&str]) -> Plan {
+        let mut plan = Plan::new("P", PlanStatus::Active);
+        for title in ["A", "B", "C", "D", "E"] {
+            plan.add(title, "", Position::Last).unwrap();
+        }
+        let id = |s: &str| plan.find_step(s).unwrap();
+        let set: Vec<(StepId, Vec<StepId>)> = needs
+            .iter()
+            .map(|(step, on)| (id(step), on.iter().map(|n| id(n)).collect()))
+            .collect();
+        let done: Vec<StepId> = done.iter().map(|s| id(s)).collect();
+        for (step, on) in set {
+            plan.set_needs(&step, on).unwrap();
+        }
+        for step in done {
+            plan.done(&step, "").unwrap();
+        }
+        plan
+    }
+
+    #[test]
+    fn lanes_that_do_not_overlap_share_a_column() {
+        let graph = Graph::of(&plan(
+            &[("s2", &["s1"]), ("s4", &["s3"]), ("s5", &["s1"])],
+            &[],
+        ));
+        let column = |from: usize| graph.lanes.iter().find(|l| l.from == from).unwrap().column;
+        assert_eq!(graph.columns, 2, "{graph:?}");
+        assert_ne!(column(0), column(2), "s1's lane spans s3's");
+        let graph = Graph::of(&plan(&[("s2", &["s1"]), ("s4", &["s3"])], &[]));
+        assert_eq!(graph.columns, 1, "{graph:?}");
+        let graph = Graph::of(&plan(&[("s3", &["s1"]), ("s4", &["s3"])], &[]));
+        assert_eq!(graph.columns, 2, "lanes meeting at s3's row: {graph:?}");
+    }
+
+    #[test]
+    fn an_arc_is_ready_once_its_need_is_finished_and_spent_once_its_step_is() {
+        let graph = Graph::of(&plan(
+            &[("s2", &["s1"]), ("s3", &["s1"]), ("s4", &["s2"])],
+            &["s1", "s2"],
+        ));
+        let edges: Vec<(usize, usize, Edge)> = graph
+            .lanes
+            .iter()
+            .flat_map(|l| l.to.iter().map(move |(row, e)| (l.from, *row, *e)))
+            .collect();
+        assert!(edges.contains(&(0, 1, Edge::Spent)));
+        assert!(edges.contains(&(0, 2, Edge::Ready)));
+        assert!(edges.contains(&(1, 3, Edge::Ready)));
+        assert!(Graph::of(&plan(&[], &[])).lanes.is_empty());
     }
 }

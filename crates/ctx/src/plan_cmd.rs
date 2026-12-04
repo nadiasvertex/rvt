@@ -25,7 +25,8 @@ usage:
   ctx plan done <step> [-m TEXT]      finish a step and write it to the journal
   ctx plan skip <step> -m TEXT        skip a step, saying why
   ctx plan block <step> <condition>   block a step on what ctx wait takes; unblock <step> undoes it
-  ctx plan add <title> [--after S | --first] [--body TEXT | --body -]
+  ctx plan add <title> [--after S | --first] [--body TEXT | --body -] [--needs S,S]
+  ctx plan needs <step> <step>...     the steps a step needs finished first; --none clears them
   ctx plan edit <step> [--title T] [--body TEXT | --body -]
   ctx plan move <step> (--after S | --first | --last)
   ctx plan decide TEXT [--why TEXT]   record a decision
@@ -164,10 +165,18 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
         "add" => {
             let body = body(&mut args)?.unwrap_or_default();
             let at = position(&mut args)?.unwrap_or(Where::Last);
+            let needs: Vec<String> = take_value(&mut args, "--needs")
+                .map(|list| list.split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_default();
             let title = rest(&args).context("usage: ctx plan add <title> [--after S]")?;
             let (plan, id) = planning::change(&slug, &target()?, &stamp, |p| {
                 let at = at.resolve(p)?;
-                p.add(&title, &body, at)
+                let needs = find_steps(p, &needs)?;
+                let (id, mut changes) = p.add(&title, &body, at)?;
+                if !needs.is_empty() {
+                    changes.extend(p.set_needs(&id, needs)?);
+                }
+                Ok((id, changes))
             })?;
             report(&plan, &id, "added");
             Ok(0)
@@ -188,6 +197,30 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 }
                 Ok(changes)
             })
+        }
+        "needs" => {
+            let none = take_flag(&mut args, "--none");
+            let usage = "usage: ctx plan needs <step> <step>..., or ctx plan needs <step> --none";
+            if args.is_empty() || none == (args.len() > 1) {
+                bail!(usage);
+            }
+            let step = args.remove(0);
+            let (plan, id) = planning::change(&slug, &target()?, &stamp, |p| {
+                let id = p.find_step(&step)?;
+                let needs = find_steps(p, &args)?;
+                let changes = p.set_needs(&id, needs)?;
+                Ok((id, changes))
+            })?;
+            let needs: Vec<&plan::StepId> = plan
+                .step(&id)
+                .map(|s| s.needs.iter().collect())
+                .unwrap_or_default();
+            if needs.is_empty() {
+                report(&plan, &id, "needs no other step");
+            } else {
+                report(&plan, &id, &format!("needs {}", planning::join_ids(&needs)));
+            }
+            Ok(0)
         }
         "move" => {
             let at = position(&mut args)?
@@ -343,6 +376,26 @@ fn report(plan: &Plan, id: &plan::StepId, verb: &str) {
     if plan.status == PlanStatus::Done {
         println!("plan {} is done", plan.title);
     }
+    if let Some(step) = plan.step(id)
+        && !step.status.is_finished()
+    {
+        let waiting = plan.waiting_on(step);
+        if !waiting.is_empty() {
+            println!(
+                "{id} waits on {}, which {} not finished",
+                planning::join_ids(&waiting),
+                if waiting.len() == 1 { "is" } else { "are" }
+            );
+        }
+    }
+}
+
+fn find_steps(plan: &Plan, names: &[String]) -> Result<Vec<plan::StepId>> {
+    names
+        .iter()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| plan.find_step(n))
+        .collect()
 }
 
 fn rest(args: &[String]) -> Option<String> {

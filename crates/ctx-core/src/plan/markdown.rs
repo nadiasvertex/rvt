@@ -1,11 +1,12 @@
 //! The Markdown form of a plan, in the shape of the plans under `Implementation-Plans/`: a
 //! `# Title`, the goal, `##` sections, and a `## Steps` section with a `###` heading per step.
-//! Export writes a `Status:` line under each step that has started, and import reads it back.
+//! Export writes a `Status:` line under each step that has started and a `Needs:` line, naming
+//! steps by number, under each step that needs others, and import reads both back.
 
 use anyhow::{Result, bail};
 
 use super::{
-    Answer, Check, Decision, Plan, PlanStatus, Question, Section, Stamp, Step, StepHeading,
+    Answer, Check, Decision, Plan, PlanStatus, Question, Section, Stamp, Step, StepHeading, StepId,
     StepStatus,
 };
 use crate::wait::Condition;
@@ -131,7 +132,7 @@ pub fn export(plan: &Plan) -> String {
                 out.push_str(&format!("## {heading}\n\n"));
                 push_block(&mut out, intro);
                 for (i, step) in plan.steps.iter().enumerate() {
-                    write_step(&mut out, i + 1, step, *numbering);
+                    write_step(&mut out, plan, i + 1, step, *numbering);
                 }
             }
             Section::Decisions { heading } => {
@@ -270,38 +271,52 @@ fn read_steps(plan: &mut Plan, body: &[&str]) -> (String, StepHeading) {
         if !items.is_empty() {
             owned_intro = rest;
             numbering = StepHeading::Number;
+            let mut numbered = Vec::new();
             for (title, lines) in items {
                 let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-                let step = new_step(plan, &title, &refs);
+                let (step, needs) = new_step(plan, &title, &refs);
+                numbered.push((step.id.clone(), needs));
                 plan.steps.push(step);
             }
+            resolve_needs(plan, numbered);
         }
         let intro: Vec<&str> = owned_intro.iter().map(String::as_str).collect();
         return (block(&intro), numbering);
     }
+    let mut numbered = Vec::new();
     for (i, (heading, lines)) in steps.iter().enumerate() {
         let (title, style) = step_title(heading);
         if i == 0 {
             numbering = style;
         }
-        let step = new_step(plan, &title, lines);
+        let (step, needs) = new_step(plan, &title, lines);
+        numbered.push((step.id.clone(), needs));
         plan.steps.push(step);
     }
+    resolve_needs(plan, numbered);
     let intro: Vec<&str> = owned_intro.iter().map(String::as_str).collect();
     (block(&intro), numbering)
 }
 
-fn new_step(plan: &mut Plan, title: &str, lines: &[&str]) -> Step {
+/// A step read from its heading's title and lines, and the numbers of the steps its `Needs:`
+/// line names.
+fn new_step(plan: &mut Plan, title: &str, lines: &[&str]) -> (Step, Vec<usize>) {
     let mut body = block(lines);
     let mut status = StepStatus::Todo;
-    if let Some((first, rest)) = body.split_once('\n').or(Some((body.as_str(), "")))
-        && let Some(read) = read_status(first)
-    {
-        status = read;
+    let mut needs = Vec::new();
+    for _ in 0..2 {
+        let (first, rest) = body.split_once('\n').unwrap_or((body.as_str(), ""));
+        if let Some(read) = read_status(first) {
+            status = read;
+        } else if let Some(read) = read_needs(first) {
+            needs = read;
+        } else {
+            break;
+        }
         body = rest.trim().to_string();
     }
     let (body, checks) = split_checks(&body);
-    Step {
+    let step = Step {
         id: plan.new_step_id(),
         title: title.to_string(),
         body,
@@ -309,6 +324,47 @@ fn new_step(plan: &mut Plan, title: &str, lines: &[&str]) -> Step {
         checks,
         items: Vec::new(),
         notes: Vec::new(),
+        needs: Vec::new(),
+    };
+    (step, needs)
+}
+
+/// The step numbers of a `Needs: steps 1 and 3.` line.
+fn read_needs(line: &str) -> Option<Vec<usize>> {
+    let text = line.strip_prefix("Needs: ")?;
+    let numbers: Vec<usize> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty() && !matches!(w.to_lowercase().as_str(), "step" | "steps" | "and"))
+        .map(|w| w.parse().ok())
+        .collect::<Option<_>>()?;
+    (!numbers.is_empty()).then_some(numbers)
+}
+
+fn needs_line(plan: &Plan, step: &Step) -> Option<String> {
+    let mut numbers: Vec<usize> = step
+        .needs
+        .iter()
+        .filter_map(|need| plan.steps.iter().position(|s| &s.id == need))
+        .map(|i| i + 1)
+        .collect();
+    numbers.sort_unstable();
+    let words: Vec<String> = numbers.iter().map(usize::to_string).collect();
+    Some(match words.as_slice() {
+        [] => return None,
+        [one] => format!("Needs: step {one}."),
+        [rest @ .., last] => format!("Needs: steps {} and {last}.", rest.join(", ")),
+    })
+}
+
+/// Turns the step numbers each new step's `Needs:` line named into needs.
+fn resolve_needs(plan: &mut Plan, numbered: Vec<(StepId, Vec<usize>)>) {
+    for (id, numbers) in numbered {
+        for n in numbers {
+            if let Some(need) = n.checked_sub(1).and_then(|i| plan.steps.get(i)) {
+                let need = need.id.clone();
+                plan.add_need(&id, need);
+            }
+        }
     }
 }
 
@@ -402,17 +458,19 @@ fn status_line(status: &StepStatus) -> Option<String> {
     })
 }
 
-fn write_step(out: &mut String, number: usize, step: &Step, numbering: StepHeading) {
+fn write_step(out: &mut String, plan: &Plan, number: usize, step: &Step, numbering: StepHeading) {
     let status = status_line(&step.status);
+    let needs = needs_line(plan, step);
     let body = join_checks(&step.body, &step.checks);
     match numbering {
         StepHeading::Step => out.push_str(&format!("### Step {number}: {}\n\n", step.title)),
         StepHeading::Number => out.push_str(&format!("### {number}. {}\n\n", step.title)),
         StepHeading::Plain => out.push_str(&format!("### {}\n\n", step.title)),
     }
-    if let Some(status) = status {
-        out.push_str(&status);
-        out.push_str("\n\n");
+    match (status, needs) {
+        (Some(status), Some(needs)) => out.push_str(&format!("{status}\n{needs}\n\n")),
+        (Some(line), None) | (None, Some(line)) => out.push_str(&format!("{line}\n\n")),
+        (None, None) => {}
     }
     push_block(out, &body);
 }
@@ -577,6 +635,9 @@ Move `tilde`.
 
 ### Step 2: Move the modules
 
+Status: in progress.
+Needs: step 1.
+
 ```sh
 ### still step 2
 ```
@@ -679,5 +740,29 @@ Move `tilde`.
         assert!(text.contains("## Decisions\n\n- word"));
         assert!(text.lines().all(|l| l.len() <= WRAP), "{text}");
         assert!(text.ends_with("## Open questions\n\n- Why?\n"));
+    }
+
+    #[test]
+    fn needs_name_steps_by_number_and_survive_export() {
+        let plan = read(
+            "# P\n\n## Steps\n\n### 1. A\n\n### 2. B\n\n### 3. C\n\nNeeds: steps 1 and 2.\n\nBody.\n\n\
+             ### 4. D\n\nNeeds: 3, 9, 4\n",
+        );
+        let needs =
+            |i: usize| -> Vec<&str> { plan.steps[i].needs.iter().map(StepId::as_str).collect() };
+        assert_eq!(needs(2), ["s1", "s2"]);
+        assert_eq!(
+            needs(3),
+            ["s3"],
+            "a missing step and the step itself are dropped"
+        );
+        assert_eq!(plan.steps[2].body, "Body.");
+        assert!(export(&plan).contains("### 4. D\n\nNeeds: step 3.\n"));
+    }
+
+    #[test]
+    fn a_needs_line_that_makes_a_cycle_loses_the_need_that_closes_it() {
+        let plan = read("# P\n\n## Steps\n\n### A\n\nNeeds: step 2.\n\n### B\n\nNeeds: step 1.\n");
+        assert_eq!(plan.steps[0].needs.len() + plan.steps[1].needs.len(), 1);
     }
 }

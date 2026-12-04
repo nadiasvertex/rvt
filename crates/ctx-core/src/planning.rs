@@ -348,20 +348,20 @@ pub fn show(plan: &Plan, detail: Detail) -> String {
         Detail::Summary => {
             if let Some(current) = plan.current() {
                 out.push_str("\nCurrent step:\n");
-                push_step(&mut out, current, BODY_LINES, NOTES_SHOWN);
+                push_step(&mut out, plan, current, BODY_LINES, NOTES_SHOWN);
             }
             let upcoming: Vec<&Step> = plan.upcoming().take(UPCOMING_SHOWN).collect();
             if !upcoming.is_empty() {
                 out.push_str("\nThen:\n");
                 for step in upcoming {
-                    let _ = writeln!(out, "  {} {} [{}]", step.id, step.title, status(step));
+                    let _ = writeln!(out, "  {} {} [{}]", step.id, step.title, status(plan, step));
                 }
             }
         }
         Detail::Full => {
             out.push_str("\nSteps:\n");
             for step in &plan.steps {
-                push_step(&mut out, step, usize::MAX, usize::MAX);
+                push_step(&mut out, plan, step, usize::MAX, usize::MAX);
             }
             if !plan.decisions.is_empty() {
                 out.push_str("\nDecisions:\n");
@@ -381,15 +381,29 @@ pub fn show(plan: &Plan, detail: Detail) -> String {
     out
 }
 
-fn status(step: &Step) -> String {
+fn status(plan: &Plan, step: &Step) -> String {
+    let waiting = plan.waiting_on(step);
     match &step.status {
         StepStatus::Blocked { on } => format!("blocked on {}", on.describe()),
+        StepStatus::Todo if !waiting.is_empty() => format!("waiting on {}", join_ids(&waiting)),
         other => other.label().to_string(),
     }
 }
 
-fn push_step(out: &mut String, step: &Step, body_lines: usize, notes: usize) {
-    let _ = writeln!(out, "  {} {} [{}]", step.id, step.title, status(step));
+/// Step IDs as `s1, s2`.
+pub fn join_ids(ids: &[&StepId]) -> String {
+    ids.iter()
+        .map(|id| id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn push_step(out: &mut String, plan: &Plan, step: &Step, body_lines: usize, notes: usize) {
+    let _ = writeln!(out, "  {} {} [{}]", step.id, step.title, status(plan, step));
+    if !step.needs.is_empty() {
+        let needs: Vec<&StepId> = step.needs.iter().collect();
+        let _ = writeln!(out, "    needs: {}", join_ids(&needs));
+    }
     push_lines(out, &step.body, body_lines, "    ");
     for (i, check) in step.checks.iter().enumerate() {
         let tick = if check.done { 'x' } else { ' ' };
@@ -846,5 +860,22 @@ mod tests {
         assert!(summary.contains("note 9") && !summary.contains("note 6"));
         assert!(summary.contains("q1 Keep tmux?"));
         assert!(show(&plan, Detail::Full).lines().count() > 100);
+    }
+
+    #[test]
+    fn the_summary_names_what_a_step_waits_on() {
+        let mut plan = two_steps();
+        let (first, second) = (plan.steps[0].id.clone(), plan.steps[1].id.clone());
+        plan.set_needs(&first, vec![second.clone()]).unwrap();
+        let summary = show(&plan, Detail::Summary);
+        assert!(
+            summary.contains(&format!("Current step:\n  {second} ")),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("[waiting on {second}]")),
+            "{summary}"
+        );
+        assert!(show(&plan, Detail::Full).contains(&format!("needs: {second}")));
     }
 }

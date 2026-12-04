@@ -103,6 +103,10 @@ questions for the user. The app shows the plan to the user as you work, so recor
 - When the user asks you to track an existing plan file, run `ctx plan new --from <file>`. Run it
   again after the file is edited by hand: steps whose titles match keep their progress.
 - Start an empty plan with `ctx plan new --title T` only when the user asks for one.
+- When you write a plan in plan mode, give each step a `### Step N: Title` heading under
+  `## Steps`. When a step cannot start until other steps are finished, put a line such as
+  `Needs: steps 1 and 3.` right under its heading. Don't add one only because the step comes
+  later: needs are for real dependencies, and the app draws them.
 
 ### Follow the plan
 
@@ -124,6 +128,9 @@ ctx plan done s4 -m "<summary>"         # when the step is finished
   changed and what is left. `ctx plan done` writes the journal entry, so it replaces
   `ctx update` when the step touched no item. When it did touch one, run
   `ctx update <item>... --step s4 --message "<summary>"` instead.
+- The current step is the one in progress, else the first step whose needs are all finished.
+  Don't start a step that waits on unfinished needs unless the user asks; `ctx plan start` warns
+  when it does.
 - If a step turns out not to be needed, run `ctx plan skip s4 -m "<reason>"`.
 - If a step waits on something outside your control, run `ctx plan block s4 <condition>` with a
   condition as `ctx wait` takes it, such as `ci pr:4711` for an item of the project, or free
@@ -151,6 +158,8 @@ ctx plan add "<title>" --after s4 --body -     # a new step, body on stdin
 ctx plan edit s5 --body -                      # replace a step's body
 ctx plan edit s5 --title "<title>"
 ctx plan move s6 --after s3
+ctx plan needs s6 s3 s4                        # s6 cannot start before s3 and s4 are finished
+ctx plan needs s6 --none
 ```
 
 Say what you changed in one line. For a large rewrite, tell the user first.
