@@ -1,0 +1,7 @@
+[
+  { "id": 100, "user": { "login": "asmith", "full_name": "Alex Smith" }, "team": null, "state": "REQUEST_REVIEW", "body": "", "commit_id": "", "stale": true, "official": false, "dismissed": false, "comments_count": 0, "submitted_at": null },
+  { "id": 101, "user": { "login": "asmith", "full_name": "Alex Smith" }, "team": null, "state": "COMMENT", "body": "", "commit_id": "4f98fdb39b2df6bf63154b7e6f48ab35a50b3cef", "stale": true, "official": false, "dismissed": false, "comments_count": 1, "submitted_at": "2026-11-22T21:30:00+01:00" },
+  { "id": 102, "user": { "login": "bob", "full_name": "" }, "team": null, "state": "APPROVED", "body": "Looks good once the typo is fixed.", "commit_id": "4f98fdb39b2df6bf63154b7e6f48ab35a50b3cef", "stale": false, "official": true, "dismissed": false, "comments_count": 0, "submitted_at": "2026-11-23T09:00:00Z" },
+  { "id": 103, "user": { "login": "cy", "full_name": "Cy" }, "team": null, "state": "COMMENT", "body": "", "commit_id": "e0ef7ac5c1f0a2b3d4e5f60718293a4b5c6d7e8f", "stale": false, "official": false, "dismissed": false, "comments_count": 1, "submitted_at": "2026-11-23T10:30:00Z" },
+  { "id": 104, "user": { "login": "jdoe", "full_name": "Jane Doe" }, "team": null, "state": "COMMENT", "body": "", "commit_id": "e0ef7ac5c1f0a2b3d4e5f60718293a4b5c6d7e8f", "stale": false, "official": false, "dismissed": false, "comments_count": 1, "submitted_at": "2026-11-22T22:00:00+01:00" }
+]

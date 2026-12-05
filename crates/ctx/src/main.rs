@@ -30,7 +30,8 @@ usage:
   ctx note [title]        write a note in $EDITOR
   ctx clip                save the clipboard (or stdin) as a note
         [--title T] [--source teams|email|web|ai|local] [--link URL]
-  ctx link <item>         add a URL, path, `pr 123`, `#456`, `project!78`, `!78` or `branch`
+  ctx link <item>         add a URL, path, `pr 123`, `#456`, `project!78`, `!78`,
+                          `owner/repo#12`, `Codeberg:owner/repo#12` or `branch`
         [--title T]
   ctx update <item>...    add a summary of finished work to the journal of each project that
         [--add <item>]... holds the items; --add puts new items in those projects too
@@ -489,6 +490,7 @@ fn parse_context<'a>(cfg: &'a Config, cwd: &'a Path) -> ParseContext<'a> {
         cwd,
         gitlab_host: cfg.gitlab.as_ref().map(|g| g.host.as_str()),
         gitlab_group: cfg.gitlab.as_ref().map(|g| g.group.as_str()),
+        hosts: item::Hosts::of(cfg),
     }
 }
 
@@ -695,6 +697,9 @@ fn cmd_respond(cfg: &Config, mut args: Vec<String>) -> Result<i32> {
         },
         item.label(),
     );
+    if let Some(note) = summary.left_open_note() {
+        println!("{note}");
+    }
     match summary.error {
         Some(e) => bail!("{e}"),
         None => Ok(0),

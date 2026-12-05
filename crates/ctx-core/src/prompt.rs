@@ -53,6 +53,9 @@ fn item_line(item: &ItemRef) -> String {
         ItemRef::AdoPr { id } => format!("PR {id} (`pr:{id}`)"),
         ItemRef::WorkItem { id } => format!("work item {id} (`wi:{id}`)"),
         ItemRef::GitlabMr { project, iid } => format!("MR {} (`{project}!{iid}`)", item.label()),
+        ItemRef::GithubPr { .. } | ItemRef::ForgejoPr { .. } => {
+            format!("PR {} (`{}`)", item.label(), crate::respond::cli_ref(item))
+        }
         ItemRef::Branch { repo, branch } => format!(
             "branch {branch} in `{}` (`branch:{branch}`, run from that repository)",
             repo.display()

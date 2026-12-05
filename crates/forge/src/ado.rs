@@ -9,8 +9,8 @@ use serde_json::json;
 use crate::config::AdoConfig;
 use crate::exec::{run, run_json, with_json_file};
 use crate::model::{
-    Comment, Details, Discussion, DiscussionNote, FailedJob, Item, Source, Status, ThreadStatus,
-    comments_of, login_of,
+    Comment, Details, Discussion, DiscussionNote, FailedJob, Item, NewComment, Source, Status,
+    ThreadStatus, comments_of, login_of,
 };
 
 const BATCH_SIZE: usize = 200;
@@ -448,6 +448,7 @@ pub fn item_from_pr(pr: Pr, group: String, organization: &str, project: &str) ->
     );
     Item {
         source: Source::Ado,
+        instance: None,
         id: pr.pull_request_id,
         project_id: None,
         group,
@@ -625,6 +626,42 @@ pub fn create_thread(ado: &AdoConfig, item: &Item, thread: &serde_json::Value) -
         )
     })?;
     Ok(())
+}
+
+/// The body of a new thread. A comment with a line sits on the right side of that line.
+pub fn thread_body(comment: &NewComment) -> serde_json::Value {
+    let content = match comment.line {
+        Some(_) => &comment.on_line,
+        None => &comment.off_line,
+    };
+    let mut thread = json!({
+        "status": "active",
+        "comments": [{ "parentCommentId": 0, "commentType": "text", "content": content }],
+    });
+    if let Some((file, line)) = &comment.line {
+        thread["threadContext"] = json!({
+            "filePath": format!("/{}", file.trim_start_matches('/')),
+            "rightFileStart": { "line": line, "offset": 1 },
+            "rightFileEnd": { "line": line, "offset": 1 },
+        });
+    }
+    thread
+}
+
+/// The SSH clone URL of the PR's repository.
+pub fn clone_url(ado: &AdoConfig, item: &Item) -> String {
+    let org = ado
+        .organization
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    format!(
+        "git@{}:v3/{org}/{}/{}",
+        ado.ssh_host,
+        ado.project.replace(' ', "%20"),
+        item.repo.replace(' ', "%20")
+    )
 }
 
 /// Adds a reply to the end of an existing thread.
@@ -1507,5 +1544,29 @@ mod tests {
         assert_eq!(d.notes[0].login, "me");
         assert_eq!(d.notes[1].author, "Bob");
         assert!(d.waits_on("me"));
+    }
+
+    fn comment(line: Option<(&str, u32)>) -> NewComment {
+        NewComment {
+            line: line.map(|(file, line)| (file.into(), line)),
+            on_line: "on".into(),
+            off_line: "off".into(),
+        }
+    }
+
+    #[test]
+    fn threads_sit_on_the_right_side_line_when_they_have_one() {
+        let inline = thread_body(&comment(Some(("src/parse.cpp", 11))));
+        assert_eq!(inline["threadContext"]["filePath"], "/src/parse.cpp");
+        assert_eq!(inline["threadContext"]["rightFileStart"]["line"], 11);
+        assert_eq!(inline["threadContext"]["rightFileEnd"]["line"], 11);
+        assert_eq!(inline["comments"][0]["parentCommentId"], 0);
+        assert_eq!(inline["comments"][0]["content"], "on");
+
+        let general = thread_body(&comment(None));
+        assert_eq!(general["status"], "active");
+        assert_eq!(general["comments"][0]["parentCommentId"], 0);
+        assert!(general.get("threadContext").is_none(), "{general}");
+        assert_eq!(general["comments"][0]["content"], "off");
     }
 }

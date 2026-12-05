@@ -2525,10 +2525,7 @@ impl Root {
                 meta.insert(0, "conflicts".into());
             }
         }
-        let watchable = matches!(
-            item,
-            ItemRef::AdoPr { .. } | ItemRef::GitlabMr { .. } | ItemRef::WorkItem { .. }
-        );
+        let watchable = item.is_remote();
         let waited_on = p
             .wait
             .as_ref()
@@ -3338,10 +3335,7 @@ impl Render for Root {
 
 /// Whether the item has review threads the review tab can show: a PR or an MR.
 fn reviewable(item: &ctx_core::item::ItemRef) -> bool {
-    matches!(
-        item,
-        ctx_core::item::ItemRef::AdoPr { .. } | ctx_core::item::ItemRef::GitlabMr { .. }
-    )
+    item.is_review()
 }
 
 /// A button in the title bar that shows or hides part of the window, highlighted while it shows.

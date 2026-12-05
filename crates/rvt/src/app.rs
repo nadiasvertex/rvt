@@ -5,10 +5,13 @@ use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::model::{
-    Category, Details, Diagnosis, Discussion, Item, Review, Severity, Source, Status,
+    Category, Details, Diagnosis, Discussion, Feed, Item, Review, Severity, Source, Status,
 };
 
-pub const SOURCES: [Source; 2] = [Source::Ado, Source::GitLab];
+/// The feeds a board shows before its config is read: one of each forge configured once.
+pub fn default_feeds() -> Vec<Feed> {
+    vec![Feed::single(Source::Ado), Feed::single(Source::GitLab)]
+}
 /// How many items have their comment threads fetched at once.
 const DISCUSSION_PARALLEL: usize = 4;
 
@@ -64,9 +67,9 @@ pub enum Row {
         item: usize,
         discussion: String,
     },
-    Section(Source),
+    Section(Feed),
     Group {
-        source: Source,
+        feed: Feed,
         name: String,
         count: usize,
         folded: bool,
@@ -79,7 +82,7 @@ enum Selection {
     Category(Category),
     Needs,
     Waiting(String, String),
-    Group(Source, String),
+    Group(Feed, String),
     Item(String),
 }
 
@@ -88,7 +91,7 @@ enum Selection {
 enum Fold {
     Category(Category),
     Needs,
-    Group(Source, String),
+    Group(Feed, String),
 }
 
 impl Fold {
@@ -96,7 +99,7 @@ impl Fold {
         match self {
             Fold::Category(c) => Selection::Category(c),
             Fold::Needs => Selection::Needs,
-            Fold::Group(source, name) => Selection::Group(source, name),
+            Fold::Group(feed, name) => Selection::Group(feed, name),
         }
     }
 }
@@ -135,7 +138,7 @@ pub struct App {
     pub mine_only: bool,
     pub review_only: bool,
     pub unresolved_only: bool,
-    pub me: HashMap<Source, String>,
+    pub me: HashMap<Feed, String>,
     pub focus: Pane,
     pub open: Option<String>,
     pub details: HashMap<String, DetailState>,
@@ -162,10 +165,10 @@ pub struct App {
     pub approval: Option<(String, Approval)>,
     pub finding_cursor: usize,
     pub max_parallel: usize,
-    /// The forges the config names. Refreshes and the header cover only these.
-    pub sources: Vec<Source>,
-    pub loading: HashSet<Source>,
-    pub errors: HashMap<Source, String>,
+    /// The feeds the config names, in board order. Refreshes and the header cover only these.
+    pub feeds: Vec<Feed>,
+    pub loading: HashSet<Feed>,
+    pub errors: HashMap<Feed, String>,
     pub refreshed: Option<DateTime<Utc>>,
     /// How often the board refreshes on its own. `None` turns the timed refresh off.
     pub refresh_interval: Option<Duration>,
@@ -174,7 +177,7 @@ pub struct App {
     pub quit: bool,
     pub page: usize,
     pub board_offset: usize,
-    folded: HashSet<(Source, String)>,
+    folded: HashSet<(Feed, String)>,
     pending: Option<char>,
     queue: VecDeque<Item>,
 }
@@ -219,7 +222,7 @@ impl App {
             approval: None,
             finding_cursor: 0,
             max_parallel: 2,
-            sources: SOURCES.to_vec(),
+            feeds: default_feeds(),
             loading: HashSet::new(),
             errors: HashMap::new(),
             refreshed: None,
@@ -237,18 +240,18 @@ impl App {
         app
     }
 
-    pub fn set_items(&mut self, source: Source, items: Vec<Item>) {
+    pub fn set_items(&mut self, feed: &Feed, items: Vec<Item>) {
         let at_top = self.first_selectable() == Some(self.cursor);
         let selection = if at_top {
             (None, None)
         } else {
             self.selection_with_group()
         };
-        self.items.retain(|i| i.source != source);
+        self.items.retain(|i| i.feed() != *feed);
         self.items.extend(items);
         self.apply_ado_ci();
-        self.errors.remove(&source);
-        self.loading.remove(&source);
+        self.errors.remove(feed);
+        self.loading.remove(feed);
         if self.loading.is_empty() {
             self.refreshed = Some(Utc::now());
         }
@@ -313,7 +316,7 @@ impl App {
 
     /// Threads on `item` that wait on you, newest answer first.
     pub fn waiting(&self, item: &Item) -> Vec<&Discussion> {
-        let Some(me) = self.me.get(&item.source) else {
+        let Some(me) = self.me.get(&item.feed()) else {
             return Vec::new();
         };
         let mut waiting: Vec<&Discussion> = self
@@ -329,7 +332,7 @@ impl App {
 
     /// The category `item` is bumped into, once its threads have loaded.
     pub fn category_of(&self, item: &Item) -> Option<Category> {
-        let me = self.me.get(&item.source)?;
+        let me = self.me.get(&item.feed())?;
         let discussions = self.discussions.get(&item.key())?;
         item.category(me, discussions)
     }
@@ -350,9 +353,9 @@ impl App {
             .find(|d| d.id == id)
     }
 
-    pub fn set_error(&mut self, source: Source, error: String) {
-        self.errors.insert(source, error);
-        self.loading.remove(&source);
+    pub fn set_error(&mut self, feed: Feed, error: String) {
+        self.loading.remove(&feed);
+        self.errors.insert(feed, error);
         self.rebuild();
     }
 
@@ -375,7 +378,7 @@ impl App {
 
     fn apply_ado_ci(&mut self) {
         for item in &mut self.items {
-            if item.source == Source::Ado
+            if !item.source.lists_ci()
                 && !matches!(item.status, Status::Draft | Status::Conflicts)
                 && self.ado_ci_failed.contains(&item.key())
             {
@@ -620,8 +623,8 @@ impl App {
             || matches!(self.approval, Some((_, Approval::Running)))
     }
 
-    pub fn count(&self, source: Source) -> usize {
-        self.items.iter().filter(|i| i.source == source).count()
+    pub fn count(&self, feed: &Feed) -> usize {
+        self.items.iter().filter(|i| i.feed() == *feed).count()
     }
 
     pub fn mine_count(&self) -> usize {
@@ -637,7 +640,7 @@ impl App {
 
     fn is_mine(&self, item: &Item) -> bool {
         self.me
-            .get(&item.source)
+            .get(&item.feed())
             .is_some_and(|me| item.involves(me))
     }
 
@@ -692,7 +695,10 @@ impl App {
                 bumped.entry(category).or_default().push(idx);
                 continue;
             }
-            let order = SOURCES.iter().position(|s| *s == item.source).unwrap_or(0);
+            let feed = item.feed();
+            let Some(order) = self.feeds.iter().position(|f| *f == feed) else {
+                continue;
+            };
             groups
                 .entry((order, item.group.clone()))
                 .or_default()
@@ -741,27 +747,27 @@ impl App {
                 }));
             }
         }
-        for (order, source) in SOURCES.iter().enumerate() {
-            let mut source_groups = groups
+        for (order, feed) in self.feeds.iter().enumerate() {
+            let mut feed_groups = groups
                 .range((order, String::new())..(order + 1, String::new()))
                 .peekable();
-            let show = source_groups.peek().is_some()
-                || self.loading.contains(source)
-                || self.errors.contains_key(source);
+            let show = feed_groups.peek().is_some()
+                || self.loading.contains(feed)
+                || self.errors.contains_key(feed);
             if !show {
                 continue;
             }
             if !rows.is_empty() {
                 rows.extend([Row::Spacer, Row::Spacer]);
             }
-            rows.push(Row::Section(*source));
-            for (n, ((_, name), members)) in source_groups.enumerate() {
+            rows.push(Row::Section(feed.clone()));
+            for (n, ((_, name), members)) in feed_groups.enumerate() {
                 if n > 0 {
                     rows.push(Row::Spacer);
                 }
-                let folded = self.folded.contains(&(*source, name.clone()));
+                let folded = self.folded.contains(&(feed.clone(), name.clone()));
                 rows.push(Row::Group {
-                    source: *source,
+                    feed: feed.clone(),
                     name: name.clone(),
                     count: members.len(),
                     folded,
@@ -798,7 +804,7 @@ impl App {
                 self.items[*item].key(),
                 discussion.clone(),
             )),
-            Row::Group { source, name, .. } => Some(Selection::Group(*source, name.clone())),
+            Row::Group { feed, name, .. } => Some(Selection::Group(feed.clone(), name.clone())),
             Row::Item(i) => Some(Selection::Item(self.items[*i].key())),
             Row::Section(_) | Row::Spacer => None,
         }
@@ -859,12 +865,12 @@ impl App {
         match self.rows.get(self.cursor)? {
             Row::Category { category, .. } => Some(Fold::Category(*category)),
             Row::Needs { .. } => Some(Fold::Needs),
-            Row::Group { source, name, .. } => Some(Fold::Group(*source, name.clone())),
+            Row::Group { feed, name, .. } => Some(Fold::Group(feed.clone(), name.clone())),
             Row::Item(i) => {
                 let item = self.items.get(*i)?;
                 Some(match self.category_of(item) {
                     Some(category) => Fold::Category(category),
-                    None => Fold::Group(item.source, item.group.clone()),
+                    None => Fold::Group(item.feed(), item.group.clone()),
                 })
             }
             Row::Waiting { .. } | Row::Section(_) | Row::Spacer => None,
@@ -883,7 +889,7 @@ impl App {
         match target {
             Fold::Category(c) => apply(&mut self.folded_categories, c, fold),
             Fold::Needs => self.needs_folded = fold.unwrap_or(!self.needs_folded),
-            Fold::Group(source, name) => apply(&mut self.folded, (source, name), fold),
+            Fold::Group(feed, name) => apply(&mut self.folded, (feed, name), fold),
         }
         self.rebuild();
     }
@@ -911,7 +917,7 @@ impl App {
         self.folded = if fold {
             self.items
                 .iter()
-                .map(|i| (i.source, i.group.clone()))
+                .map(|i| (i.feed(), i.group.clone()))
                 .collect()
         } else {
             HashSet::new()
@@ -968,7 +974,7 @@ impl App {
 
     fn start_refresh(&mut self, now: Instant, keep_open: bool) -> Vec<Command> {
         self.refresh_started = Some(now);
-        self.loading = self.sources.iter().copied().collect();
+        self.loading = self.feeds.iter().cloned().collect();
         self.rebuild();
         let open = self.open.clone();
         self.details.retain(|key, state| {
@@ -1254,6 +1260,7 @@ mod tests {
     fn item(source: Source, group: &str, id: u64, author: &str, day: u32) -> Item {
         Item {
             source,
+            instance: None,
             id,
             project_id: None,
             repo: "repo".into(),
@@ -1478,7 +1485,7 @@ mod tests {
         assert_eq!(status(&app, 21), Status::Draft, "a draft stays a draft");
         assert_eq!(diagnosed_ids(&press(&mut app, "d")), [20]);
 
-        app.set_items(Source::Ado, vec![ado(20), draft.clone()]);
+        app.set_items(&Feed::single(Source::Ado), vec![ado(20), draft.clone()]);
         assert_eq!(
             status(&app, 20),
             Status::CiFailed,
@@ -1486,7 +1493,7 @@ mod tests {
         );
 
         app.ci_loaded(ado(20).key(), false);
-        app.set_items(Source::Ado, vec![ado(20), draft]);
+        app.set_items(&Feed::single(Source::Ado), vec![ado(20), draft]);
         assert_eq!(
             status(&app, 20),
             Status::Active,
@@ -1654,14 +1661,14 @@ mod tests {
     }
 
     fn finish_loading(app: &mut App) {
-        for source in SOURCES {
+        for feed in default_feeds() {
             let items = app
                 .items
                 .iter()
-                .filter(|i| i.source == source)
+                .filter(|i| i.feed() == feed)
                 .cloned()
                 .collect();
-            app.set_items(source, items);
+            app.set_items(&feed, items);
         }
     }
 
@@ -1682,7 +1689,7 @@ mod tests {
         assert_eq!(app.refresh_due_at(), Some(due));
         assert!(app.refresh_if_due(due - Duration::from_secs(1)).is_empty());
         assert_eq!(app.refresh_if_due(due), vec![Command::Refresh]);
-        assert_eq!(app.loading.len(), SOURCES.len());
+        assert_eq!(app.loading.len(), default_feeds().len());
 
         finish_loading(&mut app);
         assert_eq!(app.refresh_due_at(), Some(due + Duration::from_secs(300)));
@@ -1882,7 +1889,7 @@ mod tests {
         assert_eq!(
             app.rows[app.cursor],
             Row::Group {
-                source: Source::GitLab,
+                feed: Feed::single(Source::GitLab),
                 name: "parser".into(),
                 count: 1,
                 folded: false
@@ -1905,7 +1912,7 @@ mod tests {
         assert_eq!(
             app.rows[app.cursor],
             Row::Group {
-                source: Source::Ado,
+                feed: Feed::single(Source::Ado),
                 name: "Core Library".into(),
                 count: 2,
                 folded: true
@@ -1973,8 +1980,8 @@ mod tests {
     #[test]
     fn mine_shows_items_i_wrote_or_review() {
         let mut app = sample();
-        app.me.insert(Source::Ado, "pat".into());
-        app.me.insert(Source::GitLab, "pat".into());
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
+        app.me.insert(Feed::single(Source::GitLab), "pat".into());
         app.items[1].reviewers.push("Pat".into());
         press(&mut app, "m");
         let ids: Vec<u64> = app
@@ -2051,7 +2058,7 @@ mod tests {
             app.load_discussions().is_empty(),
             "nothing is mine until me is known"
         );
-        app.me.insert(Source::Ado, "pat".into());
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
         let cmds = app.load_discussions();
         assert!(matches!(cmds.as_slice(), [Command::LoadDiscussions(i)] if i.id == 11));
         assert!(app.load_discussions().is_empty(), "already loading");
@@ -2065,7 +2072,7 @@ mod tests {
     #[test]
     fn needs_me_lists_threads_answered_by_others_newest_first() {
         let mut app = sample();
-        app.me.insert(Source::Ado, "pat".into());
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
         app.discussions_loaded(
             "ado-repo-11".into(),
             Ok(vec![
@@ -2106,7 +2113,7 @@ mod tests {
     /// 12 by asmith, which I reviewed and asmith answered; 11 by me, which bob commented on.
     fn app_with_categories() -> App {
         let mut app = sample();
-        app.me.insert(Source::Ado, "pat".into());
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
         app.discussions_loaded(
             "ado-repo-12".into(),
             Ok(vec![discussion("a", &["pat", "asmith"], 1)]),
@@ -2189,7 +2196,7 @@ mod tests {
     #[test]
     fn the_cursor_follows_an_item_into_a_category() {
         let mut app = sample();
-        app.me.insert(Source::Ado, "pat".into());
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
         press(&mut app, "ggj");
         assert_eq!(app.selected_item().map(|i| i.id), Some(11));
         app.discussions_loaded("ado-repo-11".into(), Ok(vec![discussion("b", &["bob"], 2)]));
@@ -2218,17 +2225,78 @@ mod tests {
     fn replacing_one_source_keeps_the_other_and_the_selection() {
         let mut app = sample();
         press(&mut app, "jjj");
-        app.set_items(Source::GitLab, vec![item(Source::GitLab, "idl", 7, "x", 5)]);
+        app.set_items(
+            &Feed::single(Source::GitLab),
+            vec![item(Source::GitLab, "idl", 7, "x", 5)],
+        );
         assert_eq!(app.selected_item().map(|i| i.id), Some(12));
-        assert_eq!(app.count(Source::Ado), 3);
-        assert_eq!(app.count(Source::GitLab), 1);
+        assert_eq!(app.count(&Feed::single(Source::Ado)), 3);
+        assert_eq!(app.count(&Feed::single(Source::GitLab)), 1);
+    }
+
+    fn instance(name: &str) -> Feed {
+        Feed {
+            source: Source::GitLab,
+            instance: Some(name.into()),
+        }
+    }
+
+    fn on(feed: &Feed, group: &str, id: u64, author: &str) -> Item {
+        Item {
+            instance: feed.instance.clone(),
+            ..item(feed.source, group, id, author, 5)
+        }
+    }
+
+    #[test]
+    fn two_instances_of_one_forge_keep_their_own_items_errors_and_login() {
+        let (north, south) = (instance("North"), instance("South"));
+        let mut app = App::default();
+        app.feeds = vec![south.clone(), north.clone()];
+        app.loading = app.feeds.iter().cloned().collect();
+        app.set_items(&north, vec![on(&north, "core", 1, "ann")]);
+        app.set_items(&south, vec![on(&south, "core", 1, "bob")]);
+        assert_eq!(app.count(&north), 1);
+        assert_eq!(app.count(&south), 1);
+        assert_eq!(
+            describe(&app),
+            [
+                "# South", "- core 1", "  1", "", "", "# North", "- core 1", "  1"
+            ],
+            "sections follow the configured order"
+        );
+
+        app.set_items(&north, vec![on(&north, "core", 2, "ann")]);
+        assert_eq!(app.count(&south), 1, "a refresh of one leaves the other");
+
+        app.set_error(north.clone(), "unreachable".into());
+        assert!(app.errors.contains_key(&north));
+        assert!(!app.errors.contains_key(&south));
+
+        app.me.insert(south.clone(), "bob".into());
+        let mine: Vec<_> = app.items.iter().filter(|i| app.is_mine(i)).collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].instance.as_deref(), Some("South"));
+    }
+
+    #[test]
+    fn items_of_a_feed_the_board_does_not_show_are_left_out() {
+        let mut app = App::new(vec![on(&instance("Gone"), "core", 1, "ann")]);
+        app.rebuild();
+        assert!(describe(&app).is_empty(), "{:?}", describe(&app));
     }
 
     #[test]
     fn first_load_starts_at_the_top_whichever_source_arrives_first() {
         let mut app = App::default();
-        app.set_items(Source::GitLab, vec![item(Source::GitLab, "idl", 7, "x", 5)]);
-        app.set_items(Source::Ado, vec![item(Source::Ado, "API", 11, "pat", 2)]);
+        app.set_items(
+            &Feed::single(Source::GitLab),
+            vec![item(Source::GitLab, "idl", 7, "x", 5)],
+        );
+        app.set_items(
+            &Feed::single(Source::Ado),
+            vec![item(Source::Ado, "API", 11, "pat", 2)],
+        );
         assert_eq!(app.cursor, 1);
     }
 
@@ -2240,7 +2308,10 @@ mod tests {
         app.rebuild();
         press(&mut app, "Gk");
         assert_eq!(app.selected_item().map(|i| i.id), Some(1405));
-        app.set_items(Source::Ado, vec![item(Source::Ado, "API", 11, "pat", 2)]);
+        app.set_items(
+            &Feed::single(Source::Ado),
+            vec![item(Source::Ado, "API", 11, "pat", 2)],
+        );
         assert_eq!(app.selected_item().map(|i| i.id), Some(1405));
     }
 
@@ -2275,7 +2346,7 @@ mod tests {
             .insert("k".into(), Job::Running("posting".into()));
         assert!(app.animating());
         app.posting.clear();
-        app.loading.insert(Source::Ado);
+        app.loading.insert(Feed::single(Source::Ado));
         assert!(app.animating());
     }
 }

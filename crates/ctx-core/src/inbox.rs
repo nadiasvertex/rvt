@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use forge::{ado, gitlab};
+use forge::{ado, forgejo, github, gitlab};
 use serde::{Deserialize, Serialize};
 
 use crate::cache;
@@ -42,55 +42,124 @@ pub fn save(inbox: &Inbox) -> Result<()> {
     store::write_atomic(&path(), &serde_json::to_vec(inbox)?)
 }
 
-/// Runs the three queries. When one fails, the error is kept along with what that query found
-/// in `previous`, and the other queries still count.
+/// One query for your open items on one forge.
+type Query<'a> = (
+    String,
+    Box<dyn Fn() -> Result<Vec<ItemRef>> + Send + Sync + 'a>,
+);
+
+/// Whether an item came from the query with the given label, to keep it when that query fails.
+type Kind = fn(&ItemRef, &str) -> bool;
+
+/// The queries for your open items on every configured forge.
+fn queries(cfg: &Config) -> Vec<(Query<'_>, Kind)> {
+    let mut queries: Vec<(Query<'_>, Kind)> = Vec::new();
+    if let Some(ado) = &cfg.ado {
+        queries.push((
+            (
+                "ADO PRs".into(),
+                Box::new(move || {
+                    Ok(ado::my_prs(ado)?
+                        .into_iter()
+                        .map(|id| ItemRef::AdoPr { id })
+                        .collect())
+                }),
+            ),
+            |i, _| matches!(i, ItemRef::AdoPr { .. }),
+        ));
+        queries.push((
+            (
+                "ADO work items".into(),
+                Box::new(move || {
+                    Ok(ado::my_work_items(ado)?
+                        .into_iter()
+                        .map(|id| ItemRef::WorkItem { id })
+                        .collect())
+                }),
+            ),
+            |i, _| matches!(i, ItemRef::WorkItem { .. }),
+        ));
+    }
+    if let Some(gl) = &cfg.gitlab {
+        queries.push((
+            (
+                "GitLab MRs".into(),
+                Box::new(move || {
+                    Ok(gitlab::my_mrs(gl)?
+                        .iter()
+                        .map(|mr| ItemRef::GitlabMr {
+                            project: gitlab::project_path(mr),
+                            iid: mr.iid,
+                        })
+                        .collect())
+                }),
+            ),
+            |i, _| matches!(i, ItemRef::GitlabMr { .. }),
+        ));
+    }
+    if let Some(gh) = &cfg.github {
+        queries.push((
+            (
+                "GitHub PRs".into(),
+                Box::new(move || {
+                    Ok(github::my_prs(gh)?
+                        .into_iter()
+                        .map(|(repo, number)| ItemRef::GithubPr { repo, number })
+                        .collect())
+                }),
+            ),
+            |i, _| matches!(i, ItemRef::GithubPr { .. }),
+        ));
+    }
+    for fj in &cfg.forgejo {
+        queries.push((
+            (
+                format!("{} PRs", fj.name),
+                Box::new(move || {
+                    Ok(forgejo::my_prs(fj)?
+                        .into_iter()
+                        .map(|(repo, number)| ItemRef::ForgejoPr {
+                            instance: fj.name.clone(),
+                            repo,
+                            number,
+                        })
+                        .collect())
+                }),
+            ),
+            |i, label| {
+                matches!(i, ItemRef::ForgejoPr { instance, .. } if label == format!("{instance} PRs"))
+            },
+        ));
+    }
+    queries
+}
+
+/// Runs the queries for your open items, one per forge and kind. When one fails, the error is
+/// kept along with what that query found in `previous`, and the other queries still count.
 pub fn discover(cfg: &Config, previous: &Inbox) -> Inbox {
-    let (prs, mrs, work_items) = std::thread::scope(|s| {
-        let prs = s.spawn(|| cfg.ado.as_ref().map_or(Ok(Vec::new()), ado::my_prs));
-        let mrs = s.spawn(|| cfg.gitlab.as_ref().map_or(Ok(Vec::new()), gitlab::my_mrs));
-        let work_items = s.spawn(|| cfg.ado.as_ref().map_or(Ok(Vec::new()), ado::my_work_items));
-        (
-            prs.join().unwrap_or_else(|_| panicked()),
-            mrs.join().unwrap_or_else(|_| panicked()),
-            work_items.join().unwrap_or_else(|_| panicked()),
-        )
+    let queries = queries(cfg);
+    let results: Vec<Result<Vec<ItemRef>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = queries.iter().map(|((_, run), _)| s.spawn(run)).collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| panicked()))
+            .collect()
     });
     let mut inbox = Inbox {
         updated: Some(Utc::now()),
         ..Inbox::default()
     };
-    let mut take =
-        |found: Result<Vec<ItemRef>>, label: &str, kind: fn(&ItemRef) -> bool| match found {
+    for (((label, _), kind), found) in queries.iter().zip(results) {
+        match found {
             Ok(items) => inbox.items.extend(items),
             Err(e) => {
                 inbox.errors.push(format!("{label}: {e:#}"));
                 inbox
                     .items
-                    .extend(previous.items.iter().filter(|i| kind(i)).cloned());
+                    .extend(previous.items.iter().filter(|i| kind(i, label)).cloned());
             }
-        };
-    take(
-        prs.map(|ids| ids.into_iter().map(|id| ItemRef::AdoPr { id }).collect()),
-        "ADO PRs",
-        |i| matches!(i, ItemRef::AdoPr { .. }),
-    );
-    take(
-        mrs.map(|mrs| {
-            mrs.iter()
-                .map(|mr| ItemRef::GitlabMr {
-                    project: gitlab::project_path(mr),
-                    iid: mr.iid,
-                })
-                .collect()
-        }),
-        "GitLab MRs",
-        |i| matches!(i, ItemRef::GitlabMr { .. }),
-    );
-    take(
-        work_items.map(|ids| ids.into_iter().map(|id| ItemRef::WorkItem { id }).collect()),
-        "ADO work items",
-        |i| matches!(i, ItemRef::WorkItem { .. }),
-    );
+        }
+    }
     inbox
 }
 
@@ -139,7 +208,9 @@ pub fn unfiled(
     items.sort_by_key(|i| match i {
         ItemRef::AdoPr { .. } => 0,
         ItemRef::GitlabMr { .. } => 1,
-        _ => 2,
+        ItemRef::GithubPr { .. } => 2,
+        ItemRef::ForgejoPr { .. } => 3,
+        _ => 4,
     });
     items
 }
@@ -154,6 +225,38 @@ mod tests {
             "title": "t", "status": "s", "open": open, "fetched": Utc::now()
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn each_forgejo_query_keeps_only_its_own_instances_items_on_failure() {
+        let cfg = crate::config::parse(
+            "[github]\n\
+             [[forgejo]]\nname = \"A\"\nhost = \"a.example.org\"\n\
+             [[forgejo]]\nname = \"B\"\nhost = \"b.example.org\"\n",
+        )
+        .unwrap();
+        let queries = queries(&cfg);
+        let labels: Vec<_> = queries
+            .iter()
+            .map(|((label, _), _)| label.as_str())
+            .collect();
+        assert_eq!(labels, ["GitHub PRs", "A PRs", "B PRs"]);
+        let on = |instance: &str| ItemRef::ForgejoPr {
+            instance: instance.into(),
+            repo: "o/r".into(),
+            number: 1,
+        };
+        let gh = ItemRef::GithubPr {
+            repo: "o/r".into(),
+            number: 1,
+        };
+        let (_, kind_a) = &queries[1];
+        assert!(kind_a(&on("A"), "A PRs"));
+        assert!(!kind_a(&on("B"), "A PRs"));
+        assert!(!kind_a(&gh, "A PRs"));
+        let (_, kind_gh) = &queries[0];
+        assert!(kind_gh(&gh, "GitHub PRs"));
+        assert!(!kind_gh(&on("A"), "GitHub PRs"));
     }
 
     #[test]

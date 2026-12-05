@@ -12,9 +12,8 @@ use serde_json::{Value, json};
 
 use crate::claude::{self, READ_ONLY_TOOLS};
 use crate::config::{self, Config};
-use crate::model::{Cause, Diagnosis, FailedJob, Item, Source};
+use crate::model::{Cause, Diagnosis, FailedJob, Item};
 use crate::review::{self, safe_name};
-use crate::{ado, gitlab};
 
 const MAX_LINES_PER_JOB: usize = 300;
 const MAX_LOG_BYTES: usize = 60_000;
@@ -41,7 +40,7 @@ struct Fix {
 /// Diagnoses the failed CI run of `item`. Test failures are read in a checkout of the head.
 pub fn run(cfg: &Config, item: &Item, progress: &dyn Fn(&str)) -> Result<Diagnosis> {
     progress("reading logs");
-    let jobs = failed_jobs(cfg, item)?;
+    let jobs = cfg.forge(&item.feed())?.failed_jobs(item)?;
     if jobs.is_empty() {
         bail!("no failed jobs were found");
     }
@@ -92,28 +91,6 @@ pub fn run(cfg: &Config, item: &Item, progress: &dyn Fn(&str)) -> Result<Diagnos
     })
 }
 
-fn failed_jobs(cfg: &Config, item: &Item) -> Result<Vec<FailedJob>> {
-    match item.source {
-        Source::GitLab => gitlab::failed_jobs(cfg.gitlab()?, item),
-        Source::Ado => {
-            let ado = cfg.ado()?;
-            let builds = ado::failed_builds(&ado::policies(ado, item.id)?);
-            if builds.is_empty() {
-                bail!("no failed builds were found");
-            }
-            ado::failed_jobs(ado, &builds)
-        }
-    }
-}
-
-/// `merge request !12` or `pull request 345`.
-fn change(item: &Item) -> String {
-    match item.source {
-        Source::GitLab => format!("merge request !{}", item.id),
-        Source::Ado => format!("pull request {}", item.id),
-    }
-}
-
 fn triage_schema() -> Value {
     json!({
         "type": "object",
@@ -149,7 +126,7 @@ fn triage_prompt(item: &Item, logs: &str) -> String {
          or timeout.\n\n\
          Give a summary of one or two plain sentences that says what failed and why.\n\n\
          ## Logs\n\n{logs}",
-        change = change(item),
+        change = item.change(),
         repo = item.repo,
         title = item.title,
     )
@@ -164,7 +141,7 @@ fn fix_prompt(item: &Item, logs: &str) -> String {
          Give the cause in plain sentences that name the files and functions involved. Give the \
          fix as the concrete change to make, naming the file and function.\n\n\
          ## Logs\n\n{logs}",
-        change = change(item),
+        change = item.change(),
         repo = item.repo,
         title = item.title,
     )
@@ -258,6 +235,7 @@ pub fn load_all() -> Vec<Diagnosis> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Source;
 
     #[test]
     fn ansi_codes_and_carriage_returns_are_removed() {

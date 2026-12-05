@@ -1,0 +1,4 @@
+[
+  { "id": 2001, "html_url": "https://codeberg.org/org/service/pulls/15365#issuecomment-2001", "user": { "login": "forgejo-actions", "full_name": "" }, "original_author": "", "original_author_id": 0, "body": "Please check that the change has a test.", "assets": [], "created_at": "2026-11-22T20:00:00+01:00", "updated_at": "2026-11-22T20:00:00+01:00" },
+  { "id": 2002, "html_url": "https://codeberg.org/org/service/pulls/15365#issuecomment-2002", "user": { "login": "bob", "full_name": "" }, "body": "  ", "created_at": "2026-11-23T08:00:00Z", "updated_at": "2026-11-23T08:00:00Z" }
+]

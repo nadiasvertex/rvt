@@ -89,7 +89,9 @@ pub fn icon(name: IconName, size: f32, color: u32) -> Svg {
 /// What kind of thing an item is: a PR, an MR, a work item, a branch, a file or a link.
 pub fn item(item: &ItemRef) -> IconName {
     match item {
-        ItemRef::AdoPr { .. } => IconName::GitPullRequest,
+        ItemRef::AdoPr { .. } | ItemRef::GithubPr { .. } | ItemRef::ForgejoPr { .. } => {
+            IconName::GitPullRequest
+        }
         ItemRef::GitlabMr { .. } => IconName::GitMerge,
         ItemRef::WorkItem { .. } => IconName::ClipboardList,
         ItemRef::Branch { .. } => IconName::GitBranch,
