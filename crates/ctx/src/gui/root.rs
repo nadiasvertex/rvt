@@ -674,11 +674,19 @@ impl Root {
                     self.toggle_panel(cx);
                 }
             }
-            (Action::NewTerminal | Action::NewClaude | Action::RenameTab | Action::CloseTab, _) => {
+            (
+                Action::NewTerminal
+                | Action::NewClaude
+                | Action::NewBriefedClaude
+                | Action::RenameTab
+                | Action::CloseTab,
+                _,
+            ) => {
                 if let Some(ws) = ws {
                     ws.update(cx, |ws, cx| match action {
                         Action::NewTerminal => ws.new_shell(window, cx),
                         Action::NewClaude => ws.new_claude(window, cx),
+                        Action::NewBriefedClaude => ws.new_briefed_claude(window, cx),
                         Action::RenameTab => ws.rename_active(window, cx),
                         _ => window.dispatch_action(Box::new(super::workspace::CloseTab), cx),
                     });
@@ -2190,8 +2198,13 @@ impl Root {
             Some(plan) => ctx_core::planning::plan_doing_and_next(plan),
             None => (p.written_doing(), p.written_next()),
         };
-        // An answer saved before ctx asked about Doing has none, and says nothing about it.
-        let doing_differs = !a.doing.is_empty() && !same(&a.doing, &written_doing);
+        // An answer saved before ctx asked about Doing has none, and says nothing about it. With
+        // a plan, Claude's Doing is taken once it is the step in progress or the Left off note.
+        let doing_differs = !a.doing.is_empty()
+            && match plan {
+                Some(plan) => !ctx_core::planning::holds_doing(p, plan, &a.doing),
+                None => !same(&a.doing, &written_doing),
+            };
         let written_wait = p
             .wait
             .as_ref()

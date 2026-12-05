@@ -55,7 +55,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// The project as text for a prompt: handoff, items with their state, and recent branch work.
-fn context(project: &Project, since: Option<DateTime<Utc>>) -> String {
+pub(crate) fn context(project: &Project, since: Option<DateTime<Utc>>) -> String {
     let cache = cache::load();
     let mut out = format!(
         "Project: {}\nState: {}\n",

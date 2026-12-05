@@ -28,7 +28,14 @@ use super::view::{TerminalEvent, TerminalView};
 
 actions!(
     ctx,
-    [NewTerminal, NewClaude, CloseTab, NextTab, PreviousTab]
+    [
+        NewTerminal,
+        NewClaude,
+        NewBriefedClaude,
+        CloseTab,
+        NextTab,
+        PreviousTab
+    ]
 );
 
 /// What a tab offers to wait on.
@@ -269,6 +276,36 @@ impl Workspace {
     pub fn new_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.dir.clone();
         self.claude_with(dir, None, window, cx);
+    }
+
+    /// Opens a Claude tab in the project directory that holds where the project stands, so the
+    /// user can say what to do without describing it. Claude opens with a short recap, which
+    /// shows the user what it was given.
+    pub fn new_briefed_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slug = self.slug.clone();
+        let briefing = cx.background_spawn(async move {
+            ctx_core::store::load(&slug).map(|p| ctx_core::prompt::briefing(&p))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let briefing = briefing.await;
+            let _ = this.update_in(cx, |ws, window, cx| match briefing {
+                Ok(text) => {
+                    let script = format!(
+                        "exec {} --append-system-prompt \"$1\" \"$2\"",
+                        ws.claude.command
+                    );
+                    let args = [text, ctx_core::prompt::RECAP.to_string()];
+                    let dir = ws.dir.clone();
+                    let config_dir = ws.claude.config_dir.clone();
+                    ws.claude_run(dir, &script, &args, config_dir.as_deref(), window, cx);
+                }
+                Err(e) => {
+                    ws.error = Some(format!("Could not read the project: {e:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Opens a Claude tab in the project directory that starts with `prompt`.
@@ -820,6 +857,15 @@ impl Workspace {
                     .my(px(6.0))
                     .tooltip(|window, cx| Tooltip::new("New Claude tab  ⌘⇧T").build(window, cx))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
+            )
+            .child(
+                small_button("new-briefed-claude", "+ Claude with context")
+                    .my(px(6.0))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("New Claude tab that knows where the project stands  ⌘⇧C")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|ws, _, window, cx| ws.new_briefed_claude(window, cx))),
             );
         div()
             .h(px(TABS_HEIGHT))
@@ -902,6 +948,11 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(|ws, _: &NewTerminal, window, cx| ws.new_shell(window, cx)))
             .on_action(cx.listener(|ws, _: &NewClaude, window, cx| ws.new_claude(window, cx)))
+            .on_action(
+                cx.listener(|ws, _: &NewBriefedClaude, window, cx| {
+                    ws.new_briefed_claude(window, cx)
+                }),
+            )
             .on_action(cx.listener(|ws, _: &CloseTab, window, cx| ws.close_active(window, cx)))
             .on_action(cx.listener(|ws, _: &NextTab, window, cx| ws.step(true, window, cx)))
             .on_action(cx.listener(|ws, _: &PreviousTab, window, cx| ws.step(false, window, cx)))

@@ -382,15 +382,45 @@ pub fn doing_and_next(project: &Project) -> (String, String) {
 }
 
 /// Whether `text` starts with the ID of the plan's step in progress or of a step ready to do
-/// next, as Claude is asked to write a next step that is a step of the plan.
+/// next, as Claude is asked to write a next step that is a step of the plan, or is the title of
+/// an unfinished step, as when the user added Claude's next step to the plan.
 pub fn names_open_step(plan: &Plan, text: &str) -> bool {
     let Some(first) = text.split(|c: char| !c.is_ascii_alphanumeric()).next() else {
         return false;
     };
-    plan.steps
+    let names_by_id = plan
+        .steps
         .iter()
         .filter(|s| s.status == StepStatus::Doing || plan.is_ready(s))
-        .any(|s| s.id.as_str().eq_ignore_ascii_case(first))
+        .any(|s| s.id.as_str().eq_ignore_ascii_case(first));
+    names_by_id
+        || plan
+            .steps
+            .iter()
+            .filter(|s| !s.status.is_finished())
+            .any(|s| same_words(&s.title, text))
+}
+
+/// Whether Claude's account of what the user is doing is already in the project: it is the
+/// plan's step in progress, or the user kept it as where they left off.
+pub fn holds_doing(project: &Project, plan: &Plan, doing: &str) -> bool {
+    same_words(&plan_doing_and_next(plan).0, doing)
+        || project
+            .left_off
+            .as_ref()
+            .is_some_and(|left| same_words(&left.text, doing))
+}
+
+/// Whether two texts have the same words, ignoring case, spacing and a closing period.
+fn same_words(a: &str, b: &str) -> bool {
+    let normal = |t: &str| {
+        t.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches('.')
+            .to_lowercase()
+    };
+    normal(a) == normal(b)
 }
 
 /// Says that the Left off note is out of date when the plan's current step is no longer the one
@@ -974,6 +1004,40 @@ mod tests {
         assert!(!names_open_step(&plan, "Ask Ana about s1"));
         plan.done(&plan.find_step("s1").unwrap(), "").unwrap();
         assert!(!names_open_step(&plan, "s1 again"));
+    }
+
+    #[test]
+    fn a_next_step_with_the_title_of_an_unfinished_step_names_it() {
+        let mut plan = two_steps();
+        assert!(!names_open_step(&plan, "Ask Ana about the schema"));
+        plan.add_next("Ask Ana about the schema", "").unwrap();
+        assert!(names_open_step(&plan, "ask Ana about  the schema."));
+        let s1 = plan.find_step("s1").unwrap();
+        let title = plan
+            .steps
+            .iter()
+            .find(|s| s.id == s1)
+            .unwrap()
+            .title
+            .clone();
+        plan.done(&s1, "").unwrap();
+        assert!(!names_open_step(&plan, &title));
+    }
+
+    #[test]
+    fn doing_kept_as_left_off_is_held_by_the_project() {
+        let _home = TempHome::new("holds-doing");
+        let plan = two_steps();
+        let mut project = store::create("work", None).unwrap();
+        let doing = "Reading the parser review";
+        assert!(!holds_doing(&project, &plan, doing));
+        project.left_off = Some(store::LeftOff {
+            time: Utc::now(),
+            text: "reading the parser review.".into(),
+            plan: None,
+            step: None,
+        });
+        assert!(holds_doing(&project, &plan, doing));
     }
 
     #[test]
