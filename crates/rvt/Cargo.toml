@@ -1,8 +1,15 @@
 [package]
-name = "rvt"
+name = "nsx-rvt"
+description = "Terminal board for pull and merge requests across Azure DevOps, GitHub, GitLab and Forgejo, with Claude reviews"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "rvt"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true

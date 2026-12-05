@@ -1,8 +1,13 @@
 [package]
-name = "view"
+name = "nsx-view"
+description = "Markdown and comment-thread rendering for rvt's terminal board"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "view"
 
 [dependencies]
 chrono.workspace = true

@@ -1,8 +1,15 @@
 [package]
-name = "ctx"
+name = "nsx-ctx"
+description = "Keeps the pieces of each piece of work together as a project and brings back your place when you return"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[[bin]]
+name = "ctx"
+path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true

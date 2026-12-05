@@ -1300,37 +1300,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ctx"
-version = "0.9.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "async-channel",
- "chrono",
- "ctx-core",
- "gpui-kit",
- "libc",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "serde_json",
-]
-
-[[package]]
-name = "ctx-core"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs 7.0.0",
- "forge",
- "rusqlite",
- "serde",
- "serde_json",
- "toml 1.1.8+spec-1.1.0",
-]
-
-[[package]]
 name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1951,19 +1920,6 @@ name = "foreign-types-shared"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
-
-[[package]]
-name = "forge"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs 7.0.0",
- "serde",
- "serde_json",
- "toml 1.1.8+spec-1.1.0",
- "ureq",
-]
 
 [[package]]
 name = "form_urlencoded"
@@ -4704,6 +4660,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsx-ctx"
+version = "0.9.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "async-channel",
+ "chrono",
+ "gpui-kit",
+ "libc",
+ "nsx-ctx-core",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde_json",
+]
+
+[[package]]
+name = "nsx-ctx-core"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs 7.0.0",
+ "nsx-forge",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "toml 1.1.8+spec-1.1.0",
+]
+
+[[package]]
+name = "nsx-forge"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs 7.0.0",
+ "serde",
+ "serde_json",
+ "toml 1.1.8+spec-1.1.0",
+ "ureq",
+]
+
+[[package]]
+name = "nsx-rvt"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs 7.0.0",
+ "nsx-forge",
+ "nsx-view",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "toml 1.1.8+spec-1.1.0",
+ "unicode-width",
+]
+
+[[package]]
+name = "nsx-view"
+version = "0.9.0"
+dependencies = [
+ "chrono",
+ "nsx-forge",
+ "pulldown-cmark",
+ "ratatui",
+ "unicode-width",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6599,22 +6626,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rvt"
-version = "0.9.0"
-dependencies = [
- "anyhow",
- "chrono",
- "dirs 7.0.0",
- "forge",
- "ratatui",
- "serde",
- "serde_json",
- "toml 1.1.8+spec-1.1.0",
- "unicode-width",
- "view",
-]
-
-[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8121,17 +8132,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "view"
-version = "0.9.0"
-dependencies = [
- "chrono",
- "forge",
- "pulldown-cmark",
- "ratatui",
- "unicode-width",
-]
 
 [[package]]
 name = "vswhom"

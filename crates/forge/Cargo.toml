@@ -1,8 +1,13 @@
 [package]
-name = "forge"
+name = "nsx-forge"
+description = "Azure DevOps, GitLab, GitHub, Forgejo, git and Claude clients shared by rvt and ctx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "forge"
 
 [dependencies]
 anyhow.workspace = true
