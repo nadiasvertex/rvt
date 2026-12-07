@@ -71,7 +71,6 @@ pub enum Action {
     TogglePanel,
     ToggleSidebar,
     ShowJournal,
-    WhatsNext,
     EditHandoff,
     AddItem,
     OpenPlan,
@@ -96,7 +95,6 @@ impl Action {
             Action::TogglePanel => "Show or hide the panel",
             Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
-            Action::WhatsNext => "What's next?",
             Action::EditHandoff => "Edit the handoff",
             Action::AddItem => "Add an unfiled item to the project",
             Action::OpenPlan => "Open the plan",
@@ -140,7 +138,6 @@ pub fn actions(query: &str, state: Option<State>, has_plan: bool) -> Vec<Action>
             Action::CloseTab,
             Action::TogglePanel,
             Action::ShowJournal,
-            Action::WhatsNext,
             Action::EditHandoff,
             Action::AddItem,
         ]);

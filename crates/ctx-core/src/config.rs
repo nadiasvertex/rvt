@@ -60,10 +60,9 @@ config_dir = ""
 # The command that starts a new Claude session.
 command = "claude"
 # Claude model aliases or full names. Summaries after a freeze and briefs on a thaw use
-# summary_model. ctx import uses import_model. What's next? in the app uses next_model.
+# summary_model. ctx import uses import_model.
 summary_model = "haiku"
 import_model = "sonnet"
-next_model = "sonnet"
 # r on a PR or MR asks respond_model to judge the threads that wait on you, plan fixes and
 # draft replies.
 respond_model = "opus"
@@ -197,8 +196,6 @@ pub struct ClaudeConfig {
     pub summary_model: String,
     pub import_model: String,
     pub respond_model: String,
-    /// The model that works out what's next for a project.
-    pub next_model: String,
     pub summarize_on_freeze: bool,
 }
 
@@ -210,7 +207,6 @@ impl Default for ClaudeConfig {
             summary_model: "haiku".into(),
             import_model: "sonnet".into(),
             respond_model: "opus".into(),
-            next_model: "sonnet".into(),
             summarize_on_freeze: true,
         }
     }

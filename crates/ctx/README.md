@@ -68,27 +68,13 @@ to take that step. The prompt lists the project's items and files and tells Clau
 with it in a new tab of the project.
 
 The wait dialog lists what ctx can watch: any activity, CI or a merge on each open PR or MR, any
-activity on or the end of each open work item, a Claude session stopping, and a few times. Claude's
-suggestion from What's next? comes first when there is one. The last row takes any text in the
-form `ctx wait` takes. When ctx cannot check what you typed, the dialog warns that no alarm will
-be set, and you remove the wait yourself. Setting a wait returns to the home view, where the
+activity on or the end of each open work item, a Claude session stopping, and a few times. The
+last row takes any text in the form `ctx wait` takes. When ctx cannot check what you typed, the
+dialog warns that no alarm will be set, and you remove the wait yourself. Setting a wait returns to the home view, where the
 project now shows under Waiting, and a note names what it waits on.
 
 Mark done… asks first, since it closes the project's tabs and ends what runs in them. In any
 dialog, Escape cancels and ⌘↩ runs the main button, which shows ⌘↩.
-
-What's next? in the panel, or in the palette, asks Claude where the project stands. ctx first
-refetches the project's items that it has not fetched in the last two minutes, then hands Claude
-those states with the handoff, the recent journal, the newest notes and the running Claude
-sessions as text. Claude runs with no tools, so it fetches and reads nothing itself. The panel
-shows where the work stands, what it waits on, what you are doing, the next step, and whether the
-handoff you wrote still matches. Update the handoff takes Claude's Doing and Next together. You can
-also wait on what Claude suggests, or clear a wait that no longer applies, or choose Keep mine to
-leave your handoff as it is. The answer is kept until you check again. Once the handoff matches
-the answer, or you keep yours, the card folds to one line with when Claude checked, and Show
-opens it again. Taking the answer's handoff or wait counts as matching once nothing else is left
-to take, and Wait on returns to the home view with a note, as the wait dialog does. When one of the items changes state after the check, or an item is added, the
-card opens, names the change and dims the answer until you check again. It uses the `next_model` setting, Sonnet unless you change it.
 
 Clicking a PR or MR in the panel opens it in a tab with its title, state, branches, reviewers,
 description and comment threads. Resolved threads are folded away, and Open on the web shows the
@@ -98,8 +84,7 @@ thread on the PR's page.
 
 Hovering over an open PR, MR or work item in the panel shows a Wait button. It opens the wait
 dialog with only what ctx can watch on that item: any activity, CI finishing on a PR or MR, and
-the item closing, with Claude's suggestion first when it is about the item. The button stays in
-view, as Waiting, while the project waits on the item.
+the item closing. The button stays in view, as Waiting, while the project waits on the item.
 
 Ask Claude reads the open threads that wait on you, judges each comment against the code in a
 checkout of the branch, plans a fix and drafts a reply. You edit the drafts and check the ones to

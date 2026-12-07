@@ -171,15 +171,14 @@ pub fn choice_title(condition: &Condition) -> String {
     }
 }
 
-/// The waits the dialog offers for a project: Claude's suggestion, if it has one, then what
-/// ctx can watch on each open item, a Claude session, and a few times.
+/// The waits the dialog offers for a project: what ctx can watch on each open item, a Claude
+/// session, and a few times.
 pub fn wait_choices(
     project: &Project,
     items: &BTreeMap<String, ItemState>,
-    suggested: Option<&str>,
     now: DateTime<Utc>,
 ) -> Vec<Choice> {
-    let mut choices = suggestion(project, suggested, |_| true);
+    let mut choices = Vec::new();
     for item in project.refs() {
         let state = items.get(&item.key());
         if state.is_some_and(|s| !s.open) {
@@ -205,33 +204,9 @@ pub fn wait_choices(
     first_of_each(choices)
 }
 
-/// The waits the dialog offers for one item: Claude's suggestion when it watches this item, then
-/// what ctx can watch on it.
-pub fn item_wait_choices(
-    project: &Project,
-    item: &ItemRef,
-    items: &BTreeMap<String, ItemState>,
-    suggested: Option<&str>,
-) -> Vec<Choice> {
-    let key = item.key();
-    let mut choices = suggestion(project, suggested, |c| c.item() == Some(key.as_str()));
-    choices.extend(item_choices(item, items.get(&key)));
-    first_of_each(choices)
-}
-
-/// Claude's suggested wait as a choice, when it parses and `keep` accepts it.
-fn suggestion(
-    project: &Project,
-    suggested: Option<&str>,
-    keep: impl Fn(&Condition) -> bool,
-) -> Vec<Choice> {
-    match suggested.map(|s| parse_wait(project, s)) {
-        Some(Ok(Some(condition))) if keep(&condition) => vec![Choice {
-            condition,
-            detail: "Claude suggested this when it last checked the project.".into(),
-        }],
-        _ => Vec::new(),
-    }
+/// The waits the dialog offers for one item: what ctx can watch on it.
+pub fn item_wait_choices(item: &ItemRef, items: &BTreeMap<String, ItemState>) -> Vec<Choice> {
+    item_choices(item, items.get(&item.key()))
 }
 
 /// What ctx can watch on an item: activity, CI on a PR or MR, and the item closing.
@@ -265,7 +240,7 @@ fn item_choices(item: &ItemRef, state: Option<&ItemState>) -> Vec<Choice> {
         .collect()
 }
 
-/// Claude's suggestion may also be one of the item waits; keep only the first.
+/// Keeps only the first of the choices that describe the same wait.
 fn first_of_each(mut choices: Vec<Choice>) -> Vec<Choice> {
     let mut seen = std::collections::HashSet::new();
     choices.retain(|c| seen.insert(c.condition.describe()));
@@ -1714,40 +1689,39 @@ mod tests {
             ("pr-4711".to_string(), state(true)),
             ("pr-4712".to_string(), state(false)),
         ]);
-        let choices = wait_choices(&project, &items, Some("ci 4711"), chrono::Utc::now());
+        let choices = wait_choices(&project, &items, chrono::Utc::now());
         let titles: Vec<String> = choices.iter().map(|c| choice_title(&c.condition)).collect();
         assert_eq!(
             &titles[..6],
             [
-                "CI to finish on PR 4711",
                 "Any activity on PR 4711",
+                "CI to finish on PR 4711",
                 "PR 4711 to merge or close",
                 "Any activity on #99",
                 "#99 to be done or closed",
                 "Claude to stop or ask for input",
             ]
         );
-        assert_eq!(choices[1].detail, "Fix the parser");
+        assert_eq!(choices[0].detail, "Fix the parser");
         assert_eq!(choices.len(), 9);
         assert!(titles[6..].iter().all(|t| t.starts_with("Until ")));
 
-        let titles = |item: ItemRef, suggested: Option<&str>| -> Vec<String> {
-            item_wait_choices(&project, &item, &items, suggested)
+        let titles = |item: ItemRef| -> Vec<String> {
+            item_wait_choices(&item, &items)
                 .iter()
                 .map(|c| choice_title(&c.condition))
                 .collect()
         };
         assert_eq!(
-            titles(ItemRef::AdoPr { id: 4711 }, Some("closed 4711")),
+            titles(ItemRef::AdoPr { id: 4711 }),
             [
-                "PR 4711 to merge or close",
                 "Any activity on PR 4711",
                 "CI to finish on PR 4711",
+                "PR 4711 to merge or close",
             ]
         );
-        // A suggestion about another item stays out of this item's list.
         assert_eq!(
-            titles(ItemRef::WorkItem { id: 99 }, Some("ci 4711")),
+            titles(ItemRef::WorkItem { id: 99 }),
             ["Any activity on #99", "#99 to be done or closed"]
         );
     }

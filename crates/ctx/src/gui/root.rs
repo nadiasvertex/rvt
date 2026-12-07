@@ -1,12 +1,11 @@
 //! The app's window: a header, the project sidebar, the home view or the selected project's
 //! workspace, and the project panel.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
-use ctx_core::brief::{self, Assessment, Check};
 use ctx_core::config::Config;
 use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
@@ -14,7 +13,6 @@ use ctx_core::ops;
 use ctx_core::order::{self, Group};
 use ctx_core::plan::{Plan, Step, StepStatus};
 use ctx_core::store::{Project, State};
-use ctx_core::wait;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -118,12 +116,6 @@ fn sidebar_hidden_path() -> std::path::PathBuf {
     ctx_core::store::home().join("sidebar-hidden")
 }
 
-/// What a "What's next?" check sends back while it runs.
-enum Assessing {
-    Check(Check),
-    Done(anyhow::Result<Assessment>),
-}
-
 /// How much of the window's left side the sidebar takes.
 fn sidebar_width(sidebar_open: bool) -> f32 {
     if sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
@@ -142,10 +134,6 @@ pub struct Root {
     selected: Option<String>,
     /// Whether the project list shows on the left.
     sidebar_open: bool,
-    /// The projects whose "What's next?" check is running, with its stage.
-    assessing: HashMap<String, Check>,
-    /// The projects whose folded "What's next?" answer the user opened to read.
-    next_open: HashSet<String>,
     panel_open: bool,
     /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
@@ -294,8 +282,6 @@ impl Root {
             snapshot: Snapshot::default(),
             selected,
             sidebar_open: !sidebar_hidden_path().exists(),
-            assessing: HashMap::new(),
-            next_open: HashSet::new(),
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
@@ -658,7 +644,6 @@ impl Root {
             (Action::NewProject, _) => self.new_project(window, cx),
             (Action::TogglePanel, _) => self.toggle_panel(cx),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(cx),
-            (Action::WhatsNext, Some(s)) => self.assess(&s, cx),
             (Action::Freeze, Some(s)) => self.freeze(&s, window, cx),
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
@@ -748,19 +733,9 @@ impl Root {
         self.show_dialog(dialog, window, cx);
     }
 
-    /// What the project can wait on, with Claude's suggestion first when there is one.
+    /// What the project can wait on.
     fn wait_choices(&self, project: &Project) -> Vec<dialogs::Choice> {
-        dialogs::wait_choices(
-            project,
-            &self.snapshot.cache.items,
-            self.suggested_wait(&project.slug),
-            Utc::now(),
-        )
-    }
-
-    /// The wait Claude suggested when it last checked the project.
-    fn suggested_wait(&self, slug: &str) -> Option<&str> {
-        self.snapshot.assessments.get(slug)?.wait.as_deref()
+        dialogs::wait_choices(project, &self.snapshot.cache.items, Utc::now())
     }
 
     fn wait(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -827,12 +802,7 @@ impl Root {
             return;
         };
         let bridge = self.bridge.clone();
-        let choices = dialogs::item_wait_choices(
-            &project,
-            item,
-            &self.snapshot.cache.items,
-            self.suggested_wait(slug),
-        );
+        let choices = dialogs::item_wait_choices(item, &self.snapshot.cache.items);
         let title = format!("Wait on {} in {}", item.label(), project.name);
         let dialog = cx.new(|cx| WaitDialog::new(project, title, choices, bridge, window, cx));
         self.show_dialog(dialog, window, cx);
@@ -1099,13 +1069,7 @@ impl Root {
     /// The panel's buttons for the project's state.
     fn actions(&self, p: &Project, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let frozen = p.state == State::Frozen;
-        let (a, b, c, d) = (
-            p.slug.clone(),
-            p.slug.clone(),
-            p.slug.clone(),
-            p.slug.clone(),
-        );
-        let checking = self.assessing.contains_key(&p.slug);
+        let (a, b, c) = (p.slug.clone(), p.slug.clone(), p.slug.clone());
         div()
             .flex()
             .gap(px(6.0))
@@ -1128,18 +1092,6 @@ impl Root {
             .child(
                 button("act-done", "Mark done…")
                     .on_click(cx.listener(move |root, _, window, cx| root.done(&c, window, cx))),
-            )
-            .child(
-                button(
-                    "act-next",
-                    if checking {
-                        "Checking…"
-                    } else {
-                        "What's next?"
-                    },
-                )
-                .ml_auto()
-                .on_click(cx.listener(move |root, _, _, cx| root.assess(&d, cx))),
             )
     }
 
@@ -2032,416 +1984,6 @@ impl Root {
         cx.notify();
     }
 
-    /// Asks Claude where the project stands and what to do next, in the background. The panel
-    /// shows the stages and then the answer.
-    fn assess(&mut self, slug: &str, cx: &mut Context<Self>) {
-        if self.assessing.contains_key(slug) {
-            return;
-        }
-        let Some(config) = self.config.as_ref().clone() else {
-            self.toast(
-                "ctx has no config, so Claude cannot check the project.".into(),
-                cx,
-            );
-            return;
-        };
-        self.assessing.insert(slug.to_string(), Check::Refreshing);
-        cx.notify();
-        let (tx, rx) = async_channel::unbounded();
-        let s = slug.to_string();
-        cx.background_spawn(async move {
-            let check_tx = tx.clone();
-            let result = brief::assess(&config, &s, &move |c| {
-                let _ = check_tx.try_send(Assessing::Check(c));
-            });
-            let _ = tx.try_send(Assessing::Done(result));
-        })
-        .detach();
-        let s = slug.to_string();
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            while let Ok(message) = rx.recv().await {
-                let done = matches!(message, Assessing::Done(_));
-                let _ = this.update(cx, |root, cx| {
-                    match message {
-                        Assessing::Check(c) => {
-                            root.assessing.insert(s.clone(), c);
-                        }
-                        Assessing::Done(result) => {
-                            root.assessing.remove(&s);
-                            root.next_open.remove(&s);
-                            match result {
-                                Ok(a) => {
-                                    root.snapshot.assessments.insert(s.clone(), a);
-                                }
-                                Err(e) => {
-                                    root.toast(format!("Could not work out what's next: {e:#}"), cx)
-                                }
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if done {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Sets the project's wait condition from its shell form, as `ctx wait` takes it.
-    /// Goes home once the wait is set, as the wait dialog does, so the project is seen moving
-    /// to Waiting.
-    fn set_wait_text(
-        &mut self,
-        slug: &str,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (s, bridge) = (slug.to_string(), self.bridge.clone());
-        let task = cx.background_spawn(async move {
-            let project = ctx_core::store::load(&s)?;
-            let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-            let condition = wait::parse_shell(&words, |arg| ops::find_item(&project, arg))
-                .map_err(anyhow::Error::msg)?;
-            let note = format!("{} waits on {}.", project.name, condition.describe());
-            ops::set_wait(&bridge, &s, Some(condition))?;
-            anyhow::Ok(note)
-        });
-        self.finish_wait(task, window, cx);
-    }
-
-    /// Records that the user took something from the project's last "What's next?" answer.
-    fn act_on_answer(&mut self, slug: &str, cx: &mut Context<Self>) {
-        match brief::act_on_answer(slug) {
-            Ok(a) => {
-                self.snapshot.assessments.insert(slug.to_string(), a);
-                self.next_open.remove(slug);
-            }
-            Err(e) => self.toast(
-                format!("Could not save that you used the answer: {e:#}"),
-                cx,
-            ),
-        }
-        cx.notify();
-    }
-
-    /// The "What's next?" card at the top of the panel: the running check's stage, or the
-    /// last answer with buttons to use it.
-    fn whats_next(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Option<Div> {
-        let card = div()
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(8.0))
-            .bg(rgb(RAISED))
-            .flex()
-            .flex_col()
-            .gap(px(8.0));
-        if let Some(check) = self.assessing.get(&p.slug) {
-            return Some(
-                section("What's next").child(
-                    card.child(
-                        div()
-                            .text_color(rgb(SECONDARY))
-                            .child(format!("{}…", check.label())),
-                    ),
-                ),
-            );
-        }
-        let a = self.snapshot.assessments.get(&p.slug)?;
-        let mut card = card.child(
-            div()
-                .text_size(px(SIZE_SM))
-                .text_color(rgb(MUTED))
-                .child(format!("Claude checked {}", text::ago(a.time, now))),
-        );
-        // Items that changed since the check make the answer out of date: say what changed and
-        // dim the answer until it is checked again.
-        let changes = a.changes(p, &self.snapshot.cache.items);
-        let behind = !changes.is_empty();
-        if behind {
-            card = card.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(WAIT))
-                    .text_size(px(SIZE_SM))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_color(rgb(WAIT))
-                            .child("This answer may be out of date. Since Claude checked:"),
-                    )
-                    .children(changes.into_iter().map(|c| div().child(c))),
-            );
-        }
-        if !a.status.is_empty() {
-            card = card.child(
-                div()
-                    .when(behind, |d| d.text_color(rgb(SECONDARY)))
-                    .child(text::plain(&a.status)),
-            );
-        }
-        let mut fields = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .when(behind, |d| d.opacity(0.6));
-        // With an active plan, its steps are what the user is doing and does next.
-        let plan = self.snapshot.plans.get(&p.slug);
-        let (written_doing, written_next) = match plan {
-            Some(plan) => ctx_core::planning::plan_doing_and_next(plan),
-            None => (p.written_doing(), p.written_next()),
-        };
-        // An answer saved before ctx asked about Doing has none, and says nothing about it. With
-        // a plan, Claude's Doing is taken once it is the step in progress or the Left off note.
-        let doing_differs = !a.doing.is_empty()
-            && match plan {
-                Some(plan) => !ctx_core::planning::holds_doing(p, plan, &a.doing),
-                None => !same(&a.doing, &written_doing),
-            };
-        let written_wait = p
-            .wait
-            .as_ref()
-            .filter(|w| w.is_waiting())
-            .map(|w| w.condition.describe())
-            .unwrap_or_default();
-        // What the user wrote beside what Claude finds, for the rows that differ.
-        let mut rows = Vec::new();
-        if doing_differs {
-            rows.push(("Doing", written_doing.clone(), a.doing.clone()));
-        }
-        rows.push(("Next", written_next.clone(), a.next.clone()));
-        rows.push(("Waiting on", written_wait.clone(), a.waiting_on.clone()));
-        let rows: Vec<_> = rows
-            .into_iter()
-            .filter(|(_, wrote, says)| !same(wrote, says))
-            .collect();
-        // Once the user takes Claude's Doing, Next and wait, the handoff matches, whatever the
-        // check found. An answer without Doing cannot tell, since its note may be about Doing.
-        let settled = !a.doing.is_empty() && rows.is_empty();
-        let names_step =
-            plan.is_some_and(|plan| ctx_core::planning::names_open_step(plan, &a.next));
-        let next_differs = !a.next.is_empty() && !names_step && !same(&a.next, &written_next);
-        let waiting = p.wait.as_ref().is_some_and(|w| w.is_waiting());
-        let current_wait = p
-            .wait
-            .as_ref()
-            .filter(|w| w.is_waiting())
-            .map(|w| w.condition.describe());
-        // The suggested wait is offered until the project waits on it.
-        let suggested_wait = a.wait.clone().filter(|text| {
-            let already = dialogs::parse_wait(p, text)
-                .ok()
-                .flatten()
-                .is_some_and(|c| Some(c.describe()) == current_wait);
-            !already && (!waiting || !a.handoff_current)
-        });
-        // Claude finds nothing to wait on, so the written wait is out of date.
-        let stale_wait = waiting && !a.handoff_current && a.waiting_on.is_empty();
-        let nothing_to_take =
-            !doing_differs && !next_differs && suggested_wait.is_none() && !stale_wait;
-        // Once the user takes what the answer offers, the handoff matches it, even where Claude's
-        // words for the wait differ from how ctx describes it.
-        let matches = nothing_to_take && (a.handoff_current || settled || a.acted);
-        // An answer that matches the handoff, or that the user kept their own over, folds to one
-        // line until its items change or the user opens it.
-        let folds = !behind && (matches || a.kept);
-        let open = self.next_open.contains(&p.slug);
-        if folds && !open {
-            let verdict = if matches {
-                "matches your handoff"
-            } else {
-                "you kept your handoff"
-            };
-            let (s, t) = (p.slug.clone(), p.slug.clone());
-            return Some(
-                section("What's next").child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(RAISED))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(SIZE_SM))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "Claude checked {} · {verdict}",
-                                    text::ago(a.time, now)
-                                )),
-                        )
-                        .child(button("next-show", "Show").on_click(cx.listener(
-                            move |root, _, _, cx| {
-                                root.next_open.insert(s.clone());
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            button("next-again", "Check again")
-                                .on_click(cx.listener(move |root, _, _, cx| root.assess(&t, cx))),
-                        ),
-                ),
-            );
-        }
-        if a.handoff_current || settled || matches {
-            if !a.waiting_on.is_empty() {
-                fields = fields.child(field("Waiting on", &a.waiting_on));
-            }
-            if doing_differs {
-                fields = fields.child(field("Doing", &a.doing));
-            }
-            if same(&a.next, &written_next) {
-                fields = fields.child(muted_field("Next", "Same as your handoff, below."));
-            } else if !a.next.is_empty() {
-                fields = fields.child(field("Next", &a.next));
-            }
-        } else {
-            fields = fields.child(
-                div()
-                    .text_color(rgb(WAIT))
-                    .child("Your handoff no longer matches."),
-            );
-            // When every row matches, only Claude's note says what differs.
-            if !rows.is_empty() {
-                fields = fields.child(compare(rows));
-            }
-            if same(&a.next, &written_next) && !a.next.is_empty() {
-                fields = fields.child(muted_field("Next", "Same as your handoff, below."));
-            }
-            if !a.handoff_note.is_empty() {
-                fields = fields.child(
-                    div()
-                        .text_size(px(SIZE_SM))
-                        .text_color(rgb(SECONDARY))
-                        .child(a.handoff_note.clone()),
-                );
-            }
-        }
-        card = card.child(fields);
-        let mut buttons = div().flex().flex_wrap().gap(px(6.0)).text_size(px(SIZE_SM));
-        if let Some(plan) = plan {
-            // The plan keeps its steps: Claude's next step is added to it, and Claude's Doing
-            // becomes where the user left off.
-            if next_differs {
-                let (s, plan, title) = (p.slug.clone(), plan.slug.clone(), a.next.clone());
-                buttons = buttons.child(button("next-add", "Add as the next step").on_click(
-                    cx.listener(move |root, _, _, cx| {
-                        root.act_on_answer(&s, cx);
-                        let (s, plan, title) = (s.clone(), plan.clone(), title.clone());
-                        root.run_op("add the step", cx, move |_| {
-                            let stamp = ctx_core::plan::Stamp {
-                                time: Utc::now(),
-                                author: ctx_core::plan::Author::User,
-                            };
-                            ctx_core::planning::change(&s, &plan, &stamp, |p| {
-                                p.add_next(&title, "")
-                            })
-                            .map(|_| ())
-                        });
-                    }),
-                ));
-            }
-            if doing_differs {
-                let (s, doing) = (p.slug.clone(), a.doing.clone());
-                buttons = buttons.child(button("next-left-off", "Use as Left off").on_click(
-                    cx.listener(move |root, _, _, cx| {
-                        root.act_on_answer(&s, cx);
-                        let (s, doing) = (s.clone(), doing.clone());
-                        root.run_op("update where you left off", cx, move |_| {
-                            ops::set_left_off(&s, &doing)
-                        });
-                    }),
-                ));
-            }
-        } else if doing_differs || next_differs {
-            // Takes Claude's Doing and Next together, keeping what the user wrote where Claude
-            // says nothing.
-            let s = p.slug.clone();
-            let doing = if a.doing.is_empty() {
-                written_doing.clone()
-            } else {
-                a.doing.clone()
-            };
-            let next = if a.next.is_empty() {
-                written_next.clone()
-            } else {
-                a.next.clone()
-            };
-            buttons = buttons.child(button("next-use", "Update the handoff").on_click(
-                cx.listener(move |root, _, _, cx| {
-                    root.act_on_answer(&s, cx);
-                    let (s, doing, next) = (s.clone(), doing.clone(), next.clone());
-                    root.run_op("update the handoff", cx, move |_| {
-                        ops::set_handoff(&s, &doing, &next)
-                    });
-                }),
-            ));
-        }
-        if let Some(text) = suggested_wait {
-            let s = p.slug.clone();
-            buttons = buttons.child(button("next-wait", format!("Wait on {text}")).on_click(
-                cx.listener(move |root, _, window, cx| {
-                    root.act_on_answer(&s, cx);
-                    root.set_wait_text(&s, text.clone(), window, cx)
-                }),
-            ));
-        } else if stale_wait {
-            let s = p.slug.clone();
-            buttons = buttons.child(button("next-clear", "Clear the wait").on_click(cx.listener(
-                move |root, _, _, cx| {
-                    root.act_on_answer(&s, cx);
-                    let s = s.clone();
-                    root.run_op("clear the wait", cx, move |bridge| {
-                        ops::set_wait(bridge, &s, None)
-                    });
-                },
-            )));
-        }
-        if folds {
-            let s = p.slug.clone();
-            buttons = buttons.child(button("next-hide", "Hide").on_click(cx.listener(
-                move |root, _, _, cx| {
-                    root.next_open.remove(&s);
-                    cx.notify();
-                },
-            )));
-        } else if !behind {
-            let s = p.slug.clone();
-            buttons = buttons.child(button("next-keep", "Keep mine").on_click(cx.listener(
-                move |root, _, _, cx| {
-                    match brief::keep_handoff(&s) {
-                        Ok(a) => {
-                            root.snapshot.assessments.insert(s.clone(), a);
-                            root.next_open.remove(&s);
-                        }
-                        Err(e) => root.toast(format!("Could not keep your handoff: {e:#}"), cx),
-                    }
-                    cx.notify();
-                },
-            )));
-        }
-        let s = p.slug.clone();
-        let again = if behind {
-            primary("next-again", "Check again")
-        } else {
-            button("next-again", "Check again")
-        };
-        buttons =
-            buttons.child(again.on_click(cx.listener(move |root, _, _, cx| root.assess(&s, cx))));
-        Some(section("What's next").child(card.child(buttons)))
-    }
-
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
         self.panel_open = !self.panel_open;
         cx.notify();
@@ -2792,10 +2334,6 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(20.0));
-
-        if let Some(card) = self.whats_next(p, now, cx) {
-            body = body.child(card);
-        }
 
         // Handoff. With an active plan the plan says where the work is, and the handoff adds
         // where the user left off.
@@ -3404,57 +2942,9 @@ fn field(label: &str, value: &str) -> impl IntoElement + use<> {
         .child(div().flex_1().min_w(px(0.0)).child(text::plain(value)))
 }
 
-/// Whether two texts say the same, ignoring case, spacing and a final full stop.
-fn same(a: &str, b: &str) -> bool {
-    let norm = |s: &str| {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .trim_end_matches('.')
-            .to_lowercase()
-    };
-    norm(a) == norm(b)
-}
-
 /// A field whose value is a remark rather than content, in a quieter color.
 fn muted_field(label: &str, value: &str) -> impl IntoElement + use<> {
     colored_field(label, value, SECONDARY)
-}
-
-/// Rows of what the user wrote beside what Claude says, under two headings.
-fn compare(rows: Vec<(&str, String, String)>) -> impl IntoElement + use<> {
-    let or_nothing = |s: String| {
-        if s.trim().is_empty() {
-            "Nothing".to_string()
-        } else {
-            text::plain(&s)
-        }
-    };
-    let row = |label: Div, wrote: Div, says: Div| {
-        div()
-            .flex()
-            .gap(px(10.0))
-            .child(
-                label
-                    .w(px(LABEL_WIDTH))
-                    .flex_none()
-                    .text_color(rgb(SECONDARY)),
-            )
-            .child(wrote.flex_1().min_w(px(0.0)))
-            .child(says.flex_1().min_w(px(0.0)))
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(row(div(), heading("You wrote"), heading("Claude says")))
-        .children(rows.into_iter().map(|(label, wrote, says)| {
-            row(
-                div().child(label.to_string()),
-                div().text_color(rgb(SECONDARY)).child(or_nothing(wrote)),
-                div().child(or_nothing(says)),
-            )
-        }))
 }
 
 fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use<> {
