@@ -10,7 +10,7 @@ test: check-core
 check-core:
     #!/usr/bin/env bash
     set -euo pipefail
-    found=$(cargo tree -p ctx-core -e normal --prefix none | grep -E '^(ratatui|crossterm|view|gpui|gpui-kit|gpui-component) ' | sort -u || true)
+    found=$(cargo tree -p nsx-ctx-core -e normal --prefix none | grep -E '^(ratatui|crossterm|nsx-view|gpui|gpui-kit|gpui-component) ' | sort -u || true)
     if [ -n "$found" ]; then
       echo "ctx-core must not depend on UI crates, but depends on:" >&2
       echo "$found" >&2
@@ -43,6 +43,7 @@ bump-version part:
     esac
     next="$major.$minor.$patch"
     sed -E -i.bak "/^\[workspace\.package\]/,/^\[/ s/^version = \"[0-9.]+\"/version = \"$next\"/" Cargo.toml
+    sed -E -i.bak "s|(path = \"crates/[^\"]+\", version = )\"$current\"|\1\"$next\"|" Cargo.toml
     rm Cargo.toml.bak
     cargo update --workspace --offline --quiet
     echo "$current -> $next"
