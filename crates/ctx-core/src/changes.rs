@@ -9,6 +9,8 @@ use crate::store::Note;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
     pub label: String,
+    /// The item's title, to show beside a label that is only a number.
+    pub title: Option<String>,
     pub text: String,
     pub tone: Tone,
 }
@@ -30,6 +32,7 @@ pub fn diff(
         let mut push = |text: String, tone: Tone| {
             changes.push(Change {
                 label: label.clone(),
+                title: Some(new.title.clone()).filter(|t| !t.is_empty()),
                 text,
                 tone,
             })
@@ -85,6 +88,19 @@ pub fn diff(
     changes
 }
 
+/// Changes gathered under their labels, in the order each label first appears, so the changes
+/// to one item or plan read together.
+pub fn by_label(changes: &[Change]) -> Vec<(&str, Vec<&Change>)> {
+    let mut groups: Vec<(&str, Vec<&Change>)> = Vec::new();
+    for c in changes {
+        match groups.iter_mut().find(|(label, _)| *label == c.label) {
+            Some((_, group)) => group.push(c),
+            None => groups.push((&c.label, vec![c])),
+        }
+    }
+    groups
+}
+
 /// Notes captured after `since`, as changes.
 pub fn new_notes(notes: &[Note], since: Option<DateTime<Utc>>) -> Vec<Change> {
     let Some(since) = since else {
@@ -95,6 +111,7 @@ pub fn new_notes(notes: &[Note], since: Option<DateTime<Utc>>) -> Vec<Change> {
         .filter(|n| n.captured > since)
         .map(|n| Change {
             label: "note".into(),
+            title: None,
             text: n.title.clone(),
             tone: Tone::Neutral,
         })
@@ -152,7 +169,13 @@ mod tests {
         });
         let before = BTreeMap::from([(key.clone(), old)]);
         let after = BTreeMap::from([(key, new)]);
-        let texts: Vec<String> = diff(&[&mr], &before, &after)
+        let found = diff(&[&mr], &before, &after);
+        assert!(
+            found
+                .iter()
+                .all(|c| c.title.as_deref() == Some("Serialize tables"))
+        );
+        let texts: Vec<String> = found
             .into_iter()
             .map(|c| format!("{}: {}", c.label, c.text))
             .collect();
@@ -164,6 +187,35 @@ mod tests {
                 "parser!1431: conflicts with its target",
                 "parser!1431: 2 new comments, last from jdoe: looks good",
                 "parser!1431: new commits",
+            ]
+        );
+    }
+
+    #[test]
+    fn changes_group_by_label_in_order_of_first_appearance() {
+        let change = |label: &str, text: &str| Change {
+            label: label.into(),
+            title: None,
+            text: text.into(),
+            tone: Tone::Neutral,
+        };
+        let changes = [
+            change("!1", "CI failed"),
+            change("note", "lunch"),
+            change("!1", "new commits"),
+            change("note", "tea"),
+            change("!2", "merged"),
+        ];
+        let groups: Vec<(&str, Vec<&str>)> = by_label(&changes)
+            .into_iter()
+            .map(|(label, cs)| (label, cs.iter().map(|c| c.text.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                ("!1", vec!["CI failed", "new commits"]),
+                ("note", vec!["lunch", "tea"]),
+                ("!2", vec!["merged"]),
             ]
         );
     }

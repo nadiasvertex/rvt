@@ -1,7 +1,7 @@
 //! The app's window: a header, the project sidebar, the home view or the selected project's
 //! workspace, and the project panel.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,9 @@ pub struct Root {
     journal_open: bool,
     /// Whether the panel shows the project's merged and closed items, which it folds away.
     closed_items_open: bool,
+    since_open: bool,
+    /// Labels of the "since you left" groups opened past their first few changes.
+    since_groups_open: BTreeSet<String>,
     /// Whether the sidebar lists the unfiled items, or folds them to one line.
     unfiled_open: bool,
     /// Whether the user hid the home view's warning about Claude hooks that need updating.
@@ -286,6 +289,8 @@ impl Root {
             panel_width: load_panel_width(),
             journal_open,
             closed_items_open: false,
+            since_open: false,
+            since_groups_open: BTreeSet::new(),
             unfiled_open: false,
             hooks_hidden: false,
             drop_at: None,
@@ -311,6 +316,8 @@ impl Root {
     fn select(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.journal_open = false;
         self.closed_items_open = false;
+        self.since_open = false;
+        self.since_groups_open.clear();
         // Leaving a project records the visit, so "since you left" starts from now.
         if let Some(from) = self.selected.clone().filter(|f| Some(f) != slug.as_ref()) {
             self.sync(cx);
@@ -2051,6 +2058,77 @@ impl Root {
             .child(body)
     }
 
+    /// The changes to one item or plan: its label and title, then a line for each change,
+    /// marked by its tone. A long group shows its first few changes until it is opened.
+    fn change_group(
+        &self,
+        label: &str,
+        changes: &[&ctx_core::changes::Change],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let title = changes.iter().find_map(|c| c.title.clone());
+        let mut group = div().flex().flex_col().gap(px(3.0)).child(
+            div()
+                .flex()
+                .gap(px(8.0))
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(label.to_string()),
+                )
+                .when_some(title, |row, title| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_color(rgb(SECONDARY))
+                            .child(title),
+                    )
+                }),
+        );
+        let open = self.since_groups_open.contains(label);
+        let fold = changes.len() > SINCE_CHANGES_SHOWN + 1;
+        let shown = if fold && !open {
+            SINCE_CHANGES_SHOWN
+        } else {
+            changes.len()
+        };
+        for c in &changes[..shown] {
+            group = group.child(change_line(c));
+        }
+        if fold {
+            let key = label.to_string();
+            group = group.child(
+                div()
+                    .id(SharedString::from(format!("since-group-{label}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pl(px(2.0))
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        if !root.since_groups_open.remove(&key) {
+                            root.since_groups_open.insert(key.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(disclosure(open))
+                    .child(match (open, changes.len() - SINCE_CHANGES_SHOWN) {
+                        (true, _) => "Show less".to_string(),
+                        (false, n) => format!("{n} more"),
+                    }),
+            );
+        }
+        group
+    }
+
     /// An item in the panel: its label and title, its state, and when it was added. A PR or MR
     /// opens its review tab when clicked. A PR, MR or work item has a Wait button, shown on hover,
     /// and always while the project waits on the item.
@@ -2400,6 +2478,13 @@ impl Root {
             .get(&p.slug)
             .filter(|s| !s.changes.is_empty())
         {
+            let groups = ctx_core::changes::by_label(&since.changes);
+            let fold = groups.len() > SINCE_GROUPS_SHOWN + 1;
+            let shown = if fold && !self.since_open {
+                SINCE_GROUPS_SHOWN
+            } else {
+                groups.len()
+            };
             let mut card = div()
                 .px(px(12.0))
                 .py(px(10.0))
@@ -2407,11 +2492,54 @@ impl Root {
                 .bg(rgb(RAISED))
                 .flex()
                 .flex_col()
-                .gap(px(6.0));
-            for c in &since.changes {
-                card = card.child(div().child(text::change(c)));
+                .gap(px(10.0));
+            for (label, changes) in &groups[..shown] {
+                card = card.child(self.change_group(label, changes, cx));
             }
-            body = body.child(section("Since you left").child(card));
+            if fold {
+                let hidden = &groups[SINCE_GROUPS_SHOWN..];
+                let count: usize = hidden.iter().map(|(_, cs)| cs.len()).sum();
+                card = card.child(
+                    div()
+                        .id("since-more")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(SIZE_SM))
+                        .text_color(rgb(SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(rgb(TEXT)))
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.since_open = !root.since_open;
+                            cx.notify();
+                        }))
+                        .child(disclosure(self.since_open))
+                        .child(match (self.since_open, count) {
+                            (true, _) => "Show less".to_string(),
+                            (false, 1) => "1 more change".to_string(),
+                            (false, n) => format!("{n} more changes"),
+                        })
+                        .when(!self.since_open, |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_color(rgb(MUTED))
+                                    .child(
+                                        hidden
+                                            .iter()
+                                            .map(|(label, _)| *label)
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                    ),
+                            )
+                        }),
+                );
+            }
+            body = body.child(
+                section_with("Since you left", count_badge(since.changes.len())).child(card),
+            );
         }
 
         // Items.
@@ -2906,6 +3034,30 @@ fn group_heading(group: Group, count: usize) -> Div {
         .pb(px(4.0))
         .child(icon_heading(name, color, label.to_string()))
         .child(count_badge(count))
+}
+
+/// How many items or plans "since you left" lists before folding the rest.
+const SINCE_GROUPS_SHOWN: usize = 4;
+/// How many changes a "since you left" group lists before folding the rest.
+const SINCE_CHANGES_SHOWN: usize = 3;
+
+fn change_line(c: &ctx_core::changes::Change) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(8.0))
+        .pl(px(2.0))
+        .child(div().pt(px(6.0)).child(dot(chip(c.tone).1)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(SIZE_SM))
+                .text_color(rgb(SECONDARY))
+                .text_ellipsis()
+                .line_clamp(2)
+                .child(c.text.clone()),
+        )
 }
 
 fn section(title: &str) -> Div {

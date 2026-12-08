@@ -705,12 +705,11 @@ pub fn changes_since(project: &str, since: Option<DateTime<Utc>>) -> Vec<changes
             let (text, tone) = match &entry.change {
                 Change::StepDone { step, .. } => (format!("{} done", title(step)), Tone::Good),
                 Change::StepSkipped { step, reason } => {
-                    (format!("{} skipped: {reason}", title(step)), Tone::Muted)
+                    (format!("{step} skipped: {reason}"), Tone::Muted)
                 }
-                Change::StepBlocked { step, on } => (
-                    format!("{} blocked on {}", title(step), on.describe()),
-                    Tone::Warn,
-                ),
+                Change::StepBlocked { step, on } => {
+                    (format!("{step} blocked on {}", on.describe()), Tone::Warn)
+                }
                 Change::StepUnblocked { step } => {
                     (format!("{} unblocked", title(step)), Tone::Good)
                 }
@@ -719,7 +718,7 @@ pub fn changes_since(project: &str, since: Option<DateTime<Utc>>) -> Vec<changes
                     (format!("{} rewritten", title(step)), Tone::Neutral)
                 }
                 Change::StepNote { step, text } => {
-                    (format!("note on {}: {text}", title(step)), Tone::Neutral)
+                    (format!("note on {step}: {text}"), Tone::Neutral)
                 }
                 Change::Asked { question, text } => {
                     (format!("question {question}: {text}"), Tone::Warn)
@@ -731,6 +730,7 @@ pub fn changes_since(project: &str, since: Option<DateTime<Utc>>) -> Vec<changes
             };
             found.push(changes::Change {
                 label: format!("plan {}", plan.title),
+                title: None,
                 text: crate::item::snippet(&text).chars().take(200).collect(),
                 tone,
             });
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(
             found,
             [
-                "plan Ship plans: note on s2 Commands: CI is slow",
+                "plan Ship plans: note on s2: CI is slow",
                 "plan Ship plans: question q1: Tag it?"
             ]
         );
