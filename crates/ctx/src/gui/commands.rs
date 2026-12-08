@@ -96,7 +96,7 @@ impl Action {
             Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
             Action::EditHandoff => "Edit the handoff",
-            Action::AddItem => "Add an unfiled item to the project",
+            Action::AddItem => "Add an item to the project",
             Action::OpenPlan => "Open the plan",
             Action::ContinuePlan => "Continue the plan in Claude",
         }
@@ -107,6 +107,7 @@ impl Action {
             Action::NewProject => "⌘N",
             Action::NewTerminal => "⌘T",
             Action::NewClaude => "⌘⇧T",
+            Action::AddItem => "⌘⇧A",
             Action::NewBriefedClaude => "⌘⇧C",
             Action::CloseTab => "⌘W",
             Action::WaitOnTab => "⌘⇧W",

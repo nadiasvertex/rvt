@@ -11,17 +11,23 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 
 ## The app
 
-The sidebar groups the projects as Live, Ready, Waiting and Unfiled. Drag a project to reorder it
-within its group; it keeps its place when it moves to another group. Unfiled folds to one line
-with a count, and clicking it lists the items. With no project selected, the app shows the home
-view: the projects ready for you, the waiting projects with what they wait on, the newest
-journal entries across projects, and your PRs, MRs and work items that no project holds.
-Ready for you lists the live projects that wait on nothing while Claude works in none of
-their tabs, with the line the sidebar shows, and then the frozen projects that are ready, with
-their handoffs. Clicking a journal entry opens that project's journal, and clicking an item opens it in the
-browser. Add to project… on an unfiled item, or + beside it in the sidebar, adds it to a project
-you pick and shows that project. In a project, "Add an unfiled item to the project" in the
-palette does the same from the other side.
+The sidebar groups the projects by whether they need you: Ready, Waiting and Unfiled. Ready
+holds the live projects that wait on nothing while Claude works in none of their tabs, then the
+frozen projects whose wait cleared or that wait on nothing. Waiting holds the live projects that
+wait on something or where Claude is working, then the frozen projects that wait. A live
+project's dot is filled and a frozen one's is a ring. Drag a project to reorder it among the live
+or the frozen projects of its section; it keeps its place when it moves to another section.
+Unfiled folds to one line with a count, and clicking it lists the items. With no project
+selected, the app shows the home view: the projects ready for you, with their handoffs, the
+waiting projects with what they wait on, the newest journal entries across projects, and your
+PRs, MRs and work items that no project holds. Clicking a journal entry opens that project's
+journal, and clicking an item opens it in the browser. Add to project… on an unfiled item, or +
+beside it in the sidebar, adds it to a project you pick and shows that project.
+
+In a project, + Add on the panel's Items heading, ⌘⇧A, or "Add an item to the project" in the
+palette adds an item. It takes what `ctx link` takes: a URL, a path, `pr 123`, `#456`,
+`project!78`, `!78`, `owner/repo#12`, `Codeberg:owner/repo#12`, `branch` or `branch:name`, with a
+branch read in the project's directory. It also lists your unfiled items to pick from.
 
 The sidebar is the project list on the left, which ⌘B or Projects in the title bar hides. A
 selected project shows the project panel next to it, which ⌘I or Panel in the title bar hides,

@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use ctx_core::item::ItemRef;
-use ctx_core::order::Group;
+use ctx_core::order::{Group, Section};
 use ctx_core::wait::Condition;
 use gpui_kit::assets::{IconName, icon_assets};
 use gpui_kit::prelude::*;
@@ -122,6 +122,14 @@ pub fn group(group: Group) -> (IconName, u32) {
         Group::Ready => (IconName::BellRing, ACCENT),
         Group::Waiting => (IconName::Hourglass, WAIT),
         Group::Done => (IconName::CircleCheck, MUTED),
+    }
+}
+
+/// A sidebar section's icon and color, which the home view's matching section shares.
+pub fn section(section: Section) -> (IconName, u32) {
+    match section {
+        Section::Ready => group(Group::Ready),
+        Section::Waiting => group(Group::Waiting),
     }
 }
 

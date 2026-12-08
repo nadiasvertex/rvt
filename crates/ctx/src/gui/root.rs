@@ -10,7 +10,7 @@ use ctx_core::config::Config;
 use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
 use ctx_core::ops;
-use ctx_core::order::{self, Group};
+use ctx_core::order::{self, Group, Section};
 use ctx_core::plan::{Plan, Step, StepStatus};
 use ctx_core::store::{Project, State};
 use gpui_kit::component::tooltip::Tooltip;
@@ -20,7 +20,7 @@ use gpui_kit::*;
 use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
-    self, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog,
+    self, AddItemDialog, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog,
     NextStepDialog, Pick, PickDialog, PromptDialog, WaitDialog,
 };
 use super::icons::{self, icon};
@@ -38,7 +38,8 @@ actions!(
         ToggleSidebar,
         NewProject,
         OpenPalette,
-        WaitOnTab
+        WaitOnTab,
+        AddItem
     ]
 );
 
@@ -62,6 +63,7 @@ type OnPick = Box<dyn FnOnce(&mut Root, usize, &mut Window, &mut Context<Root>)>
 struct Dragged {
     slug: String,
     name: String,
+    section: Section,
     group: Group,
 }
 
@@ -501,16 +503,13 @@ impl Root {
         let now = Utc::now();
         let mut slugs = Vec::new();
         let mut options = Vec::new();
-        for (group, members) in self.snapshot.groups() {
-            if group == Group::Done {
-                continue;
-            }
+        for (_, members) in self.snapshot.sections() {
             for p in members {
                 slugs.push(p.slug.clone());
                 options.push(Pick {
                     title: p.name.clone(),
                     detail: text::group_status(
-                        group.label(),
+                        Group::of(p).label(),
                         &text::status(&self.snapshot, p, now),
                     ),
                 });
@@ -523,33 +522,29 @@ impl Root {
         self.pick(dialog, run, window, cx);
     }
 
-    /// Asks which unfiled item to add to the project, and adds it.
-    fn add_unfiled(&mut self, slug: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Asks for an item to add to the project, typed or picked from the unfiled ones, and adds
+    /// it.
+    fn add_to_project(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.snapshot.project(slug).cloned() else {
+            return;
+        };
         let now = Utc::now();
-        let items = self.snapshot.unfiled.clone();
-        let options = items
+        let unfiled = self
+            .snapshot
+            .unfiled
             .iter()
             .map(|item| {
                 let state = self.snapshot.state(item);
-                Pick {
+                let pick = Pick {
                     title: text::item_title(item, state.map(|s| s.title.as_str()), item.label()),
                     detail: text::item_detail(state, now),
-                }
+                };
+                (item.clone(), pick)
             })
             .collect();
-        let name = self
-            .snapshot
-            .project(&slug)
-            .map_or_else(|| slug.clone(), |p| p.name.clone());
-        let dialog = PickDialog::new(
-            format!("Add an unfiled item to {name}"),
-            "Add",
-            "Every PR, MR and work item of yours is in a project.",
-            options,
-        );
-        let run: OnPick =
-            Box::new(move |root, i, window, cx| root.add_item(slug, items[i].clone(), window, cx));
-        self.pick(dialog, run, window, cx);
+        let config = self.config.clone();
+        let dialog = cx.new(|cx| AddItemDialog::new(project, unfiled, config, window, cx));
+        self.show_dialog(dialog, window, cx);
     }
 
     fn add_item(
@@ -569,13 +564,13 @@ impl Root {
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Utc::now();
         let mut projects = Vec::new();
-        for (group, members) in self.snapshot.groups() {
+        for (_, members) in self.snapshot.sections() {
             for p in members {
                 projects.push(Listed {
                     slug: p.slug.clone(),
                     name: p.name.clone(),
                     detail: text::group_status(
-                        group.label(),
+                        Group::of(p).label(),
                         &text::status(&self.snapshot, p, now),
                     ),
                 });
@@ -656,7 +651,7 @@ impl Root {
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
             (Action::WaitOnTab, Some(s)) => self.wait_on_tab(&s, window, cx),
             (Action::Done, Some(s)) => self.done(&s, window, cx),
-            (Action::AddItem, Some(s)) => self.add_unfiled(s, window, cx),
+            (Action::AddItem, Some(s)) => self.add_to_project(&s, window, cx),
             (Action::EditHandoff, Some(s)) => self.edit_handoff(&s, window, cx),
             (Action::OpenPlan, Some(_)) => self.open_plan(window, cx),
             (Action::ContinuePlan, Some(s)) => self.continue_plan(&s, window, cx),
@@ -1246,14 +1241,14 @@ impl Root {
                     .on_click(cx.listener(|root, _, window, cx| root.new_project(window, cx)))
                     .child("+ New project  ⌘N"),
             );
-        for (group, projects) in self.snapshot.groups() {
+        for (part, projects) in self.snapshot.sections() {
             let mut section = div()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(group_heading(group, projects.len()));
+                .child(section_heading(part, projects.len()));
             for project in projects {
-                section = section.child(self.project_row(project, group, now, cx));
+                section = section.child(self.project_row(project, part, now, cx));
             }
             list = list.child(section);
         }
@@ -1311,10 +1306,11 @@ impl Root {
     fn project_row(
         &self,
         project: &Project,
-        group: Group,
+        section: Section,
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let group = Group::of(project);
         let selected = self.selected.as_deref() == Some(project.slug.as_str());
         let marker = self
             .drop_at
@@ -1332,6 +1328,7 @@ impl Root {
         let dragged = Dragged {
             slug: project.slug.clone(),
             name: project.name.clone(),
+            section,
             group,
         };
         div()
@@ -1351,7 +1348,12 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(dot(color))
+                    // A live project's dot is filled; a frozen one's is a ring.
+                    .child(if group == Group::Live {
+                        dot(color)
+                    } else {
+                        ring(color)
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -1396,10 +1398,11 @@ impl Root {
                     }
                     let (from, slug) = {
                         let dragged = event.drag(cx);
-                        (dragged.group, dragged.slug.clone())
+                        ((dragged.section, dragged.group), dragged.slug.clone())
                     };
-                    // A project moves only within its group; its group follows its state.
-                    let at = (from == group && slug != target).then(|| DropAt {
+                    // A project moves only among the live or the frozen projects of its section;
+                    // both follow its state.
+                    let at = (from == (section, group) && slug != target).then(|| DropAt {
                         target: target.clone(),
                         above: event.event.position.y < event.bounds.center().y,
                     });
@@ -1526,16 +1529,9 @@ impl Root {
     }
 
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
-        let groups = self.snapshot.groups();
-        let members = |g: Group| -> Vec<&Project> {
-            groups
-                .iter()
-                .find(|(group, _)| *group == g)
-                .map(|(_, ps)| ps.clone())
-                .unwrap_or_default()
-        };
+        let sections = self.snapshot.sections();
         let ready = self.snapshot.ready();
-        let waiting = members(Group::Waiting);
+        let waiting = self.snapshot.section(Section::Waiting);
         let unfiled = &self.snapshot.unfiled;
         let mut page = div()
             .id("home")
@@ -1585,7 +1581,7 @@ impl Root {
                     .flex_col()
                     .gap(px(10.0))
                     .child(icon_heading(
-                        icons::group(Group::Ready).0,
+                        icons::section(Section::Ready).0,
                         ACCENT,
                         "Ready for you",
                     ))
@@ -1602,7 +1598,8 @@ impl Root {
                 .overflow_hidden();
             for (i, p) in waiting.iter().enumerate() {
                 let slug = p.slug.clone();
-                let wait = p.wait.as_ref();
+                // A live project waits on its wait, or else on Claude working in it.
+                let wait = p.wait.as_ref().filter(|w| w.is_waiting());
                 rows = rows.child(
                     div()
                         .id(SharedString::from(format!("waiting-{}", p.slug)))
@@ -1633,10 +1630,17 @@ impl Root {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .children(wait.map(|w| icon(icons::wait(&w.condition), 14.0, WAIT)))
-                                .child(div().min_w(px(0.0)).truncate().child(
-                                    wait.map(|w| w.condition.describe()).unwrap_or_default(),
-                                )),
+                                .child(icon(
+                                    wait.map_or(icons::CLAUDE_SESSION, |w| {
+                                        icons::wait(&w.condition)
+                                    }),
+                                    14.0,
+                                    WAIT,
+                                ))
+                                .child(div().min_w(px(0.0)).truncate().child(wait.map_or_else(
+                                    || "Claude working".to_string(),
+                                    |w| w.condition.describe(),
+                                ))),
                         )
                         .child(
                             div()
@@ -1656,16 +1660,15 @@ impl Root {
                     .flex_col()
                     .gap(px(10.0))
                     .child({
-                        let (name, color) = icons::group(Group::Waiting);
+                        let (name, color) = icons::section(Section::Waiting);
                         icon_heading(name, color, "Waiting")
                     })
                     .child(rows),
             );
         }
         // The newest journal entries across the projects, which the sidebar does not show.
-        let mut recent: Vec<(&Project, &JournalEntry)> = groups
+        let mut recent: Vec<(&Project, &JournalEntry)> = sections
             .iter()
-            .filter(|(g, _)| *g != Group::Done)
             .flat_map(|(_, ps)| ps.iter().copied())
             .flat_map(|p| {
                 self.snapshot
@@ -2542,9 +2545,24 @@ impl Root {
             );
         }
 
-        // Items.
-        if !p.items.is_empty() {
-            let mut items = section("Items").gap(px(2.0));
+        // Items. The heading shows with no items too, so there is always a way to add one.
+        {
+            let slug = p.slug.clone();
+            let add = link("items-add", "+ Add")
+                .tooltip(|window, cx| Tooltip::new("Add an item  ⌘⇧A").build(window, cx))
+                .on_click(
+                    cx.listener(move |root, _, window, cx| root.add_to_project(&slug, window, cx)),
+                );
+            let mut items = section_with("Items", add).gap(px(2.0));
+            if p.items.is_empty() {
+                items = items.child(
+                    div()
+                        .px(px(10.0))
+                        .text_size(px(SIZE_SM))
+                        .text_color(rgb(MUTED))
+                        .child("No items yet. Add a PR, MR, work item, branch or URL."),
+                );
+            }
             let closed =
                 |e: &&ctx_core::store::Entry| self.snapshot.state(&e.item).is_some_and(|s| !s.open);
             let (finished, open): (Vec<_>, Vec<_>) = p.items.iter().partition(closed);
@@ -2938,6 +2956,11 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
             .on_action(cx.listener(|root, _: &NewProject, window, cx| root.new_project(window, cx)))
+            .on_action(cx.listener(|root, _: &AddItem, window, cx| {
+                if let Some(slug) = root.selected.clone() {
+                    root.add_to_project(&slug, window, cx);
+                }
+            }))
             .on_action(cx.listener(|root, _: &OpenPalette, window, cx| {
                 if root.dialog.is_none() {
                     root.open_palette(window, cx);
@@ -3023,9 +3046,9 @@ fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Di
     small_button(id, label).when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
 }
 
-fn group_heading(group: Group, count: usize) -> Div {
-    let (name, color) = icons::group(group);
-    let label = group.label();
+fn section_heading(section: Section, count: usize) -> Div {
+    let (name, color) = icons::section(section);
+    let label = section.label();
     div()
         .flex()
         .items_center()

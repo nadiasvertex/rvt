@@ -123,6 +123,16 @@ pub fn dot(color: u32) -> Div {
         .bg(rgb(color))
 }
 
+/// A dot drawn as a ring, for something at rest, such as a frozen project.
+pub fn ring(color: u32) -> Div {
+    div()
+        .flex_none()
+        .size(px(8.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgb(color))
+}
+
 /// What every full-size button starts from. GPUI allows one hover style, so each kind of button
 /// adds its own colors and hover on top.
 fn button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {

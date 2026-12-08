@@ -1,8 +1,8 @@
-//! The order of projects in the sidebar, and the groups they show in.
+//! The order of projects in the sidebar, and the sections they show in.
 //!
-//! The order is one list of project slugs in the `order` file, one per line. Each group shows
+//! The order is one list of project slugs in the `order` file, one per line. Each section shows
 //! its projects in that list's order, so a project keeps its place among the others when it
-//! moves to another group. Projects missing from the file, such as ones made before it existed,
+//! moves to another section. Projects missing from the file, such as ones made before it existed,
 //! come above the rest, newest first.
 
 use std::fs;
@@ -110,19 +110,51 @@ impl Group {
     }
 }
 
-/// The Live, Ready and Waiting groups, each in sidebar order. Groups with no projects are left
-/// out, and so are done projects.
-pub fn groups<'a>(projects: &'a [Project], order: &[String]) -> Vec<(Group, Vec<&'a Project>)> {
+/// A sidebar section: what is ready for you, then what waits on something else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Ready,
+    Waiting,
+}
+
+impl Section {
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Ready => "Ready",
+            Section::Waiting => "Waiting",
+        }
+    }
+
+    /// The section a project shows in, or `None` for a done one. `busy` says whether Claude
+    /// works now in one of the project's sessions, which makes a live project wait on Claude.
+    pub fn of(project: &Project, busy: bool) -> Option<Section> {
+        match Group::of(project) {
+            Group::Live if project.waiting() || busy => Some(Section::Waiting),
+            Group::Live | Group::Ready => Some(Section::Ready),
+            Group::Waiting => Some(Section::Waiting),
+            Group::Done => None,
+        }
+    }
+}
+
+/// The Ready and Waiting sections. Each lists its live projects, then its frozen ones, both in
+/// sidebar order. Sections with no projects are left out, and so are done projects.
+pub fn sections<'a>(
+    projects: &'a [Project],
+    order: &[String],
+    busy: impl Fn(&Project) -> bool,
+) -> Vec<(Section, Vec<&'a Project>)> {
     let arranged = arrange(projects, order);
-    [Group::Live, Group::Ready, Group::Waiting]
+    [Section::Ready, Section::Waiting]
         .into_iter()
-        .map(|g| {
-            let members = arranged
+        .map(|section| {
+            let mut members: Vec<&Project> = arranged
                 .iter()
                 .copied()
-                .filter(|p| Group::of(p) == g)
-                .collect::<Vec<_>>();
-            (g, members)
+                .filter(|p| Section::of(p, busy(p)) == Some(section))
+                .collect();
+            members.sort_by_key(|p| p.state != State::Live);
+            (section, members)
         })
         .filter(|(_, ps)| !ps.is_empty())
         .collect()
@@ -174,31 +206,62 @@ mod tests {
     }
 
     #[test]
-    fn a_project_keeps_its_place_when_it_changes_group() {
-        let _home = TempHome::new("order-groups");
+    fn sections_put_what_is_ready_first_and_live_before_frozen() {
+        let _home = TempHome::new("order-sections");
+        let waits = || Some(Wait::new(Condition::Manual { text: "x".into() }));
         let mut ps = vec![
-            project("a", State::Frozen, 1),
-            project("b", State::Live, 2),
-            project("c", State::Frozen, 3),
-            project("d", State::Frozen, 4),
+            project("frozen-ready", State::Frozen, 1),
+            project("live-waiting", State::Live, 2),
+            project("frozen-waiting", State::Frozen, 3),
+            project("live-ready", State::Live, 4),
+            project("live-busy", State::Live, 5),
+            project("done", State::Done, 6),
         ];
-        ps[2].wait = Some(Wait::new(Condition::Manual { text: "x".into() }));
-        let order = owned(&["d", "c", "b", "a"]);
-        let grouped = groups(&ps, &order);
-        let names: Vec<(Group, Vec<String>)> =
-            grouped.iter().map(|(g, ps)| (*g, slugs(ps))).collect();
+        ps[1].wait = waits();
+        ps[2].wait = waits();
+        let order = owned(&[
+            "frozen-ready",
+            "live-waiting",
+            "frozen-waiting",
+            "live-ready",
+            "live-busy",
+            "done",
+        ]);
+        let busy = |p: &Project| p.slug == "live-busy";
+        let names: Vec<(Section, Vec<String>)> = sections(&ps, &order, busy)
+            .iter()
+            .map(|(s, ps)| (*s, slugs(ps)))
+            .collect();
         assert_eq!(
             names,
             [
-                (Group::Live, owned(&["b"])),
-                (Group::Ready, owned(&["d", "a"])),
-                (Group::Waiting, owned(&["c"])),
+                (Section::Ready, owned(&["live-ready", "frozen-ready"])),
+                (
+                    Section::Waiting,
+                    owned(&["live-waiting", "live-busy", "frozen-waiting"])
+                ),
             ]
         );
-        // c's wait clears, so it moves to Ready, between d and a as in the order.
-        ps[2].wait = None;
-        let grouped = groups(&ps, &order);
-        assert_eq!(slugs(&grouped[1].1), ["d", "c", "a"]);
+    }
+
+    #[test]
+    fn a_project_keeps_its_place_when_it_changes_section() {
+        let _home = TempHome::new("order-groups");
+        let mut ps = vec![
+            project("a", State::Frozen, 1),
+            project("b", State::Frozen, 2),
+            project("c", State::Frozen, 3),
+        ];
+        ps[1].wait = Some(Wait::new(Condition::Manual { text: "x".into() }));
+        let order = owned(&["c", "b", "a"]);
+        let none = |_: &Project| false;
+        let grouped = sections(&ps, &order, none);
+        assert_eq!(slugs(&grouped[0].1), ["c", "a"]);
+        assert_eq!(slugs(&grouped[1].1), ["b"]);
+        // b's wait clears, so it moves to Ready, between c and a as in the order.
+        ps[1].wait = None;
+        let grouped = sections(&ps, &order, none);
+        assert_eq!(slugs(&grouped[0].1), ["c", "b", "a"]);
     }
 
     #[test]

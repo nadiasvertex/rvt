@@ -11,10 +11,10 @@ use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use ctx_core::brief::{self, Draft, Stage};
 use ctx_core::config::Config;
-use ctx_core::item::{ItemRef, ItemState};
-use ctx_core::ops;
+use ctx_core::item::{self, Hosts, ItemRef, ItemState, ParseContext};
 use ctx_core::store::{self, Handoff, Project};
 use ctx_core::wait::{self, Condition};
+use ctx_core::{ops, refresh};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -625,6 +625,195 @@ impl Render for PickDialog {
             });
         frame(&self.title, body, self.error.as_deref(), buttons, 520.0)
             .on_action(cx.listener(|d, _: &Confirm, _, cx| d.pick(cx)))
+    }
+}
+
+/// Adds an item to a project: one the user types in a form `ctx link` takes, or one of their
+/// unfiled items.
+pub struct AddItemDialog {
+    project: Project,
+    config: Arc<Option<Config>>,
+    input: Entity<InputState>,
+    unfiled: Vec<(ItemRef, Pick)>,
+    picked: Option<usize>,
+    error: Option<String>,
+    busy: bool,
+    _events: Vec<Subscription>,
+}
+
+impl EventEmitter<DialogEvent> for AddItemDialog {}
+
+impl AddItemDialog {
+    pub fn new(
+        project: Project,
+        unfiled: Vec<(ItemRef, Pick)>,
+        config: Arc<Option<Config>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("URL, pr 123, #456, !78, owner/repo#12 or branch")
+        });
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let events = vec![
+            cx.subscribe_in(&input, window, |d, input, event, _, cx| match event {
+                InputEvent::PressEnter { .. } => d.add(cx),
+                // Typing replaces the picked unfiled item. Picking one clears the text, which must
+                // not clear the pick.
+                InputEvent::Change if !input.read(cx).value().trim().is_empty() => {
+                    d.picked = None;
+                    d.error = None;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+        ];
+        AddItemDialog {
+            project,
+            config,
+            input,
+            unfiled,
+            picked: None,
+            error: None,
+            busy: false,
+            _events: events,
+        }
+    }
+
+    fn add(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let typed = self.input.read(cx).value().trim().to_string();
+        let picked = self.picked.map(|i| self.unfiled[i].0.clone());
+        if typed.is_empty() && picked.is_none() {
+            self.error = Some(if self.unfiled.is_empty() {
+                "Type the item to add.".into()
+            } else {
+                "Type the item to add, or pick one from the list.".into()
+            });
+            cx.notify();
+            return;
+        }
+        let (slug, config) = (self.project.slug.clone(), self.config.clone());
+        let cwd = self
+            .project
+            .dir
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_default();
+        self.busy = true;
+        self.error = None;
+        let task = run(cx, move || {
+            let cfg = config.as_ref().as_ref();
+            let item = match picked {
+                Some(item) => item,
+                None => parse_item(&typed, cfg, &cwd)?,
+            };
+            if !ops::add_item(&slug, item.clone())? {
+                return Err(anyhow!("{} is already in the project.", item.label()));
+            }
+            if let Some(cfg) = cfg {
+                refresh::fetch(cfg, std::slice::from_ref(&item), &|_| {});
+            }
+            Ok(None)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |d, cx| {
+                d.busy = false;
+                match result {
+                    Ok(_) => cx.emit(DialogEvent::Close),
+                    Err(e) => d.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// Reads an item the user typed, as `ctx link` does, with `cwd` for a branch or a path.
+fn parse_item(text: &str, cfg: Option<&Config>, cwd: &std::path::Path) -> Result<ItemRef> {
+    let context = ParseContext {
+        cwd,
+        gitlab_host: cfg.and_then(|c| c.gitlab.as_ref()).map(|g| g.host.as_str()),
+        gitlab_group: cfg
+            .and_then(|c| c.gitlab.as_ref())
+            .map(|g| g.group.as_str()),
+        hosts: cfg.map(Hosts::of).unwrap_or_default(),
+    };
+    item::parse(text, &context)
+}
+
+impl Render for AddItemDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(Input::new(&self.input))
+            .child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(MUTED))
+                    .child("A branch is read in the project's directory: `branch` for the current one, or `branch:name`."),
+            );
+        if !self.unfiled.is_empty() {
+            let mut list = div()
+                .id("add-unfiled")
+                .max_h(px(320.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+            for (i, (_, option)) in self.unfiled.iter().enumerate() {
+                list = list.child(
+                    choice_row(
+                        ElementId::NamedInteger("add-unfiled".into(), i as u64),
+                        self.picked == Some(i),
+                        option.title.clone(),
+                        &option.detail,
+                    )
+                    .on_click(cx.listener(
+                        move |d, event: &ClickEvent, window, cx| {
+                            d.picked = Some(i);
+                            d.error = None;
+                            d.input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            if event.click_count() == 2 {
+                                d.add(cx);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+            body = body
+                .child(
+                    div()
+                        .pt(px(6.0))
+                        .child(label("Or one of your unfiled items")),
+                )
+                .child(list);
+        }
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("add-cancel", "Cancel")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            )
+            .child(
+                primary("add-ok", if self.busy { "Adding…" } else { "Add" })
+                    .child(keys("⌘↩"))
+                    .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
+            );
+        let title = format!("Add an item to {}", self.project.name);
+        frame(&title, body, self.error.as_deref(), buttons, 560.0)
+            .on_action(cx.listener(|d, _: &Confirm, _, cx| d.add(cx)))
     }
 }
 

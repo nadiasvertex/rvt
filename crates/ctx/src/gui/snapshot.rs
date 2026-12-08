@@ -14,7 +14,7 @@ use ctx_core::inbox;
 use ctx_core::item::{ItemRef, ItemState};
 use ctx_core::live::{self, LiveSession, Status};
 use ctx_core::ops::{self, Since};
-use ctx_core::order::{self, Group};
+use ctx_core::order::{self, Section};
 use ctx_core::plan::Plan;
 use ctx_core::planning;
 use ctx_core::store::{self, ClaudeSession, Note, Project, State};
@@ -108,8 +108,17 @@ impl Snapshot {
         self.projects.iter().find(|p| p.slug == slug)
     }
 
-    pub fn groups(&self) -> Vec<(Group, Vec<&Project>)> {
-        order::groups(&self.projects, &self.order)
+    pub fn sections(&self) -> Vec<(Section, Vec<&Project>)> {
+        order::sections(&self.projects, &self.order, |p| self.claude_busy(&p.slug))
+    }
+
+    /// The projects in `section`, in sidebar order.
+    pub fn section(&self, section: Section) -> Vec<&Project> {
+        self.sections()
+            .into_iter()
+            .find(|(s, _)| *s == section)
+            .map(|(_, ps)| ps)
+            .unwrap_or_default()
     }
 
     pub fn state(&self, item: &ItemRef) -> Option<&ItemState> {
@@ -123,22 +132,10 @@ impl Snapshot {
             .is_some_and(|c| c.iter().any(|(_, l)| l.status != Status::Idle))
     }
 
-    /// The projects the home view offers as ready for you: the live ones that wait on nothing
-    /// while Claude works in none of their sessions, then the frozen ones whose wait cleared or
-    /// that wait on nothing. Each part keeps the sidebar order.
+    /// The projects ready for you: the live ones that wait on nothing while Claude works in none
+    /// of their sessions, then the frozen ones whose wait cleared or that wait on nothing.
     pub fn ready(&self) -> Vec<&Project> {
-        let groups = self.groups();
-        let members = |g: Group| {
-            groups
-                .iter()
-                .find(|(group, _)| *group == g)
-                .map(|(_, ps)| ps.clone())
-                .unwrap_or_default()
-        };
-        let live = members(Group::Live)
-            .into_iter()
-            .filter(|p| !p.waiting() && !self.claude_busy(&p.slug));
-        live.chain(members(Group::Ready)).collect()
+        self.section(Section::Ready)
     }
 }
 
