@@ -4661,7 +4661,7 @@ dependencies = [
 
 [[package]]
 name = "nsx-ctx"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -4678,7 +4678,7 @@ dependencies = [
 
 [[package]]
 name = "nsx-ctx-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4692,7 +4692,7 @@ dependencies = [
 
 [[package]]
 name = "nsx-forge"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4705,7 +4705,7 @@ dependencies = [
 
 [[package]]
 name = "nsx-rvt"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4721,7 +4721,7 @@ dependencies = [
 
 [[package]]
 name = "nsx-view"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "nsx-forge",
