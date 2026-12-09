@@ -142,6 +142,10 @@ pub struct Root {
     journal_open: bool,
     /// Whether the panel shows the project's merged and closed items, which it folds away.
     closed_items_open: bool,
+    /// Whether the panel folds its items away under their heading.
+    items_folded: bool,
+    /// The kind of item the panel lists, by `ItemRef::kind_label`, or `None` for every kind.
+    item_kind: Option<&'static str>,
     since_open: bool,
     /// Labels of the "since you left" groups opened past their first few changes.
     since_groups_open: BTreeSet<String>,
@@ -291,6 +295,8 @@ impl Root {
             panel_width: load_panel_width(),
             journal_open,
             closed_items_open: false,
+            items_folded: false,
+            item_kind: None,
             since_open: false,
             since_groups_open: BTreeSet::new(),
             unfiled_open: false,
@@ -318,6 +324,7 @@ impl Root {
     fn select(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.journal_open = false;
         self.closed_items_open = false;
+        self.item_kind = None;
         self.since_open = false;
         self.since_groups_open.clear();
         // Leaving a project records the visit, so "since you left" starts from now.
@@ -2223,6 +2230,59 @@ impl Root {
             )
     }
 
+    /// A chip for each kind of item the project holds, which lists only items of that kind, and
+    /// one for every kind. A chosen kind's chip clears the choice when clicked again.
+    fn item_kind_filter(
+        &self,
+        kinds: &[(&'static str, usize)],
+        chosen: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let total: usize = kinds.iter().map(|(_, n)| n).sum();
+        let options = std::iter::once((None, format!("All {total}"))).chain(
+            kinds
+                .iter()
+                .map(|&(k, n)| (Some(k), text::kind_count(k, n))),
+        );
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(4.0))
+            .px(px(10.0))
+            .pb(px(4.0));
+        for (i, (kind, label)) in options.enumerate() {
+            let on = kind == chosen;
+            row = row.child(
+                div()
+                    .id(("item-kind", i))
+                    .px(px(8.0))
+                    .py(px(1.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .text_size(px(SIZE_XS))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .map(|d| {
+                        if on {
+                            d.border_color(rgb(ACCENT))
+                                .bg(rgb(SELECTED))
+                                .text_color(rgb(TEXT))
+                        } else {
+                            d.border_color(rgb(CONTROL_BORDER))
+                                .text_color(rgb(SECONDARY))
+                                .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        }
+                    })
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        root.item_kind = if on { None } else { kind };
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        row
+    }
+
     /// An item's state and its tone, for its chip wherever the item is listed.
     fn item_status(&self, item: &ItemRef) -> (String, Tone) {
         match (
@@ -2553,7 +2613,30 @@ impl Root {
                 .on_click(
                     cx.listener(move |root, _, window, cx| root.add_to_project(&slug, window, cx)),
                 );
-            let mut items = section_with("Items", add).gap(px(2.0));
+            let folded = self.items_folded && !p.items.is_empty();
+            let title = div()
+                .id("items-fold")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(!p.items.is_empty(), |d| {
+                    d.cursor_pointer()
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.items_folded = !root.items_folded;
+                            cx.notify();
+                        }))
+                        .child(disclosure(!folded))
+                })
+                .child(heading("Items"))
+                .when(!p.items.is_empty(), |d| d.child(count_badge(p.items.len())));
+            let mut items = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(title)
+                    .child(add),
+            );
             if p.items.is_empty() {
                 items = items.child(
                     div()
@@ -2563,9 +2646,19 @@ impl Root {
                         .child("No items yet. Add a PR, MR, work item, branch or URL."),
                 );
             }
+            let kinds = text::item_kinds(p.refs());
+            let kind = self.item_kind.filter(|k| kinds.iter().any(|(c, _)| c == k));
+            if !folded && kinds.len() > 1 {
+                items = items.child(self.item_kind_filter(&kinds, kind, cx));
+            }
             let closed =
                 |e: &&ctx_core::store::Entry| self.snapshot.state(&e.item).is_some_and(|s| !s.open);
-            let (finished, open): (Vec<_>, Vec<_>) = p.items.iter().partition(closed);
+            let (finished, open): (Vec<_>, Vec<_>) = p
+                .items
+                .iter()
+                .filter(|_| !folded)
+                .filter(|e| kind.is_none_or(|k| e.item.kind_label() == k))
+                .partition(closed);
             // With nothing open, the finished items are all there is, so they show unfolded.
             let fold = !open.is_empty() && !finished.is_empty();
             for entry in open {
@@ -2620,39 +2713,19 @@ impl Root {
             body = body.child(items);
         }
 
-        // Claude sessions: those running now, then those set aside to resume.
-        let running = self
+        // Claude sessions: those running now, then those set aside to resume. A session listed
+        // is one a tab shows or one `claude --resume` can open; any other would do nothing.
+        let resumable =
+            |s: &ctx_core::store::ClaudeSession| self.snapshot.resumable.contains(&s.id);
+        let workspace = self.workspaces.get(&p.slug).cloned();
+        // A session in one of the app's tabs shows that tab when clicked.
+        let running: Vec<_> = self
             .snapshot
             .claude
             .get(&p.slug)
-            .cloned()
-            .unwrap_or_default();
-        let frozen: Vec<_> = p
-            .claude_sessions
-            .iter()
-            .filter(|s| s.frozen.is_some() && !running.iter().any(|(r, _)| r.id == s.id))
-            .collect();
-        // Sessions that ended without being frozen, such as when the app quit, newest first and
-        // only from the last week, so they can still be resumed.
-        let mut ended: Vec<_> = p
-            .claude_sessions
-            .iter()
-            .filter(|s| s.frozen.is_none() && !running.iter().any(|(r, _)| r.id == s.id))
-            .filter(|s| now.signed_duration_since(s.started).num_days() < 7)
-            .filter(|s| has_transcript(s, self.claude.config_dir.as_deref()))
-            .collect();
-        ended.sort_by(|a, b| b.started.cmp(&a.started));
-        ended.truncate(3);
-        if !running.is_empty() || !frozen.is_empty() || !ended.is_empty() {
-            let mut sessions = section("Claude sessions").gap(px(2.0));
-            let workspace = self.workspaces.get(&p.slug).cloned();
-            for (session, live) in &running {
-                let (state, color) = match live.status {
-                    Status::Idle => ("waiting for you", SECONDARY),
-                    _ => ("working", LIVE),
-                };
-                let started = text::ago(session.started, now);
-                // A session in one of the app's tabs shows that tab when clicked.
+            .into_iter()
+            .flatten()
+            .map(|(session, live)| {
                 let tab = session
                     .terminal
                     .clone()
@@ -2662,6 +2735,39 @@ impl Root {
                             .as_ref()
                             .is_some_and(|ws| ws.read(cx).has_terminal(t))
                     });
+                (session, live, tab)
+            })
+            .filter(|(session, _, tab)| tab.is_some() || resumable(session))
+            .collect();
+        let is_running = |s: &ctx_core::store::ClaudeSession| {
+            self.snapshot
+                .claude
+                .get(&p.slug)
+                .is_some_and(|r| r.iter().any(|(r, _)| r.id == s.id))
+        };
+        let frozen: Vec<_> = p
+            .claude_sessions
+            .iter()
+            .filter(|s| s.frozen.is_some() && !is_running(s) && resumable(s))
+            .collect();
+        // Sessions that ended without being frozen, such as when the app quit, newest first and
+        // only from the last week, so they can still be resumed.
+        let mut ended: Vec<_> = p
+            .claude_sessions
+            .iter()
+            .filter(|s| s.frozen.is_none() && !is_running(s) && resumable(s))
+            .filter(|s| now.signed_duration_since(s.started).num_days() < 7)
+            .collect();
+        ended.sort_by(|a, b| b.started.cmp(&a.started));
+        ended.truncate(3);
+        if !running.is_empty() || !frozen.is_empty() || !ended.is_empty() {
+            let mut sessions = section("Claude sessions").gap(px(2.0));
+            for (session, live, tab) in running {
+                let (state, color) = match live.status {
+                    Status::Idle => ("waiting for you", SECONDARY),
+                    _ => ("working", LIVE),
+                };
+                let started = text::ago(session.started, now);
                 let row = session_row(
                     format!("session-{}", session.id),
                     live.name
@@ -3183,39 +3289,6 @@ fn session_row(
         .children(action.map(|a| link(action_id.clone(), a)))
 }
 
-/// A journal entry's meta line and text. An entry with a body shows its heading in the meta
-/// line, such as `16:05 · frozen`, and an entry without one shows its heading as the text.
-/// Whether Claude saved the session's conversation, so `claude --resume` can open it. A session
-/// that ended before its first message has none. Claude keeps it under its config directory, in
-/// a folder named for the working directory with every character but letters and digits
-/// replaced by `-`.
-fn has_transcript(
-    session: &ctx_core::store::ClaudeSession,
-    default_config: Option<&std::path::Path>,
-) -> bool {
-    let Some(cwd) = session.cwd.as_ref() else {
-        return false;
-    };
-    let Some(config) = session
-        .config_dir
-        .clone()
-        .or_else(|| default_config.map(|p| p.to_path_buf()))
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".claude")))
-    else {
-        return false;
-    };
-    let folder: String = cwd
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    config
-        .join("projects")
-        .join(folder)
-        .join(format!("{}.jsonl", session.id))
-        .is_file()
-}
-
 /// An item's name in the panel. A file's chip already says it is a file.
 fn panel_name(item: &ItemRef) -> String {
     match item {
@@ -3237,6 +3310,8 @@ fn entry_meta(entry: &JournalEntry, meta: String) -> Div {
         .child(div().min_w(px(0.0)).truncate().child(meta))
 }
 
+/// A journal entry's meta line and text. An entry with a body shows its heading in the meta
+/// line, such as `16:05 · frozen`, and an entry without one shows its heading as the text.
 fn entry_text(entry: &JournalEntry) -> (String, String) {
     let time = entry.time.map(|t| t.format("%H:%M").to_string());
     let body = text::plain(&entry.body);

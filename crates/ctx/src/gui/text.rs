@@ -21,6 +21,30 @@ pub fn item_title(item: &ItemRef, title: Option<&str>, bare: String) -> String {
     }
 }
 
+/// The kinds of the items, by `ItemRef::kind_label`, with how many of each, in the order each
+/// kind first appears.
+pub fn item_kinds<'a>(items: impl IntoIterator<Item = &'a ItemRef>) -> Vec<(&'static str, usize)> {
+    let mut kinds: Vec<(&'static str, usize)> = Vec::new();
+    for item in items {
+        let kind = item.kind_label();
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((kind, 1)),
+        }
+    }
+    kinds
+}
+
+/// A count of items of one kind, such as `1 PR` or `3 branches`.
+pub fn kind_count(kind: &str, n: usize) -> String {
+    let plural = match (kind, n) {
+        (_, 1) => kind.to_string(),
+        ("branch", _) => "branches".to_string(),
+        _ => format!("{kind}s"),
+    };
+    format!("{n} {plural}")
+}
+
 /// Where a note came from, in words: `Claude` for a note Claude wrote and `Your note` for one
 /// you wrote.
 pub fn note_source(source: &str) -> String {
@@ -249,6 +273,32 @@ pub fn home_summary(ready: usize, waiting: usize, unfiled: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn item_kinds_count_each_kind_once_in_first_seen_order() {
+        use super::{item_kinds, kind_count};
+        use ctx_core::item::ItemRef;
+        let items = [
+            ItemRef::WorkItem { id: 1 },
+            ItemRef::AdoPr { id: 2 },
+            ItemRef::WorkItem { id: 3 },
+            ItemRef::GithubPr {
+                repo: "o/r".into(),
+                number: 4,
+            },
+            ItemRef::Branch {
+                repo: "/r".into(),
+                branch: "b".into(),
+            },
+        ];
+        assert_eq!(
+            item_kinds(&items),
+            [("work item", 2), ("PR", 2), ("branch", 1)]
+        );
+        assert_eq!(kind_count("work item", 2), "2 work items");
+        assert_eq!(kind_count("branch", 3), "3 branches");
+        assert_eq!(kind_count("PR", 1), "1 PR");
+    }
+
     #[test]
     fn a_status_that_starts_with_its_group_is_not_repeated() {
         use super::group_status;

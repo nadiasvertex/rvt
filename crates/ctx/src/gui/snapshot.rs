@@ -1,8 +1,8 @@
 //! What the app shows of the store: projects, their items, journals and Claude sessions, read
 //! through ctx-core on a background thread. The app reloads it when a file in the store changes.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -44,6 +44,9 @@ pub struct Snapshot {
     /// Titles read from the transcripts of Claude sessions with no name, by session ID. `None`
     /// for a session with no transcript or nothing to call it by.
     pub session_titles: HashMap<String, Option<String>>,
+    /// IDs of the Claude sessions whose transcript Claude kept, so `claude --resume` can open
+    /// them.
+    pub resumable: HashSet<String>,
     /// Each project's active plan.
     pub plans: HashMap<String, Plan>,
     /// Claude settings files that run older ctx hooks and lack the newer ones.
@@ -57,9 +60,16 @@ impl Snapshot {
         let projects = store::list();
         let cache = cache::load();
         let unfiled = inbox::unfiled(&inbox::load(), &projects, &cache.items);
-        let config_dirs =
-            ops::claude_config_dirs(cfg.and_then(|c| c.claude.config_path()), &projects);
+        let default_config = cfg.and_then(|c| c.claude.config_path());
+        let config_dirs = ops::claude_config_dirs(default_config.clone(), &projects);
         let running = live::sessions(&config_dirs);
+        let resumable = projects
+            .iter()
+            .filter(|p| p.state != State::Done)
+            .flat_map(|p| &p.claude_sessions)
+            .filter(|s| resumable(s, default_config.as_deref()))
+            .map(|s| s.id.clone())
+            .collect();
         let mut plans = HashMap::new();
         let mut since = HashMap::new();
         let mut journals = HashMap::new();
@@ -99,6 +109,7 @@ impl Snapshot {
             claude,
             notes: all_notes,
             session_titles,
+            resumable,
             plans,
             hooks_lacking: watch::hooks_lacking(&config_dirs),
         }
@@ -200,6 +211,19 @@ pub fn fingerprint() -> u64 {
         }
     }
     hasher.finish()
+}
+
+/// Whether Claude kept the session's transcript. A session recorded without its config
+/// directory ran under the configured one.
+fn resumable(session: &ClaudeSession, default_config: Option<&Path>) -> bool {
+    match (&session.config_dir, default_config) {
+        (None, Some(dir)) => ClaudeSession {
+            config_dir: Some(dir.to_path_buf()),
+            ..session.clone()
+        }
+        .resumable(),
+        _ => session.resumable(),
+    }
 }
 
 fn stamp(path: &Path, hasher: &mut DefaultHasher) {
@@ -313,6 +337,30 @@ mod tests {
         };
         let slugs: Vec<&str> = snapshot.ready().iter().map(|p| p.slug.as_str()).collect();
         assert_eq!(slugs, ["live-free", "live-claude-idle", "frozen-ready"]);
+    }
+
+    #[test]
+    fn a_session_without_a_config_dir_is_looked_up_under_the_configured_one() {
+        let config =
+            std::env::temp_dir().join(format!("ctx-snapshot-resumable-{}", std::process::id()));
+        let folder = config.join("projects/-src");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("kept.jsonl"), "{}").unwrap();
+        let session = |id: &str| ClaudeSession {
+            id: id.into(),
+            started: Utc::now(),
+            cwd: Some(PathBuf::from("/src")),
+            terminal: None,
+            config_dir: None,
+            name: None,
+            frozen: None,
+        };
+
+        let kept = resumable(&session("kept"), Some(&config));
+        let gone = resumable(&session("gone"), Some(&config));
+        let _ = fs::remove_dir_all(&config);
+        assert!(kept);
+        assert!(!gone);
     }
 
     #[test]
