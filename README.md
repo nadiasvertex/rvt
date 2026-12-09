@@ -4,8 +4,8 @@ rvt is a terminal board for open pull requests in Azure DevOps, GitHub and Forge
 requests in GitLab. It lists ADO PRs whose linked work items fall under a configured area path,
 grouped by area, GitLab MRs in a configured group, grouped by project, and GitHub and Forgejo PRs of
 configured owners, grouped by repository. Codeberg runs Forgejo, so it is configured as a Forgejo
-instance. You can use any of the forges. Enter opens a PR's description
-and comments in a second pane, and `r` runs a Claude review whose findings you can check off for
+instance. You can use any of the forges. The second pane shows the description and comments of
+the item under the cursor, and `r` runs a Claude review whose findings you can check off for
 posting.
 
 The repository is a Cargo workspace. `crates/rvt` is the board, `crates/ctx` is a tool for
@@ -70,18 +70,18 @@ The other settings are described in the template that the first run writes.
 
 ## Keys
 
-Press `?` in rvt for the full list and a legend of the markers at the end of each board row.
+Press `?` in rvt for the full list and a legend of the review badge at the end of each board row.
 
 | Key | Action |
 | --- | --- |
 | `j` `k`, `gg` `G`, `Ctrl-d` `Ctrl-u` | Move |
 | `za` or Space, `zM` `zR` | Fold a group or category, fold all, open all |
-| `Enter` | Open details |
+| `Enter` | Move into the details pane |
 | `Tab`, `h` `l`, `J` `K` | Switch pane, scroll details |
 | `u` | Only unresolved comments in details |
 | `/`, `Esc` | Filter, clear |
 | `m` | Only items I wrote or review |
-| `w` | Only items waiting for review |
+| `w` | Only items to review, leaving out reviews you commented on until a thread needs you again |
 | `r` | Run a Claude review |
 | `d` | Diagnose a failed CI run |
 | `f` | Show findings, or switch back to details |
@@ -101,25 +101,28 @@ terminal. Diff and suggestion blocks color their changed lines.
 Comments are grouped into threads. Each thread hangs from a gutter colored by its status: yellow for
 open, magenta for pending, and green for resolved. Resolved threads are grayed out, and `u` hides
 them. Each author keeps one color across threads, and your own comments are marked `(you)`. An open
-thread ends with `↩ Your turn` when it waits on you, or `Waiting for a reply` when you wrote last.
+thread ends with `↩ Your turn` when it waits on you, or `Their turn` when you wrote last.
+
+## Board rows
+
+Each board row shows the status as a colored glyph, the title, the author, and a review badge:
+`R` while a review has findings nobody has posted, colored by the worst one, and gray once the
+item has new commits. The badge goes away once findings are posted.
 
 ## Top of the board
 
-Some items move from their area or project group to the top of the board. rvt sorts them into two
-categories, using the comment threads it fetches for items you wrote, items you review, and items
-you posted findings to. Each category lists the item with the newest comment first.
+rvt fetches the comment threads of items you wrote, items you review, items open for review, and
+items you posted findings to, and uses them to fill two sections at the top of the board.
 
-- **Reviews Awaiting Approval** lists items you did not write and that are not approved. You must
-  have commented on the item, and each thread you commented on is resolved or has the author's
-  reply last.
-- **PRs Awaiting Response** lists items you wrote that have an open thread with someone else's
-  comment last.
-
-Below them, **Needs me** lists each open thread where someone answered you.
+- **To approve** moves items out of their area or project group, newest comment first. It lists
+  items you did not write and that are not approved. You must have commented on the item, and
+  each thread you commented on is resolved or has the author's reply last.
+- **Needs me** lists each open thread that waits for your reply, newest first: any thread on an
+  item you wrote where someone else spoke last, and any thread you joined on someone else's item
+  where someone answered you.
 
 rvt treats an item as approved based on its overall status. In GitLab, an MR that needs more
-approvals than yours, or that has failing CI, stays in Reviews Awaiting Approval after you
-approve it.
+approvals than yours, or that has failing CI, stays in To approve after you approve it.
 
 ## How ADO PRs get an area
 

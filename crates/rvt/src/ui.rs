@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, Approval, DetailState, Job, Mode, Pane, Row, View};
-use crate::model::{Category, Cause, Diagnosis, Item, Review, Severity, Status, age, short_title};
+use crate::model::{Cause, Diagnosis, Item, Review, Severity, Status, age, short_title};
 use view::conversation::{self, Viewer};
 use view::markdown;
 use view::text::{fit, rule};
@@ -16,7 +16,8 @@ use view::theme::{ACCENT, DIM, MUTED, PANEL};
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const AUTHOR_WIDTH: usize = 10;
-const STATUS_WIDTH: usize = 10;
+/// The review badge at the end of an item row.
+const BADGE_WIDTH: usize = 2;
 
 /// The two panes overlap by one column and share it as their divider.
 const BOARD_BORDER: border::Set = border::Set {
@@ -50,8 +51,8 @@ fn severity_color(severity: Severity) -> Color {
     }
 }
 
-/// Two columns at the end of a row: a spinner while a review runs, `R` once one exists, and `P`
-/// once any of its findings are posted.
+/// Two columns at the end of a row: a spinner while a review runs, and `R` while a finished
+/// review has findings nobody has posted yet.
 fn review_badge(app: &App, item: &Item, tick: usize) -> Span<'static> {
     let key = item.key();
     match (app.jobs.get(&key), app.reviews.get(&key)) {
@@ -61,9 +62,10 @@ fn review_badge(app: &App, item: &Item, tick: usize) -> Span<'static> {
             Style::new().fg(ACCENT),
         ),
         (Some(Job::Failed(_)), _) => Span::styled(" !", Style::new().fg(Color::Red)),
-        (None, Some(review)) if review.is_stale(item) => Span::styled(review_letter(review), DIM),
+        (None, Some(review)) if review.any_posted() => Span::raw("  "),
+        (None, Some(review)) if review.is_stale(item) => Span::styled(" R", DIM),
         (None, Some(review)) => Span::styled(
-            review_letter(review),
+            " R",
             match review.worst() {
                 Some(s) => Style::new().fg(severity_color(s)).bold(),
                 None => Style::new().fg(Color::Green),
@@ -71,16 +73,6 @@ fn review_badge(app: &App, item: &Item, tick: usize) -> Span<'static> {
         ),
         (None, None) => Span::raw("  "),
     }
-}
-
-fn review_letter(review: &Review) -> &'static str {
-    if review.any_posted() { " P" } else { " R" }
-}
-
-/// `↩N` when N threads on the item wait for your reply, otherwise nothing.
-fn waiting_marker(app: &App, item: &Item) -> Option<Span<'static>> {
-    let count = app.waiting(item).len();
-    (count > 0).then(|| Span::styled(format!(" ↩{count}"), Style::new().fg(Color::Yellow).bold()))
 }
 
 /// The first line of a comment, with runs of whitespace collapsed.
@@ -131,7 +123,11 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
         Span::styled(" rvt ", Style::new().fg(Color::Black).bg(ACCENT).bold()),
         Span::raw("  "),
     ];
-    for (i, feed) in app.feeds.iter().enumerate() {
+    let shown = app
+        .feeds
+        .iter()
+        .filter(|f| app.count(f) > 0 || app.loading.contains(*f) || app.errors.contains_key(*f));
+    for (i, feed) in shown.enumerate() {
         if i > 0 {
             left.push(Span::styled(" · ", DIM));
         }
@@ -255,105 +251,90 @@ fn row_line(app: &App, row: &Row, width: usize, tick: usize) -> Line<'static> {
             folded,
             ..
         } => {
-            let marker = if *folded { "▸ " } else { "▾ " };
-            let count = count.to_string();
-            let name_width = width.saturating_sub(2 + count.len() + 1);
-            Line::from(vec![
-                Span::styled(marker, DIM),
-                Span::raw(fit(name, name_width)).bold(),
-                Span::raw(" "),
-                Span::styled(count, DIM),
-            ])
+            let room = width.saturating_sub(2 + 1 + count.to_string().len());
+            heading_line(
+                fit(name, room).trim_end(),
+                Style::new().bold(),
+                *count,
+                *folded,
+            )
         }
         Row::Item(i) => {
             let item = &app.items[*i];
-            item_line(
-                item,
-                width,
-                waiting_marker(app, item),
-                review_badge(app, item, tick),
-            )
+            item_line(item, width, review_badge(app, item, tick))
         }
-        Row::Category {
-            category,
-            count,
-            folded,
-        } => {
-            let color = match category {
-                Category::AwaitingApproval => Color::Green,
-                Category::AwaitingResponse => Color::Magenta,
-            };
-            heading_line(&category.label().to_uppercase(), color, *count, *folded)
-        }
-        Row::Needs { count, folded } => heading_line("NEEDS ME", Color::Yellow, *count, *folded),
-        Row::Waiting { item, discussion } => waiting_line(app, *item, discussion, width),
+        Row::Approvals { count, folded } => heading_line(
+            "TO APPROVE",
+            Style::new().fg(Color::Green).bold(),
+            *count,
+            *folded,
+        ),
+        Row::Needs { count, folded } => heading_line(
+            "NEEDS ME",
+            Style::new().fg(Color::Yellow).bold(),
+            *count,
+            *folded,
+        ),
+        Row::Thread { item, discussion } => thread_line(app, *item, discussion, width),
     }
 }
 
-fn heading_line(label: &str, color: Color, count: usize, folded: bool) -> Line<'static> {
+fn heading_line(label: &str, style: Style, count: usize, folded: bool) -> Line<'static> {
     let marker = if folded { "▸ " } else { "▾ " };
     Line::from(vec![
         Span::styled(marker, DIM),
-        Span::styled(label.to_string(), Style::new().fg(color).bold()),
+        Span::styled(label.to_string(), style),
         Span::raw(" "),
         Span::styled(count.to_string(), DIM),
     ])
 }
 
-const REF_WIDTH: usize = 9;
 const AGE_WIDTH: usize = 4;
 
-/// One thread in the "Needs me" section: which change, who answered, what they said, and when.
-fn waiting_line(app: &App, item: usize, discussion: &str, width: usize) -> Line<'static> {
+/// One thread in the "Needs me" section: which change, who spoke last, what they said, and when.
+fn thread_line(app: &App, item: usize, discussion: &str, width: usize) -> Line<'static> {
     let (Some(it), Some(d)) = (app.items.get(item), app.discussion(item, discussion)) else {
         return Line::raw("");
     };
     let Some(last) = d.last() else {
         return Line::raw("");
     };
-    let text = match &d.location {
-        Some(loc) => format!("{}  · {loc}", snippet(&last.body)),
-        None => snippet(&last.body),
+    // A review bot has no login, only a display name.
+    let who = if last.login.is_empty() {
+        &last.author
+    } else {
+        &last.login
     };
-    let text_width = width.saturating_sub(4 + REF_WIDTH + 1 + AUTHOR_WIDTH + 1 + 1 + AGE_WIDTH);
+    let rest = width.saturating_sub(4 + 1 + AUTHOR_WIDTH + 1 + 1 + AGE_WIDTH);
+    let title_width = rest * 2 / 5;
+    let text_width = rest - title_width;
     Line::from(vec![
         Span::styled("  ↩ ", Style::new().fg(Color::Yellow)),
-        Span::raw(fit(&it.reference(), REF_WIDTH)),
+        Span::raw(fit(short_title(&it.title), title_width)),
         Span::raw(" "),
-        Span::styled(fit(&last.author, AUTHOR_WIDTH), Style::new().bold()),
+        Span::styled(fit(who, AUTHOR_WIDTH), Style::new().bold()),
         Span::raw(" "),
-        Span::raw(fit(&text, text_width)),
+        Span::styled(fit(&snippet(&last.body), text_width), DIM),
         Span::raw(" "),
         Span::styled(format!("{:>AGE_WIDTH$}", age(last.date, Utc::now())), DIM),
     ])
 }
 
-fn item_line(
-    item: &Item,
-    width: usize,
-    marker: Option<Span<'static>>,
-    badge: Span<'static>,
-) -> Line<'static> {
-    let color = status_color(item.status);
-    let marker_width = marker.as_ref().map_or(0, |m| m.content.width());
-    let title_width =
-        width.saturating_sub(4 + 1 + AUTHOR_WIDTH + 1 + STATUS_WIDTH + marker_width + 2);
-    let mut spans = vec![
+/// The status glyph, title, author, and review badge, in fixed columns.
+fn item_line(item: &Item, width: usize, badge: Span<'static>) -> Line<'static> {
+    let title_width = width.saturating_sub(4 + 1 + AUTHOR_WIDTH + BADGE_WIDTH);
+    Line::from(vec![
         Span::raw("  "),
-        Span::styled(item.status.glyph(), Style::new().fg(color)),
+        Span::styled(
+            item.status.glyph(),
+            Style::new().fg(status_color(item.status)),
+        ),
         Span::raw(" "),
         Span::raw(fit(short_title(&item.title), title_width)),
         Span::raw(" "),
         Span::styled(fit(&item.author, AUTHOR_WIDTH), DIM),
-        Span::raw(" "),
-        Span::styled(
-            fit(item.status.label(), STATUS_WIDTH),
-            Style::new().fg(color),
-        ),
-    ];
-    spans.extend(marker);
-    spans.push(badge);
-    Line::from(spans)
+        badge,
+    ])
 }
 
 /// Wraps each line of `text` at word boundaries to fit `width`, prefixing every output line with
@@ -416,11 +397,8 @@ fn draw_detail(frame: &mut Frame, app: &mut App, area: Rect, tick: usize) {
         let block = pane_block(Line::from(" Details "), DETAIL_BORDER, focused);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let hint = Paragraph::new(Line::styled(
-            "Press Enter on an item to see its details.",
-            DIM,
-        ))
-        .alignment(Alignment::Center);
+        let hint = Paragraph::new(Line::styled("Move to an item to see its details.", DIM))
+            .alignment(Alignment::Center);
         let middle = Rect {
             y: inner.y + inner.height / 2,
             height: 1,
@@ -919,39 +897,35 @@ fn draw_hints(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
         );
         return;
     }
+    let resolved = if app.unresolved_only {
+        "show resolved"
+    } else {
+        "hide resolved"
+    };
     let line = match (app.mode, app.focus) {
         (Mode::Filter, _) => hint_spans(&[("type", "to filter"), ("⏎", "keep"), ("esc", "clear")]),
         (_, Pane::Detail) if app.view == View::Findings => hint_spans(&[
             ("j/k", "move"),
             ("space", "toggle"),
             ("a", "all"),
-            ("1/2/3", "by severity"),
             ("p", "post"),
-            ("J/K", "scroll"),
             ("f", "details"),
-            ("r", "rerun"),
-            ("h", "board"),
+            ("?", "help"),
         ]),
         (_, Pane::Detail) => hint_spans(&[
             ("j/k", "scroll"),
+            ("u", resolved),
             ("f", "findings"),
-            ("u", "resolved"),
-            ("h", "board"),
-            ("o", "browser"),
             ("A", "approve"),
+            ("h", "board"),
             ("?", "help"),
         ]),
         (_, Pane::Board) => hint_spans(&[
             ("j/k", "move"),
-            ("⏎", "open"),
-            ("za", "fold"),
+            ("⏎", "read"),
             ("/", "filter"),
-            ("m", "mine"),
-            ("w", "to review"),
             ("r", "review"),
-            ("f", "findings"),
             ("A", "approve"),
-            ("R", "refresh"),
             ("?", "help"),
         ]),
     };
@@ -964,14 +938,14 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl-d / Ctrl-u", "Half page down / up"),
     ("za  Space", "Fold or open a group or category"),
     ("zM / zR", "Fold all / open all"),
-    ("Enter", "Open details"),
+    ("Enter", "Move into the details pane"),
     ("Tab  h / l", "Switch pane"),
     ("J / K", "Scroll details from the board"),
     ("u", "Show or hide resolved comments"),
     ("/", "Filter by title, author, repo, or id"),
     ("Esc", "Clear filter, or leave details"),
     ("m", "Only items I wrote or review"),
-    ("w", "Only items waiting for review"),
+    ("w", "Only items to review"),
     ("r", "Run a Claude review"),
     ("d", "Diagnose a failed CI run"),
     ("f", "Findings, or back to details"),
@@ -1005,23 +979,17 @@ fn legend_entry(mark: &str, style: Style, meaning: &str) -> Line<'static> {
     ])
 }
 
-/// Explains the markers that `waiting_marker` and `review_badge` draw at the end of a board row.
+/// Explains the badge that `review_badge` draws at the end of a board row.
 fn legend_lines() -> Vec<Line<'static>> {
     let severity = |s: Severity| Style::new().fg(severity_color(s)).bold();
     vec![
-        Line::from("  Board row markers").bold(),
-        legend_entry(
-            "↩N",
-            Style::new().fg(Color::Yellow).bold(),
-            "Threads waiting for your reply",
-        ),
+        Line::from("  Review badge").bold(),
         legend_entry("·", DIM, "Review queued"),
         legend_entry(SPINNER[0], Style::new().fg(ACCENT), "Review running"),
         legend_entry("!", Style::new().fg(Color::Red), "Review failed"),
-        legend_entry("R", Style::new(), "Review done, nothing posted"),
-        legend_entry("P", Style::new(), "Review done, findings posted"),
+        legend_entry("R", Style::new(), "Findings not posted yet"),
         Line::raw(""),
-        Line::from("  R and P colors").bold(),
+        Line::from("  R colors").bold(),
         legend_entry("R", severity(Severity::High), "Worst finding is high"),
         legend_entry("R", severity(Severity::Medium), "Worst finding is medium"),
         legend_entry("R", severity(Severity::Low), "Worst finding is low"),
@@ -1157,13 +1125,10 @@ mod tests {
         for (width, height) in [(100, 28), (60, 42)] {
             let screen = rendered_help(width, height);
             let expected = HELP.iter().map(|(_, meaning)| *meaning).chain([
-                "↩N",
-                "Threads waiting for your reply",
                 "Review queued",
                 "Review running",
                 "Review failed",
-                "Review done, nothing posted",
-                "Review done, findings posted",
+                "Findings not posted yet",
                 "Worst finding is high",
                 "Worst finding is medium",
                 "Worst finding is low",
@@ -1400,9 +1365,95 @@ mod tests {
         assert_eq!(review_badge(&app, &item, 0).style, DIM);
         assert_eq!(review_badge(&app, &item, 0).content, " R");
         app.reviews.get_mut(&item.key()).unwrap().findings[0].posted = true;
-        assert_eq!(review_badge(&app, &item, 0).content, " P");
+        assert_eq!(review_badge(&app, &item, 0).content, "  ");
         app.jobs.insert(item.key(), Job::Failed("x".into()));
         assert_eq!(review_badge(&app, &item, 0).content, " !");
+    }
+
+    fn ado_item(id: u64, author: &str, title: &str) -> Item {
+        serde_json::from_value(serde_json::json!({
+            "source": "Ado", "id": id, "project_id": null, "repo": "r", "group": "g",
+            "title": title, "author": author, "author_name": "Display Name", "reviewers": [],
+            "status": "Active", "source_branch": "b", "target_branch": "master",
+            "description": "", "web_url": "", "head_sha": null,
+            "created": "2026-10-01T00:00:00Z"
+        }))
+        .unwrap()
+    }
+
+    fn screen_of(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, app, 0)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn item_rows_fill_the_width_with_or_without_a_badge() {
+        let item = ado_item(1, "ann", &"long title ".repeat(10));
+        for badge in [Span::raw("  "), Span::styled(" R", DIM)] {
+            assert_eq!(item_line(&item, 50, badge).width(), 50);
+        }
+    }
+
+    #[test]
+    fn header_leaves_out_feeds_with_nothing_to_show() {
+        let mut app = App::new(vec![ado_item(1, "ann", "t")]);
+        let header = screen_of(&mut app, 100, 10)
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(header.contains("ADO 1"), "{header}");
+        assert!(!header.contains("GitLab"), "{header}");
+    }
+
+    #[test]
+    fn a_needs_me_row_names_the_change_and_the_login_but_not_the_file() {
+        use crate::model::{Discussion, DiscussionNote, Feed};
+        let item = ado_item(1, "me", "Fix the parser");
+        let mut app = App::new(vec![item.clone()]);
+        app.me.insert(Feed::single(Source::Ado), "me".into());
+        app.discussions_loaded(
+            item.key(),
+            Ok(vec![Discussion {
+                id: "d".into(),
+                location: Some("src/lexer.rs:42".into()),
+                status: ThreadStatus::Open,
+                notes: vec![DiscussionNote {
+                    login: "bob".into(),
+                    author: "Builder, Bob".into(),
+                    date: Utc::now(),
+                    body: "Please rename this.".into(),
+                }],
+            }]),
+        );
+        let screen = screen_of(&mut app, 140, 12);
+        let row = screen.lines().find(|l| l.contains('↩')).unwrap();
+        for text in ["Fix the parser", "bob", "Please rename this."] {
+            assert!(row.contains(text), "missing {text:?}: {row}");
+        }
+        for text in ["PR 1", "Builder", "lexer.rs"] {
+            assert!(!row.contains(text), "unexpected {text:?}: {row}");
+        }
+    }
+
+    #[test]
+    fn the_resolved_hint_says_what_u_will_do() {
+        let mut app = App::new(vec![ado_item(1, "ann", "t")]);
+        app.open = Some(app.items[0].key());
+        app.focus = Pane::Detail;
+        assert!(screen_of(&mut app, 120, 10).contains("u show resolved"));
+        app.unresolved_only = false;
+        assert!(screen_of(&mut app, 120, 10).contains("u hide resolved"));
     }
 
     #[test]

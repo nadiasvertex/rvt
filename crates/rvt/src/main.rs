@@ -409,7 +409,7 @@ mod tests {
             },
         );
         let board = snapshot(&mut app, 100, 12);
-        assert!(board.contains("Active     R│"), "{board}");
+        assert!(board.contains("pat        R│"), "{board}");
 
         for c in "jfj".chars() {
             app.handle_key(ratatui::crossterm::event::KeyEvent::from(

@@ -4,9 +4,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::model::{
-    Category, Details, Diagnosis, Discussion, Feed, Item, Review, Severity, Source, Status,
-};
+use crate::model::{Details, Diagnosis, Discussion, Feed, Item, Review, Severity, Source, Status};
 
 /// The feeds a board shows before its config is read: one of each forge configured once.
 pub fn default_feeds() -> Vec<Feed> {
@@ -52,18 +50,17 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     Spacer,
-    /// Heads items bumped to the top of the board because they need you to act.
-    Category {
-        category: Category,
+    /// Heads reviews moved to the top of the board because they wait for your approval.
+    Approvals {
         count: usize,
         folded: bool,
     },
-    /// Heads the threads where someone answered you and you have not replied.
+    /// Heads the open threads that wait for your reply.
     Needs {
         count: usize,
         folded: bool,
     },
-    Waiting {
+    Thread {
         item: usize,
         discussion: String,
     },
@@ -79,9 +76,9 @@ pub enum Row {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Selection {
-    Category(Category),
+    Approvals,
     Needs,
-    Waiting(String, String),
+    Thread(String, String),
     Group(Feed, String),
     Item(String),
 }
@@ -89,7 +86,7 @@ enum Selection {
 /// A foldable heading on the board.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Fold {
-    Category(Category),
+    Approvals,
     Needs,
     Group(Feed, String),
 }
@@ -97,7 +94,7 @@ enum Fold {
 impl Fold {
     fn selection(self) -> Selection {
         match self {
-            Fold::Category(c) => Selection::Category(c),
+            Fold::Approvals => Selection::Approvals,
             Fold::Needs => Selection::Needs,
             Fold::Group(feed, name) => Selection::Group(feed, name),
         }
@@ -157,7 +154,7 @@ pub struct App {
     discussion_queue: VecDeque<Item>,
     discussions_loading: HashSet<String>,
     needs_folded: bool,
-    folded_categories: HashSet<Category>,
+    approvals_folded: bool,
     /// The item whose checked findings wait for `y` before they are posted.
     pub confirm_post: Option<String>,
     /// The item that waits for `y` before it is approved.
@@ -216,7 +213,7 @@ impl App {
             discussion_queue: VecDeque::new(),
             discussions_loading: HashSet::new(),
             needs_folded: false,
-            folded_categories: HashSet::new(),
+            approvals_folded: false,
             confirm_post: None,
             confirm_approve: None,
             approval: None,
@@ -261,10 +258,11 @@ impl App {
         }
     }
 
-    /// Items whose threads are worth watching: ones you wrote or review, and ones you posted
-    /// findings to.
+    /// Items whose threads are worth watching: ones you wrote or review, ones open for review,
+    /// whose threads say whether you already commented, and ones you posted findings to.
     fn watches(&self, item: &Item) -> bool {
         self.is_mine(item)
+            || (self.me.contains_key(&item.feed()) && item.status.awaits_review())
             || self
                 .reviews
                 .get(&item.key())
@@ -314,27 +312,30 @@ impl App {
         self.dispatch_discussions()
     }
 
-    /// Threads on `item` that wait on you, newest answer first.
-    pub fn waiting(&self, item: &Item) -> Vec<&Discussion> {
+    /// Open threads on `item` where someone else spoke last: on your own PR, any of them; on
+    /// someone else's, those you took part in. Newest answer first.
+    pub fn needs_me(&self, item: &Item) -> Vec<&Discussion> {
         let Some(me) = self.me.get(&item.feed()) else {
             return Vec::new();
         };
-        let mut waiting: Vec<&Discussion> = self
+        let mut threads: Vec<&Discussion> = self
             .discussions
             .get(&item.key())
             .into_iter()
             .flatten()
-            .filter(|d| d.waits_on(me))
+            .filter(|d| d.waits_for_reply(me, &item.author))
             .collect();
-        waiting.sort_by_key(|d| std::cmp::Reverse(d.last().map(|n| n.date)));
-        waiting
+        threads.sort_by_key(|d| std::cmp::Reverse(d.last().map(|n| n.date)));
+        threads
     }
 
-    /// The category `item` is bumped into, once its threads have loaded.
-    pub fn category_of(&self, item: &Item) -> Option<Category> {
-        let me = self.me.get(&item.feed())?;
-        let discussions = self.discussions.get(&item.key())?;
-        item.category(me, discussions)
+    /// Whether `item` moves to the top of the board to wait for your approval, once its threads
+    /// have loaded.
+    fn awaits_my_approval(&self, item: &Item) -> bool {
+        match (self.me.get(&item.feed()), self.discussions.get(&item.key())) {
+            (Some(me), Some(discussions)) => item.awaits_my_approval(me, discussions),
+            _ => false,
+        }
     }
 
     fn latest_note(&self, item: &Item) -> Option<DateTime<Utc>> {
@@ -603,7 +604,7 @@ impl App {
 
     pub fn selected_item(&self) -> Option<&Item> {
         match self.rows.get(self.cursor) {
-            Some(Row::Item(i) | Row::Waiting { item: i, .. }) => self.items.get(*i),
+            Some(Row::Item(i) | Row::Thread { item: i, .. }) => self.items.get(*i),
             _ => None,
         }
     }
@@ -634,8 +635,16 @@ impl App {
     pub fn review_count(&self) -> usize {
         self.items
             .iter()
-            .filter(|i| i.status.awaits_review())
+            .filter(|i| self.awaits_my_review(i))
             .count()
+    }
+
+    /// Unknown threads keep an item in the review queue.
+    fn awaits_my_review(&self, item: &Item) -> bool {
+        match (self.me.get(&item.feed()), self.discussions.get(&item.key())) {
+            (Some(me), Some(discussions)) => item.awaits_my_review(me, discussions),
+            _ => item.status.awaits_review(),
+        }
     }
 
     fn is_mine(&self, item: &Item) -> bool {
@@ -648,7 +657,7 @@ impl App {
         if self.mine_only && !self.is_mine(item) {
             return false;
         }
-        if self.review_only && !item.status.awaits_review() {
+        if self.review_only && !self.awaits_my_review(item) {
             return false;
         }
         if self.filter.is_empty() {
@@ -686,13 +695,13 @@ impl App {
         (selection, selected_group): (Option<Selection>, Option<Selection>),
     ) {
         let mut groups: BTreeMap<(usize, String), Vec<usize>> = BTreeMap::new();
-        let mut bumped: HashMap<Category, Vec<usize>> = HashMap::new();
+        let mut approvals: Vec<usize> = Vec::new();
         for (idx, item) in self.items.iter().enumerate() {
             if !self.matches(item) {
                 continue;
             }
-            if let Some(category) = self.category_of(item) {
-                bumped.entry(category).or_default().push(idx);
+            if self.awaits_my_approval(item) {
+                approvals.push(idx);
                 continue;
             }
             let feed = item.feed();
@@ -706,42 +715,34 @@ impl App {
         }
 
         let mut rows = Vec::new();
-        for category in Category::ALL {
-            let Some(mut members) = bumped.remove(&category) else {
-                continue;
-            };
-            if !rows.is_empty() {
-                rows.extend([Row::Spacer, Row::Spacer]);
-            }
-            let folded = self.folded_categories.contains(&category);
-            rows.push(Row::Category {
-                category,
-                count: members.len(),
-                folded,
+        if !approvals.is_empty() {
+            rows.push(Row::Approvals {
+                count: approvals.len(),
+                folded: self.approvals_folded,
             });
-            if !folded {
-                members.sort_by_key(|i| std::cmp::Reverse(self.latest_note(&self.items[*i])));
-                rows.extend(members.into_iter().map(Row::Item));
+            if !self.approvals_folded {
+                approvals.sort_by_key(|i| std::cmp::Reverse(self.latest_note(&self.items[*i])));
+                rows.extend(approvals.into_iter().map(Row::Item));
             }
         }
-        let mut waiting: Vec<(usize, &Discussion)> = self
+        let mut threads: Vec<(usize, &Discussion)> = self
             .items
             .iter()
             .enumerate()
             .filter(|(_, item)| self.matches(item))
-            .flat_map(|(idx, item)| self.waiting(item).into_iter().map(move |d| (idx, d)))
+            .flat_map(|(idx, item)| self.needs_me(item).into_iter().map(move |d| (idx, d)))
             .collect();
-        waiting.sort_by_key(|(_, d)| std::cmp::Reverse(d.last().map(|n| n.date)));
-        if !waiting.is_empty() {
+        threads.sort_by_key(|(_, d)| std::cmp::Reverse(d.last().map(|n| n.date)));
+        if !threads.is_empty() {
             if !rows.is_empty() {
-                rows.extend([Row::Spacer, Row::Spacer]);
+                rows.push(Row::Spacer);
             }
             rows.push(Row::Needs {
-                count: waiting.len(),
+                count: threads.len(),
                 folded: self.needs_folded,
             });
             if !self.needs_folded {
-                rows.extend(waiting.iter().map(|(idx, d)| Row::Waiting {
+                rows.extend(threads.iter().map(|(idx, d)| Row::Thread {
                     item: *idx,
                     discussion: d.id.clone(),
                 }));
@@ -758,7 +759,7 @@ impl App {
                 continue;
             }
             if !rows.is_empty() {
-                rows.extend([Row::Spacer, Row::Spacer]);
+                rows.push(Row::Spacer);
             }
             rows.push(Row::Section(feed.clone()));
             for (n, ((_, name), members)) in feed_groups.enumerate() {
@@ -798,9 +799,9 @@ impl App {
 
     fn row_selection(&self, row: &Row) -> Option<Selection> {
         match row {
-            Row::Category { category, .. } => Some(Selection::Category(*category)),
+            Row::Approvals { .. } => Some(Selection::Approvals),
             Row::Needs { .. } => Some(Selection::Needs),
-            Row::Waiting { item, discussion } => Some(Selection::Waiting(
+            Row::Thread { item, discussion } => Some(Selection::Thread(
                 self.items[*item].key(),
                 discussion.clone(),
             )),
@@ -814,9 +815,9 @@ impl App {
         matches!(
             self.rows.get(idx),
             Some(
-                Row::Category { .. }
+                Row::Approvals { .. }
                     | Row::Needs { .. }
-                    | Row::Waiting { .. }
+                    | Row::Thread { .. }
                     | Row::Group { .. }
                     | Row::Item(_)
             )
@@ -859,21 +860,22 @@ impl App {
         }
     }
 
-    /// The heading that folds the row under the cursor. An item bumped into a category folds
-    /// that category, not the group it was taken from.
+    /// The heading that folds the row under the cursor. An item moved up to wait for your
+    /// approval folds that heading, not the group it was taken from.
     fn fold_target(&self) -> Option<Fold> {
         match self.rows.get(self.cursor)? {
-            Row::Category { category, .. } => Some(Fold::Category(*category)),
+            Row::Approvals { .. } => Some(Fold::Approvals),
             Row::Needs { .. } => Some(Fold::Needs),
             Row::Group { feed, name, .. } => Some(Fold::Group(feed.clone(), name.clone())),
             Row::Item(i) => {
                 let item = self.items.get(*i)?;
-                Some(match self.category_of(item) {
-                    Some(category) => Fold::Category(category),
-                    None => Fold::Group(item.feed(), item.group.clone()),
+                Some(if self.awaits_my_approval(item) {
+                    Fold::Approvals
+                } else {
+                    Fold::Group(item.feed(), item.group.clone())
                 })
             }
-            Row::Waiting { .. } | Row::Section(_) | Row::Spacer => None,
+            Row::Thread { .. } | Row::Section(_) | Row::Spacer => None,
         }
     }
 
@@ -887,7 +889,7 @@ impl App {
             }
         }
         match target {
-            Fold::Category(c) => apply(&mut self.folded_categories, c, fold),
+            Fold::Approvals => self.approvals_folded = fold.unwrap_or(!self.approvals_folded),
             Fold::Needs => self.needs_folded = fold.unwrap_or(!self.needs_folded),
             Fold::Group(feed, name) => apply(&mut self.folded, (feed, name), fold),
         }
@@ -897,7 +899,7 @@ impl App {
     fn on_heading(&self) -> bool {
         matches!(
             self.rows.get(self.cursor),
-            Some(Row::Category { .. } | Row::Needs { .. } | Row::Group { .. })
+            Some(Row::Approvals { .. } | Row::Needs { .. } | Row::Group { .. })
         )
     }
 
@@ -909,11 +911,7 @@ impl App {
 
     fn fold_all(&mut self, fold: bool) {
         self.needs_folded = fold;
-        self.folded_categories = if fold {
-            Category::ALL.into_iter().collect()
-        } else {
-            HashSet::new()
-        };
+        self.approvals_folded = fold;
         self.folded = if fold {
             self.items
                 .iter()
@@ -998,12 +996,30 @@ impl App {
             self.show_help = false;
             return Vec::new();
         }
-        match self.mode {
+        let mut cmds = match self.mode {
             Mode::Filter => {
                 self.handle_filter_key(key);
                 Vec::new()
             }
             Mode::Normal => self.handle_normal_key(key),
+        };
+        cmds.extend(self.follow_cursor());
+        cmds
+    }
+
+    /// Shows the item under the board cursor in the detail pane.
+    fn follow_cursor(&mut self) -> Vec<Command> {
+        if self.focus != Pane::Board
+            || self.confirm_approve.is_some()
+            || self.confirm_post.is_some()
+        {
+            return Vec::new();
+        }
+        match self.selected_item() {
+            Some(item) if self.open.as_ref() != Some(&item.key()) => {
+                self.open_selected(View::Details)
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -1082,7 +1098,13 @@ impl App {
             },
             KeyCode::Char(c @ ('g' | 'z')) => self.pending = Some(c),
             KeyCode::Char(' ') | KeyCode::Enter if self.on_heading() => self.fold_current(None),
-            KeyCode::Enter => return self.open_selected(View::Details),
+            KeyCode::Enter => {
+                let cmds = self.open_selected(View::Details);
+                if self.open.is_some() {
+                    self.focus = Pane::Detail;
+                }
+                return cmds;
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     Pane::Board if self.open.is_some() => Pane::Detail,
@@ -1308,15 +1330,9 @@ mod tests {
             .iter()
             .map(|r| match r {
                 Row::Spacer => String::new(),
-                Row::Category {
-                    category,
-                    count,
-                    folded,
-                } => format!(
-                    "{} {} {count}",
-                    if *folded { "+" } else { "-" },
-                    category.label().to_lowercase()
-                ),
+                Row::Approvals { count, folded } => {
+                    format!("{} to approve {count}", if *folded { "+" } else { "-" })
+                }
                 Row::Section(s) => format!("# {}", s.label()),
                 Row::Group {
                     name,
@@ -1330,7 +1346,7 @@ mod tests {
                 Row::Needs { count, folded } => {
                     format!("{} needs me {count}", if *folded { "+" } else { "-" })
                 }
-                Row::Waiting { item, discussion } => {
+                Row::Thread { item, discussion } => {
                     format!("  {} {discussion}", app.items[*item].id)
                 }
             })
@@ -1413,7 +1429,7 @@ mod tests {
         assert_eq!(app.view, View::Details);
 
         let mut app = sample();
-        press(&mut app, "j\nk");
+        press(&mut app, "j\nhk");
         assert!(
             press(&mut app, "r").is_empty(),
             "a group row does not review the open item"
@@ -1873,7 +1889,6 @@ mod tests {
                 "  12",
                 "  10",
                 "",
-                "",
                 "# GitLab",
                 "- parser 1",
                 "  1405",
@@ -1919,7 +1934,7 @@ mod tests {
             }
         );
         press(&mut app, "za");
-        assert_eq!(describe(&app).len(), 12);
+        assert_eq!(describe(&app).len(), 11);
         press(&mut app, "zM");
         assert_eq!(
             describe(&app),
@@ -1929,13 +1944,12 @@ mod tests {
                 "",
                 "+ Core Library 2",
                 "",
-                "",
                 "# GitLab",
                 "+ parser 1"
             ]
         );
         press(&mut app, "zR");
-        assert_eq!(describe(&app).len(), 12);
+        assert_eq!(describe(&app).len(), 11);
     }
 
     #[test]
@@ -1948,7 +1962,7 @@ mod tests {
         );
         assert_eq!(app.mode, Mode::Normal);
         press(&mut app, "\x1b");
-        assert_eq!(describe(&app).len(), 12);
+        assert_eq!(describe(&app).len(), 11);
     }
 
     #[test]
@@ -2021,6 +2035,24 @@ mod tests {
         assert_eq!(item_ids(&app).len(), 5);
     }
 
+    #[test]
+    fn w_hides_a_review_i_commented_on_until_it_needs_me_again() {
+        let mut app = sample();
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
+        app.rebuild();
+        press(&mut app, "w");
+        assert!(item_ids(&app).contains(&12));
+        app.discussions_loaded("ado-repo-12".into(), Ok(vec![discussion("a", &["pat"], 1)]));
+        assert!(!item_ids(&app).contains(&12));
+        assert_eq!(app.review_count(), 3);
+        app.discussions_loaded(
+            "ado-repo-12".into(),
+            Ok(vec![discussion("a", &["pat", "asmith"], 1)]),
+        );
+        assert!(item_ids(&app).contains(&12));
+        assert_eq!(app.review_count(), 4);
+    }
+
     fn item_ids(app: &App) -> Vec<u64> {
         app.rows
             .iter()
@@ -2052,8 +2084,11 @@ mod tests {
     }
 
     #[test]
-    fn threads_are_fetched_only_for_items_i_am_part_of() {
+    fn threads_are_fetched_for_items_i_am_part_of_or_could_review() {
         let mut app = sample();
+        for (id, status) in [(10, Status::Draft), (12, Status::Approved)] {
+            app.items.iter_mut().find(|i| i.id == id).unwrap().status = status;
+        }
         assert!(
             app.load_discussions().is_empty(),
             "nothing is mine until me is known"
@@ -2062,6 +2097,12 @@ mod tests {
         let cmds = app.load_discussions();
         assert!(matches!(cmds.as_slice(), [Command::LoadDiscussions(i)] if i.id == 11));
         assert!(app.load_discussions().is_empty(), "already loading");
+        app.items.iter_mut().find(|i| i.id == 10).unwrap().status = Status::Active;
+        let cmds = app.load_discussions();
+        assert!(
+            matches!(cmds.as_slice(), [Command::LoadDiscussions(i)] if i.id == 10),
+            "an item open for review may hold a comment of mine"
+        );
         let mut posted = review_of("ado-repo-12", &[Severity::Low]);
         posted.findings[0].posted = true;
         app.reviews.insert("ado-repo-12".into(), posted);
@@ -2078,34 +2119,30 @@ mod tests {
             Ok(vec![
                 discussion("a", &["pat", "bob"], 1),
                 discussion("b", &["bob", "pat"], 2),
+                discussion("d", &["bob"], 4),
             ]),
         );
         app.discussions_loaded(
             "ado-repo-12".into(),
-            Ok(vec![discussion("c", &["pat", "ann"], 3)]),
+            Ok(vec![
+                discussion("c", &["pat", "ann"], 3),
+                discussion("e", &["ann"], 5),
+            ]),
         );
         assert_eq!(
-            describe(&app)[..9],
-            [
-                "- prs awaiting response 1",
-                "  11",
-                "",
-                "",
-                "- needs me 2",
-                "  12 c",
-                "  11 a",
-                "",
-                ""
-            ]
+            describe(&app)[..5],
+            ["- needs me 3", "  11 d", "  12 c", "  11 a", ""],
+            "a new thread on my PR needs me; one on a review I never joined does not"
         );
-        let cmds = press(&mut app, "ggjjj\n");
-        assert!(matches!(cmds.as_slice(), [Command::LoadDetails(i)] if i.id == 12));
-        press(&mut app, "hggjj ");
-        assert_eq!(describe(&app)[4..7], ["+ needs me 2", "", ""]);
+        let cmds = press(&mut app, "ggjj\n");
+        assert!(matches!(cmds.last(), Some(Command::LoadDetails(i)) if i.id == 12));
+        assert_eq!(app.focus, Pane::Detail);
+        press(&mut app, "hgg ");
+        assert_eq!(describe(&app)[..2], ["+ needs me 3", ""]);
         app.discussions_loaded("ado-repo-12".into(), Err("offline".into()));
         assert_eq!(
-            describe(&app)[4],
-            "+ needs me 2",
+            describe(&app)[0],
+            "+ needs me 3",
             "a failed fetch keeps the old threads"
         );
     }
@@ -2128,22 +2165,19 @@ mod tests {
         assert_eq!(
             describe(&app),
             [
-                "- reviews awaiting approval 1",
+                "- to approve 1",
                 "  12",
                 "",
-                "",
-                "- prs awaiting response 1",
-                "  11",
-                "",
-                "",
-                "- needs me 1",
+                "- needs me 2",
+                "  11 b",
                 "  12 a",
                 "",
-                "",
                 "# Azure DevOps",
+                "- API 1",
+                "  11",
+                "",
                 "- Core Library 1",
                 "  10",
-                "",
                 "",
                 "# GitLab",
                 "- parser 1",
@@ -2158,7 +2192,7 @@ mod tests {
         app.items.iter_mut().find(|i| i.id == 12).unwrap().status = Status::Approved;
         app.rebuild();
         let rows = describe(&app);
-        assert!(!rows.contains(&"- reviews awaiting approval 1".to_string()));
+        assert!(!rows.contains(&"- to approve 1".to_string()));
         assert!(rows.contains(&"- Core Library 2".to_string()));
     }
 
@@ -2168,27 +2202,23 @@ mod tests {
         press(&mut app, "ggj");
         assert_eq!(app.selected_item().map(|i| i.id), Some(12));
         press(&mut app, "za");
-        assert_eq!(describe(&app)[..2], ["+ reviews awaiting approval 1", ""]);
+        assert_eq!(describe(&app)[..2], ["+ to approve 1", ""]);
         assert_eq!(
             app.rows[app.cursor],
-            Row::Category {
-                category: Category::AwaitingApproval,
+            Row::Approvals {
                 count: 1,
                 folded: true
             },
             "the cursor moves to the folded heading"
         );
         press(&mut app, " ");
-        assert_eq!(
-            describe(&app)[..2],
-            ["- reviews awaiting approval 1", "  12"]
-        );
+        assert_eq!(describe(&app)[..2], ["- to approve 1", "  12"]);
         press(&mut app, "zM");
-        assert_eq!(describe(&app)[3], "+ prs awaiting response 1");
+        assert_eq!(describe(&app)[2], "+ needs me 2");
         press(&mut app, "zRm");
         assert_eq!(
-            describe(&app)[0],
-            "- prs awaiting response 1",
+            describe(&app)[..3],
+            ["- needs me 1", "  11 b", ""],
             "12 is neither mine nor reviewed by me as a listed reviewer"
         );
     }
@@ -2197,11 +2227,17 @@ mod tests {
     fn the_cursor_follows_an_item_into_a_category() {
         let mut app = sample();
         app.me.insert(Feed::single(Source::Ado), "pat".into());
-        press(&mut app, "ggj");
-        assert_eq!(app.selected_item().map(|i| i.id), Some(11));
-        app.discussions_loaded("ado-repo-11".into(), Ok(vec![discussion("b", &["bob"], 2)]));
+        app.cursor = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Item(i) if app.items[*i].id == 12))
+            .unwrap();
+        app.discussions_loaded(
+            "ado-repo-12".into(),
+            Ok(vec![discussion("a", &["pat", "asmith"], 1)]),
+        );
         assert_eq!(app.cursor, 1);
-        assert_eq!(app.selected_item().map(|i| i.id), Some(11));
+        assert_eq!(app.selected_item().map(|i| i.id), Some(12));
     }
 
     #[test]
@@ -2261,7 +2297,7 @@ mod tests {
         assert_eq!(
             describe(&app),
             [
-                "# South", "- core 1", "  1", "", "", "# North", "- core 1", "  1"
+                "# South", "- core 1", "  1", "", "# North", "- core 1", "  1"
             ],
             "sections follow the configured order"
         );
@@ -2316,9 +2352,33 @@ mod tests {
     }
 
     #[test]
+    fn details_follow_the_board_cursor_and_enter_moves_into_them() {
+        let mut app = sample();
+        let cmds = press(&mut app, "j");
+        assert!(matches!(cmds.as_slice(), [Command::LoadDetails(i)] if i.id == 11));
+        assert_eq!(app.open.as_deref(), Some("ado-repo-11"));
+        assert_eq!(app.focus, Pane::Board);
+        assert!(
+            press(&mut app, "j").is_empty(),
+            "a heading keeps the open item"
+        );
+        assert_eq!(app.open.as_deref(), Some("ado-repo-11"));
+        press(&mut app, "j");
+        assert_eq!(app.open.as_deref(), Some("ado-repo-12"));
+        press(&mut app, "\n");
+        assert_eq!(app.focus, Pane::Detail);
+        press(&mut app, "j");
+        assert_eq!(
+            app.open.as_deref(),
+            Some("ado-repo-12"),
+            "detail keys scroll"
+        );
+    }
+
+    #[test]
     fn detail_focus_scrolls_instead_of_moving() {
         let mut app = sample();
-        press(&mut app, "j\n\tjj");
+        press(&mut app, "j\njj");
         assert_eq!(app.focus, Pane::Detail);
         assert_eq!(app.detail_scroll, 2);
         assert_eq!(app.selected_item().map(|i| i.id), Some(11));

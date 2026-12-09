@@ -221,10 +221,7 @@ fn thread_lines(
             Span::styled("╰─ ", bar),
             Span::styled("↩ Your turn", Style::new().fg(Color::Yellow).bold()),
         ],
-        Some(Turn::Theirs) => vec![
-            Span::styled("╰─ ", bar),
-            Span::styled("Waiting for a reply", DIM),
-        ],
+        Some(Turn::Theirs) => vec![Span::styled("╰─ ", bar), Span::styled("Their turn", DIM)],
         None => vec![Span::styled("╰─", bar)],
     };
     lines.push(Line::from(foot));
@@ -338,7 +335,7 @@ mod tests {
             comment("me", "Done.", true, ThreadStatus::Open),
         ];
         let lines = lines(&comments, VIEWER, Show::All, 40, now());
-        assert_eq!(text(&lines).last().unwrap(), "╰─ Waiting for a reply");
+        assert_eq!(text(&lines).last().unwrap(), "╰─ Their turn");
     }
 
     #[test]

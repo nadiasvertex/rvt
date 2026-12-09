@@ -228,41 +228,17 @@ impl Item {
             })
     }
 
-    /// You wrote it, and someone else wrote the last note on an open thread.
-    pub fn awaits_my_response(&self, me: &str, discussions: &[Discussion]) -> bool {
-        self.author.eq_ignore_ascii_case(me)
-            && discussions.iter().any(|d| {
-                !d.is_resolved() && d.last().is_some_and(|n| !n.login.eq_ignore_ascii_case(me))
-            })
-    }
-
-    /// The category this item is bumped into, if any.
-    pub fn category(&self, me: &str, discussions: &[Discussion]) -> Option<Category> {
-        if self.awaits_my_approval(me, discussions) {
-            Some(Category::AwaitingApproval)
-        } else if self.awaits_my_response(me, discussions) {
-            Some(Category::AwaitingResponse)
-        } else {
-            None
+    /// Open for review, and not someone else's PR you already commented on, unless a thread you
+    /// took part in was answered or the author has cleared the way for your approval.
+    pub fn awaits_my_review(&self, me: &str, discussions: &[Discussion]) -> bool {
+        if !self.status.awaits_review() {
+            return false;
         }
-    }
-}
-
-/// A group at the top of the board for items that need you to act.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Category {
-    AwaitingApproval,
-    AwaitingResponse,
-}
-
-impl Category {
-    pub const ALL: [Category; 2] = [Category::AwaitingApproval, Category::AwaitingResponse];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Category::AwaitingApproval => "Reviews Awaiting Approval",
-            Category::AwaitingResponse => "PRs Awaiting Response",
-        }
+        let commented =
+            !self.author.eq_ignore_ascii_case(me) && discussions.iter().any(|d| d.has_note_by(me));
+        !commented
+            || discussions.iter().any(|d| d.waits_on(me))
+            || self.awaits_my_approval(me, discussions)
     }
 }
 
@@ -615,18 +591,27 @@ mod tests {
     }
 
     #[test]
-    fn my_pr_awaits_response_when_someone_else_spoke_last_on_an_open_thread() {
-        let pr = item_by("me", Status::Active);
-        assert!(pr.awaits_my_response("me", &[discussion(false, &["bob"])]));
-        assert!(pr.awaits_my_response("ME", &[discussion(false, &["bob", "me", "bob"])]));
-        assert!(!pr.awaits_my_response("me", &[discussion(false, &["bob", "me"])]));
-        assert!(!pr.awaits_my_response("me", &[discussion(true, &["bob"])]));
-        assert!(!pr.awaits_my_response("me", &[]));
+    fn a_review_i_commented_on_leaves_the_review_queue_until_it_needs_me_again() {
+        let pr = item_by("bob", Status::Active);
+        let mine_unanswered = discussion(false, &["me"]);
+        let answered = discussion(false, &["me", "bob"]);
+        let not_mine = discussion(false, &["ann"]);
+
+        assert!(pr.awaits_my_review("me", &[]));
+        assert!(pr.awaits_my_review("me", std::slice::from_ref(&not_mine)));
+        assert!(!pr.awaits_my_review("Me", std::slice::from_ref(&mine_unanswered)));
+        assert!(!pr.awaits_my_review("me", &[mine_unanswered.clone(), not_mine]));
+        assert!(pr.awaits_my_review("me", &[mine_unanswered.clone(), answered.clone()]));
         assert!(
-            !item_by("bob", Status::Active)
-                .awaits_my_response("me", &[discussion(false, &["ann"])]),
-            "someone else's PR never awaits my response"
+            pr.awaits_my_review("me", &[discussion(true, &["me"])]),
+            "the author resolved every thread of mine"
         );
+        assert!(
+            item_by("me", Status::Active)
+                .awaits_my_review("me", std::slice::from_ref(&mine_unanswered)),
+            "my own PR stays while others review it"
+        );
+        assert!(!item_by("bob", Status::Draft).awaits_my_review("me", &[answered]));
     }
 
     #[test]
