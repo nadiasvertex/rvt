@@ -97,10 +97,13 @@ pub fn run() -> Result<i32> {
                 let root = cx.new(|cx| Root::new(config, window, cx));
                 cx.new(|cx| gpui_kit::component::Root::new(root, window, cx))
             });
-            if let Err(e) = opened {
-                eprintln!("ctx: could not open a window: {e:#}");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if let Err(e) = opened.await {
+                    eprintln!("ctx: could not open a window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
             cx.activate(true);
         });
     Ok(0)

@@ -44,7 +44,7 @@ jobs:
       # Keep in step with rust-toolchain.toml, which cargo follows.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
