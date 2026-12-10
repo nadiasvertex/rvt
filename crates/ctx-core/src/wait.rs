@@ -74,6 +74,24 @@ impl Condition {
         }
     }
 
+    /// Whether a project waiting on both would wait on the same thing twice: two times, two
+    /// Claude or command waits, the same kind of wait on one item, or the same free text. A new
+    /// wait replaces one of the same kind.
+    pub fn same_kind(&self, other: &Condition) -> bool {
+        use Condition::*;
+        match (self, other) {
+            (Manual { text: a }, Manual { text: b }) => a.trim().eq_ignore_ascii_case(b.trim()),
+            (Until { .. }, Until { .. })
+            | (Claude { .. }, Claude { .. })
+            | (Command { .. }, Command { .. }) => true,
+            (Review { .. } | Comment { .. }, Review { .. } | Comment { .. })
+            | (Closed { .. }, Closed { .. })
+            | (CiDone { .. }, CiDone { .. })
+            | (WorkItemState { .. }, WorkItemState { .. }) => self.item() == other.item(),
+            _ => false,
+        }
+    }
+
     /// A short description for the home screen, such as `Claude` or `activity on !1422`.
     pub fn describe(&self) -> String {
         match self {
@@ -431,6 +449,43 @@ mod tests {
             cleared: None,
             step: None,
         }
+    }
+
+    #[test]
+    fn waits_of_the_same_kind_are_times_sessions_commands_or_one_kind_on_one_item() {
+        let now = Utc::now();
+        let until = |h| Condition::Until {
+            at: now + Duration::hours(h),
+        };
+        let activity = |item: &str| Condition::Review {
+            item: item.into(),
+            label: item.into(),
+            after: None,
+            status: None,
+        };
+        let closed = |item: &str| Condition::Closed {
+            item: item.into(),
+            label: item.into(),
+        };
+        let comment = Condition::Comment {
+            item: "pr-1".into(),
+            label: "PR 1".into(),
+            after: 0,
+        };
+        let manual = |text: &str| Condition::Manual { text: text.into() };
+        assert!(until(1).same_kind(&until(24)));
+        assert!(
+            Condition::Claude { terminal: None }.same_kind(&Condition::Claude {
+                terminal: Some("t1".into())
+            })
+        );
+        assert!(activity("pr-1").same_kind(&comment));
+        assert!(closed("pr-1").same_kind(&closed("pr-1")));
+        assert!(manual("jdoe ").same_kind(&manual("JDoe")));
+        assert!(!activity("pr-1").same_kind(&activity("pr-2")));
+        assert!(!activity("pr-1").same_kind(&closed("pr-1")));
+        assert!(!manual("jdoe").same_kind(&manual("CI")));
+        assert!(!until(1).same_kind(&Condition::Claude { terminal: None }));
     }
 
     #[test]

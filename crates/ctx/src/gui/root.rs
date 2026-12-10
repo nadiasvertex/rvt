@@ -11,7 +11,7 @@ use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
 use ctx_core::ops;
 use ctx_core::order::{self, Group, Section};
-use ctx_core::plan::{Plan, Step, StepStatus};
+use ctx_core::plan::{Author, Plan, Stamp, Step, StepId, StepStatus};
 use ctx_core::store::{Project, State};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
@@ -797,6 +797,25 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    fn clear_wait(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let s = slug.to_string();
+        self.run_op("clear the wait", cx, move |bridge| {
+            ops::set_wait(bridge, &s, None)
+        });
+    }
+
+    /// Puts a step of the plan that waits on something back to do.
+    fn clear_step_wait(&mut self, slug: &str, plan: &str, step: &StepId, cx: &mut Context<Self>) {
+        let (s, plan, step) = (slug.to_string(), plan.to_string(), step.clone());
+        self.run_op("clear the wait", cx, move |bridge| {
+            let stamp = Stamp {
+                time: Utc::now(),
+                author: Author::User,
+            };
+            ops::unblock_step(bridge, &s, &plan, step.as_str(), &stamp).map(|_| ())
+        });
     }
 
     /// Opens the wait dialog with only what ctx can watch on one of the project's items.
@@ -2419,11 +2438,20 @@ impl Root {
             let when = since
                 .map(|t| format!(", since {}", text::ago(t, now)))
                 .unwrap_or_default();
-            fields = fields.child(colored_field(
-                "Waiting on",
-                &format!("{} for {}{when}", on.describe(), step.id),
-                WAIT,
-            ));
+            let clear = {
+                let (s, plan, id) = (p.slug.clone(), plan.slug.clone(), step.id.clone());
+                link(SharedString::from(format!("clear-wait-{id}")), "Clear").on_click(
+                    cx.listener(move |root, _, _, cx| root.clear_step_wait(&s, &plan, &id, cx)),
+                )
+            };
+            fields = fields.child(
+                colored_field(
+                    "Waiting on",
+                    &format!("{} for {}{when}", on.describe(), step.id),
+                    WAIT,
+                )
+                .child(clear),
+            );
         }
         if let Some(cleared) = p.wait.as_ref().and_then(|w| w.cleared.as_ref())
             && plan.blocked().next().is_none()
@@ -2509,7 +2537,10 @@ impl Root {
             }
             match &p.wait {
                 Some(w) if w.is_waiting() => {
-                    fields = fields.child(field("Waiting on", &w.condition.describe()))
+                    let s = p.slug.clone();
+                    let clear = link("clear-wait", "Clear")
+                        .on_click(cx.listener(move |root, _, _, cx| root.clear_wait(&s, cx)));
+                    fields = fields.child(field("Waiting on", &w.condition.describe()).child(clear))
                 }
                 Some(w) => {
                     let text = match &w.cleared {
@@ -3209,7 +3240,7 @@ fn section_with(title: &str, control: impl IntoElement) -> Div {
     )
 }
 
-fn field(label: &str, value: &str) -> impl IntoElement + use<> {
+fn field(label: &str, value: &str) -> Div {
     div()
         .flex()
         .gap(px(10.0))
@@ -3228,7 +3259,7 @@ fn muted_field(label: &str, value: &str) -> impl IntoElement + use<> {
     colored_field(label, value, SECONDARY)
 }
 
-fn colored_field(label: &str, value: &str, color: u32) -> impl IntoElement + use<> {
+fn colored_field(label: &str, value: &str, color: u32) -> Div {
     div()
         .flex()
         .gap(px(10.0))

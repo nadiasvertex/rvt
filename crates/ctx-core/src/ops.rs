@@ -450,8 +450,10 @@ pub fn set_wait(terminals: &dyn Terminals, slug: &str, condition: Option<Conditi
 }
 
 /// Sets or removes a wait, and returns the step it blocked or unblocked. With an active plan a
-/// wait blocks the current step, and removing the wait unblocks the step the plan is stalled
-/// on; the project's own wait then follows the plan. Without one the project waits as such.
+/// wait blocks the current step, unless a step is already blocked on a wait of the same kind,
+/// which then waits on the new one instead; removing the wait unblocks the step the plan is
+/// stalled on. The project's own wait then follows the plan. Without one the project waits as
+/// such.
 pub fn wait_on(
     terminals: &dyn Terminals,
     slug: &str,
@@ -464,7 +466,11 @@ pub fn wait_on(
             author: crate::planning::author(&project),
         };
         let step = match &condition {
-            Some(_) => plan.current(),
+            Some(condition) => plan
+                .blocked()
+                .find(|(_, on, _)| on.same_kind(condition))
+                .map(|(step, _, _)| step)
+                .or_else(|| plan.current()),
             None => plan.stalled_on(),
         }
         .map(|s| s.id.clone());
@@ -1185,6 +1191,28 @@ mod tests {
         assert_eq!(step.unwrap().as_str(), "s2");
         assert!(matches!(step_status("work", 1), StepStatus::Blocked { .. }));
         assert!(!store::load("work").unwrap().waiting(), "s1 is still ready");
+    }
+
+    #[test]
+    fn a_second_time_wait_replaces_the_first_instead_of_blocking_another_step() {
+        let _home = TempHome::new("ops-wait-same-kind");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let soon = Condition::Until {
+            at: Utc::now() + chrono::Duration::hours(1),
+        };
+        let later = Condition::Until {
+            at: Utc::now() + chrono::Duration::days(1),
+        };
+        let first = wait_on(&terminals, "work", Some(soon)).unwrap();
+        assert_eq!(first.unwrap().as_str(), "s1");
+        let second = wait_on(&terminals, "work", Some(later.clone())).unwrap();
+        assert_eq!(second.unwrap().as_str(), "s1");
+        assert!(matches!(step_status("work", 0), StepStatus::Blocked { on, .. } if on == later));
+        assert_eq!(step_status("work", 1), StepStatus::Todo);
+        let plan = crate::planning::active("work").unwrap();
+        assert_eq!(plan.blocked().count(), 1);
     }
 
     #[test]
