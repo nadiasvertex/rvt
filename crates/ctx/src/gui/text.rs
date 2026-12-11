@@ -157,6 +157,15 @@ pub fn home_label(new: usize) -> String {
 }
 
 /// Where a project stands, on one line.
+/// What a project's dot means, for its tooltip.
+pub fn dot_tip(group: Group) -> &'static str {
+    match group {
+        Group::Live => "Live: its terminals are open",
+        Group::Ready | Group::Waiting => "Frozen: its terminals stay closed until you thaw it",
+        Group::Done => "Done",
+    }
+}
+
 pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> String {
     if let Some(wait) = project.wait.as_ref().filter(|w| w.is_waiting()) {
         return snapshot

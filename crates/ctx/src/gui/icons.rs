@@ -129,6 +129,7 @@ pub fn section(section: Section) -> (IconName, Color) {
         Section::Ready => group(Group::Ready),
         Section::NeedsStep => (IconName::Circle, MUTED),
         Section::Waiting => group(Group::Waiting),
+        Section::Frozen => (IconName::Snowflake, MUTED),
     }
 }
 

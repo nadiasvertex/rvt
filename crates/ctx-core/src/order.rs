@@ -110,13 +110,14 @@ impl Group {
     }
 }
 
-/// A section of the app's home view: what you can work on, then what needs you to say what comes next, then
-/// what waits on something else.
+/// A section of the app's home view: what you can work on, what needs you to say what comes next,
+/// what waits on something else, and frozen projects with none of these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Ready,
     NeedsStep,
     Waiting,
+    Frozen,
 }
 
 /// What places a project in a section beside its state.
@@ -136,6 +137,7 @@ impl Section {
             Section::Ready => "Ready",
             Section::NeedsStep => "Needs a next step",
             Section::Waiting => "Waiting",
+            Section::Frozen => "Frozen",
         }
     }
 
@@ -147,6 +149,7 @@ impl Section {
             Group::Waiting => Some(Section::Waiting),
             Group::Live if project.waiting() || standing.busy => Some(Section::Waiting),
             _ if standing.news || standing.next => Some(Section::Ready),
+            Group::Ready => Some(Section::Frozen),
             _ => Some(Section::NeedsStep),
         }
     }
@@ -161,22 +164,27 @@ pub fn sections<'a>(
     standing: impl Fn(&Project) -> Standing,
 ) -> Vec<(Section, Vec<&'a Project>)> {
     let arranged = arrange(projects, order);
-    [Section::Ready, Section::NeedsStep, Section::Waiting]
-        .into_iter()
-        .map(|section| {
-            let mut members: Vec<&Project> = arranged
-                .iter()
-                .copied()
-                .filter(|p| Section::of(p, standing(p)) == Some(section))
-                .collect();
-            members.sort_by_key(|p| {
-                let news = section == Section::Ready && standing(p).news;
-                (!news, p.state != State::Live)
-            });
-            (section, members)
-        })
-        .filter(|(_, ps)| !ps.is_empty())
-        .collect()
+    [
+        Section::Ready,
+        Section::NeedsStep,
+        Section::Waiting,
+        Section::Frozen,
+    ]
+    .into_iter()
+    .map(|section| {
+        let mut members: Vec<&Project> = arranged
+            .iter()
+            .copied()
+            .filter(|p| Section::of(p, standing(p)) == Some(section))
+            .collect();
+        members.sort_by_key(|p| {
+            let news = section == Section::Ready && standing(p).news;
+            (!news, p.state != State::Live)
+        });
+        (section, members)
+    })
+    .filter(|(_, ps)| !ps.is_empty())
+    .collect()
 }
 
 #[cfg(test)]
@@ -225,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn sections_put_news_first_then_live_before_frozen() {
+    fn sections_put_news_first_then_live_before_frozen_and_idle_frozen_last() {
         let _home = TempHome::new("order-sections");
         let waits = || Some(Wait::new(Condition::Manual { text: "x".into() }));
         let mut ps = vec![
@@ -248,6 +256,7 @@ mod tests {
         ]);
         ps.push(project("live-idle", State::Live, 7));
         ps.push(project("frozen-news", State::Frozen, 8));
+        ps.push(project("frozen-idle", State::Frozen, 9));
         let standing = |p: &Project| Standing {
             busy: p.slug == "live-busy",
             news: p.slug == "frozen-news",
@@ -269,6 +278,7 @@ mod tests {
                     Section::Waiting,
                     owned(&["live-waiting", "live-busy", "frozen-waiting"])
                 ),
+                (Section::Frozen, owned(&["frozen-idle"])),
             ]
         );
     }

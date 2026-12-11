@@ -50,17 +50,19 @@ The app opens on Home, which groups the projects by whether they need you:
 - **Ready** holds the projects you can work on, those with something new first. A project has
   something new when Claude finished, asked a question or needs your permission, or when what it
   waited on happened. It is new until you open the project and leave it, or quit the app.
-- **Needs a next step** holds the projects with nothing new, no plan step you can take and no
-  next step you wrote.
+- **Needs a next step** holds the live projects with nothing new, no plan step you can take and
+  no next step you wrote.
 - **Waiting** holds the projects that wait on something and the live ones where Claude is working.
+- **Frozen**, folded at the bottom, holds the frozen projects that are in none of the above.
 
 Within these, live projects come before frozen ones. A live project's dot is filled and a frozen
-one's is a ring. Drag a project to reorder it; it keeps its place when it moves to another
+one's is a ring; hovering over a dot says which. Drag a project to reorder it; it keeps its place when it moves to another
 section. A project moves only among those its section sorts alike.
 
 **Up next** is the first project in Ready,
 with what to do in it, why, and a button that does it. Under it, the other ready projects each
-show what to do, the ones that need a next step have links to write one or mark the project done,
+show what to do, the ones that need a next step have a Catch me up link, and on hover links to write a
+next step or mark the project done,
 and the waiting ones show what they wait on and for how long. Unfiled, at the bottom, opens to
 your PRs, MRs and work items that no project holds. Clicking an item opens it in the browser.
 Add to project… on an unfiled item adds it to a project you pick and shows that project.

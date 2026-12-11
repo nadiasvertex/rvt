@@ -148,6 +148,7 @@ pub struct Root {
     since_groups_open: BTreeSet<String>,
     /// Whether the home view lists the unfiled items.
     home_unfiled_open: bool,
+    home_frozen_open: bool,
     /// Whether the user hid the home view's warning about Claude hooks that need updating.
     hooks_hidden: bool,
     /// Whether the user hid the warning that Claude has an older ctx skill.
@@ -312,6 +313,7 @@ impl Root {
             since_open: false,
             since_groups_open: BTreeSet::new(),
             home_unfiled_open: false,
+            home_frozen_open: false,
             hooks_hidden: false,
             skill_hidden: false,
             drop_at: None,
@@ -1450,6 +1452,7 @@ impl Root {
         let ready = self.snapshot.section(Section::Ready);
         let needs_step = self.snapshot.section(Section::NeedsStep);
         let waiting = self.snapshot.section(Section::Waiting);
+        let frozen = self.snapshot.section(Section::Frozen);
         let mut page = div()
             .w_full()
             .max_w(px(HOME_WIDTH))
@@ -1510,6 +1513,9 @@ impl Root {
                 Section::Waiting.label(),
                 rows,
             ));
+        }
+        if !frozen.is_empty() {
+            page = page.child(self.home_frozen(&frozen, now, cx));
         }
         if !self.snapshot.unfiled.is_empty() {
             page = page.child(self.home_unfiled(now, cx));
@@ -1645,7 +1651,18 @@ impl Root {
                     .text_ellipsis()
                     .child(m)
             }))
-            .children(after.map(|next| field("Next", &text::first_sentence(next))))
+            .children(after.map(|next| {
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(div().text_color(themed(SECONDARY)).child("Next"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(text::plain(&text::first_sentence(next))),
+                    )
+            }))
             .child(buttons);
         self.reorderable(card, p, Section::Ready, cx)
     }
@@ -1663,6 +1680,7 @@ impl Root {
         let slug = p.slug.clone();
         let row = div()
             .id(SharedString::from(format!("home-{}", p.slug)))
+            .group("home-row")
             .flex()
             .items_center()
             .gap(px(14.0))
@@ -1735,25 +1753,17 @@ impl Root {
             .text_color(themed(SECONDARY))
             .child(text::status(&self.snapshot, p, now));
         let (catch_up, write, done) = (p.slug.clone(), p.slug.clone(), p.slug.clone());
+        // Catch me up is what most rows need, so the rarer two show only on hover.
         let links = div()
             .flex()
             .gap(px(14.0))
             .child(
                 link(
-                    SharedString::from(format!("home-catch-up-{}", p.slug)),
-                    "Catch me up",
-                )
-                .on_click(cx.listener(move |root, _, window, cx| {
-                    cx.stop_propagation();
-                    root.select(Some(catch_up.clone()), window, cx);
-                    root.catch_up(&catch_up, window, cx);
-                })),
-            )
-            .child(
-                link(
                     SharedString::from(format!("home-step-{}", p.slug)),
                     "Write a next step…",
                 )
+                .invisible()
+                .group_hover("home-row", |s| s.visible())
                 .on_click(cx.listener(move |root, _, window, cx| {
                     cx.stop_propagation();
                     root.change_next(&write, window, cx);
@@ -1764,9 +1774,22 @@ impl Root {
                     SharedString::from(format!("home-done-{}", p.slug)),
                     "Mark done…",
                 )
+                .invisible()
+                .group_hover("home-row", |s| s.visible())
                 .on_click(cx.listener(move |root, _, window, cx| {
                     cx.stop_propagation();
                     root.done(&done, window, cx);
+                })),
+            )
+            .child(
+                link(
+                    SharedString::from(format!("home-catch-up-{}", p.slug)),
+                    "Catch me up",
+                )
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    cx.stop_propagation();
+                    root.select(Some(catch_up.clone()), window, cx);
+                    root.catch_up(&catch_up, window, cx);
                 })),
             );
         self.home_row(p, Section::NeedsStep, status, links, cx)
@@ -1795,6 +1818,39 @@ impl Root {
             ));
         let lasted = wait.map(|w| text::lasted(w.set, now)).unwrap_or_default();
         self.home_row(p, Section::Waiting, on, lasted, cx)
+    }
+
+    /// Frozen projects with nothing to do, folded to one line until you open it.
+    fn home_frozen(&self, frozen: &[&Project], now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
+        let open = self.home_frozen_open;
+        let (name, color) = icons::section(Section::Frozen);
+        let toggle = div()
+            .id("home-frozen-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.home_frozen_open = !root.home_frozen_open;
+                cx.notify();
+            }))
+            .child(disclosure(open))
+            .child(icon_heading(name, color, Section::Frozen.label()))
+            .child(count_badge(frozen.len()));
+        if !open {
+            return div().child(toggle);
+        }
+        let rows = frozen
+            .iter()
+            .map(|p| {
+                let status = div()
+                    .truncate()
+                    .text_color(themed(SECONDARY))
+                    .child(text::status(&self.snapshot, p, now));
+                self.home_row(p, Section::Frozen, status, div(), cx)
+            })
+            .collect();
+        home_section_list(toggle, rows)
     }
 
     /// Your items that no project holds, folded to one line until you open it.
@@ -3178,14 +3234,25 @@ fn warning(title: &'static str, text: String, hide: impl IntoElement) -> Div {
         .child(hide)
 }
 
-/// A project's dot: filled while it is live, and a ring while it is frozen.
-fn project_dot(project: &Project) -> Div {
-    match Group::of(project) {
+/// A project's dot: filled while it is live, and a ring while it is frozen. Hovering says which.
+fn project_dot(project: &Project) -> Stateful<Div> {
+    let group = Group::of(project);
+    let shape = match group {
         Group::Live => dot(LIVE),
         Group::Ready => ring(ACCENT),
         Group::Waiting => ring(WAIT),
         Group::Done => ring(MUTED),
-    }
+    };
+    // A larger target than the dot itself, so the tooltip is easy to reach.
+    div()
+        .id(SharedString::from(format!("dot-{}", project.slug)))
+        .flex_none()
+        .size(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(shape)
+        .tooltip(move |window, cx| Tooltip::new(text::dot_tip(group)).build(window, cx))
 }
 
 /// What the home view says when no project is ready.
@@ -3211,7 +3278,17 @@ fn nothing_ready(needs_step: usize, waiting: usize) -> Div {
 /// A section of the home view: its heading, then its rows in one bordered list.
 fn home_section(section: Section, label: &'static str, rows: Vec<Stateful<Div>>) -> Div {
     let (name, color) = icons::section(section);
-    let count = rows.len();
+    let heading = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(icon_heading(name, color, label))
+        .child(count_badge(rows.len()));
+    home_section_list(heading, rows)
+}
+
+/// A heading, then rows in one bordered list.
+fn home_section_list(heading: impl IntoElement, rows: Vec<Stateful<Div>>) -> Div {
     let mut list = div()
         .flex()
         .flex_col()
@@ -3227,14 +3304,7 @@ fn home_section(section: Section, label: &'static str, rows: Vec<Stateful<Div>>)
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(icon_heading(name, color, label))
-                .child(count_badge(count)),
-        )
+        .child(heading)
         .child(list)
 }
 
