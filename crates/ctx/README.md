@@ -9,7 +9,7 @@ themselves, so projects that are ready to work on come to the top.
 ## How to use ctx
 
 Keep one project for each piece of work, let Claude keep its plan up to date, and always take the
-next project from the top of Ready.
+project that Home shows as Up next.
 
 1. **Make a project.** Press ⌘N and pick the directory you work in.
 2. **Add what belongs to it.** Press ⌘⇧A to add its work items, PRs and MRs. Claude adds the ones
@@ -22,8 +22,7 @@ next project from the top of Ready.
 5. **Set a wait when you need something from someone else.** Press Wait… and pick the review, build
    or date. ctx watches for it. With a plan only the current step waits, and the project stays in
    Ready while another step can be done.
-6. **Take the next project.** Go home and open the first one in Ready. Since you left shows what
-   changed.
+6. **Take the next project.** Go home and do what Up next says. Since you left shows what changed.
 7. **Freeze a project you are leaving for a while.** Claude drafts the handoff and ctx closes the
    tabs. Thaw brings both back.
 8. **Mark it done** when the work is finished.
@@ -46,17 +45,26 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 
 ## The app
 
-The sidebar groups the projects by whether they need you: Ready, Waiting and Unfiled. Ready
-holds the live projects that wait on nothing while Claude works in none of their tabs, then the
-frozen projects whose wait cleared or that wait on nothing. Waiting holds the live projects that
-wait on something or where Claude is working, then the frozen projects that wait. A live
-project's dot is filled and a frozen one's is a ring. Drag a project to reorder it among the live
-or the frozen projects of its section; it keeps its place when it moves to another section.
-Unfiled folds to one line with a count, and clicking it lists the items. With no project
-selected, the app shows the home view: the projects ready for you, with their handoffs, the
-waiting projects with what they wait on, the newest journal entries across projects, and your
-PRs, MRs and work items that no project holds. Clicking a journal entry opens that project's
-journal, and clicking an item opens it in the browser. Add to project… on an unfiled item, or +
+The sidebar groups the projects by whether they need you:
+
+- **Ready** holds the projects you can work on, those with something new first. A project has
+  something new when Claude finished, asked a question or needs your permission, or when what it
+  waited on happened. It is new until you open the project and leave it, or quit the app.
+- **Needs a next step** holds the projects with nothing new, no plan step you can take and no
+  next step you wrote.
+- **Waiting** holds the projects that wait on something and the live ones where Claude is working.
+
+Within these, live projects come before frozen ones. A live project's dot is filled and a frozen
+one's is a ring. Drag a project to reorder it; it keeps its place when it moves to another
+section. A project moves only among those its section sorts alike. Unfiled folds to one line with
+a count, and clicking it lists the items.
+
+With no project selected, the app shows the home view. **Up next** is the first project in Ready,
+with what to do in it, why, and a button that does it. Under it, the other ready projects each
+show what to do, the ones that need a next step have links to write one or mark the project done,
+and the waiting ones show what they wait on and for how long. Unfiled, at the bottom, opens to
+your PRs, MRs and work items that no project holds. Clicking an item opens it in the browser.
+Add to project… on an unfiled item, or +
 beside it in the sidebar, adds it to a project you pick and shows that project.
 
 In a project, + Add on the panel's Items heading, ⌘⇧A, or "Add an item to the project" in the

@@ -9,6 +9,7 @@ use chrono::{DateTime, Local, Utc};
 use ctx_core::config::Config;
 use ctx_core::item::{ItemRef, Tone};
 use ctx_core::live::Status;
+use ctx_core::next::News;
 use ctx_core::ops;
 use ctx_core::order::{self, Group, Section};
 use ctx_core::plan::{Author, Plan, Stamp, Step, StepId, StepStatus};
@@ -46,6 +47,11 @@ actions!(
 /// The width of the labels beside values in the panel, such as Next and Waiting on.
 const LABEL_WIDTH: f32 = 84.0;
 
+/// The widest the home view gets, so its rows stay easy to read across.
+const HOME_WIDTH: f32 = 900.0;
+/// The width of a project's name in the home view's rows.
+const HOME_NAME_WIDTH: f32 = 250.0;
+
 /// How long a message stays on screen.
 const TOAST_FOR: Duration = Duration::from_secs(6);
 
@@ -65,6 +71,7 @@ struct Dragged {
     name: String,
     section: Section,
     group: Group,
+    news: bool,
 }
 
 impl Render for Dragged {
@@ -151,6 +158,8 @@ pub struct Root {
     since_groups_open: BTreeSet<String>,
     /// Whether the sidebar lists the unfiled items, or folds them to one line.
     unfiled_open: bool,
+    /// Whether the home view lists the unfiled items.
+    home_unfiled_open: bool,
     /// Whether the user hid the home view's warning about Claude hooks that need updating.
     hooks_hidden: bool,
     /// Whether the user hid the warning that Claude has an older ctx skill.
@@ -278,6 +287,14 @@ impl Root {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         });
+        // Quitting leaves the selected project, so what you saw in it is not new next time.
+        cx.on_app_quit(|root, _| {
+            if let Some(slug) = &root.selected {
+                ops::quit_from(slug);
+            }
+            async {}
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         // Debug builds can start on a project, or on its journal, to check the views.
@@ -302,6 +319,7 @@ impl Root {
             since_open: false,
             since_groups_open: BTreeSet::new(),
             unfiled_open: false,
+            home_unfiled_open: false,
             hooks_hidden: false,
             skill_hidden: false,
             drop_at: None,
@@ -1345,19 +1363,16 @@ impl Root {
             .as_ref()
             .filter(|d| cx.has_active_drag() && d.target == project.slug)
             .map(|d| d.above);
-        let color = match group {
-            Group::Live => LIVE,
-            Group::Ready => ACCENT,
-            Group::Waiting => WAIT,
-            Group::Done => MUTED,
-        };
         let slug = project.slug.clone();
         let target = project.slug.clone();
+        // Only Ready puts the projects with something new first.
+        let news = section == Section::Ready && self.snapshot.news.contains_key(&project.slug);
         let dragged = Dragged {
             slug: project.slug.clone(),
             name: project.name.clone(),
             section,
             group,
+            news,
         };
         div()
             .id(SharedString::from(format!("project-{}", project.slug)))
@@ -1376,12 +1391,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    // A live project's dot is filled; a frozen one's is a ring.
-                    .child(if group == Group::Live {
-                        dot(color)
-                    } else {
-                        ring(color)
-                    })
+                    .child(project_dot(project))
                     .child(
                         div()
                             .flex_1()
@@ -1426,11 +1436,14 @@ impl Root {
                     }
                     let (from, slug) = {
                         let dragged = event.drag(cx);
-                        ((dragged.section, dragged.group), dragged.slug.clone())
+                        (
+                            (dragged.section, dragged.news, dragged.group),
+                            dragged.slug.clone(),
+                        )
                     };
-                    // A project moves only among the live or the frozen projects of its section;
-                    // both follow its state.
-                    let at = (from == (section, group) && slug != target).then(|| DropAt {
+                    // A project moves only among the projects its section sorts alike: those with
+                    // news or without, and live or frozen.
+                    let at = (from == (section, news, group) && slug != target).then(|| DropAt {
                         target: target.clone(),
                         above: event.event.position.y < event.bounds.center().y,
                     });
@@ -1552,38 +1565,17 @@ impl Root {
         )
     }
 
+    /// What to do now: one project to take up next, then the rest, each on one line.
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
-        let sections = self.snapshot.sections();
-        let ready = self.snapshot.ready();
+        let ready = self.snapshot.section(Section::Ready);
+        let needs_step = self.snapshot.section(Section::NeedsStep);
         let waiting = self.snapshot.section(Section::Waiting);
-        let unfiled = &self.snapshot.unfiled;
         let mut page = div()
-            .id("home")
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_y_scroll()
-            .px(px(40.0))
-            .py(px(32.0))
+            .w_full()
+            .max_w(px(HOME_WIDTH))
             .flex()
             .flex_col()
-            .gap(px(28.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(SIZE_PAGE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(text::greeting(Local::now())),
-                    )
-                    .child(div().text_color(rgb(SECONDARY)).child(text::home_summary(
-                        ready.len(),
-                        waiting.len(),
-                        unfiled.len(),
-                    ))),
-            );
+            .gap(px(28.0));
         if !self.snapshot.hooks_lacking.is_empty() && !self.hooks_hidden {
             page = page.child(self.hooks_warning(cx));
         }
@@ -1592,400 +1584,403 @@ impl Root {
         {
             page = page.child(self.skill_warning(path, cx));
         }
-        if !ready.is_empty() {
-            let mut grid = div().flex().flex_col().gap(px(12.0));
-            for pair in ready.chunks(2) {
-                let mut row = div().flex().gap(px(12.0));
-                for p in pair {
-                    row = row.child(self.ready_card(p, now, cx));
-                }
-                if pair.len() == 1 {
-                    row = row.child(div().flex_1());
-                }
-                grid = grid.child(row);
-            }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(icon_heading(
-                        icons::section(Section::Ready).0,
-                        ACCENT,
-                        "Ready for you",
-                    ))
-                    .child(grid),
-            );
+        page = page.child(match ready.first() {
+            Some(p) => self.up_next(p, now, cx),
+            None => nothing_ready(needs_step.len(), waiting.len()),
+        });
+        let rest = ready.get(1..).unwrap_or_default();
+        if !rest.is_empty() {
+            let rows = rest.iter().map(|p| self.ready_row(p, now, cx)).collect();
+            page = page.child(home_section(Section::Ready, "Also ready", rows));
+        }
+        if !needs_step.is_empty() {
+            let rows = needs_step.iter().map(|p| self.needs_step_row(p, now, cx));
+            let rows = rows.collect();
+            page = page.child(home_section(
+                Section::NeedsStep,
+                Section::NeedsStep.label(),
+                rows,
+            ));
         }
         if !waiting.is_empty() {
-            let mut rows = div()
-                .flex()
-                .flex_col()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .overflow_hidden();
-            for (i, p) in waiting.iter().enumerate() {
-                let slug = p.slug.clone();
-                // A live project waits on its wait, or else on Claude working in it.
-                let wait = p.wait.as_ref().filter(|w| w.is_waiting());
-                rows = rows.child(
-                    div()
-                        .id(SharedString::from(format!("waiting-{}", p.slug)))
-                        .flex()
-                        .items_center()
-                        .gap(px(14.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .bg(rgb(CARD))
-                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(RAISED)))
-                        .on_click(cx.listener(move |root, _, window, cx| {
-                            root.select(Some(slug.clone()), window, cx)
-                        }))
-                        .child(
-                            div()
-                                .w(px(180.0))
-                                .flex_none()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(p.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icon(
-                                    wait.map_or(icons::CLAUDE_SESSION, |w| {
-                                        icons::wait(&w.condition)
-                                    }),
-                                    14.0,
-                                    WAIT,
-                                ))
-                                .child(div().min_w(px(0.0)).truncate().child(wait.map_or_else(
-                                    || "Claude working".to_string(),
-                                    |w| w.condition.describe(),
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(SIZE_SM))
-                                .text_color(rgb(SECONDARY))
-                                .child(
-                                    wait.map(|w| format!("set {}", text::ago(w.set, now)))
-                                        .unwrap_or_default(),
-                                ),
-                        ),
-                );
-            }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child({
-                        let (name, color) = icons::section(Section::Waiting);
-                        icon_heading(name, color, "Waiting")
-                    })
-                    .child(rows),
-            );
+            let rows = waiting.iter().map(|p| self.waiting_row(p, now, cx));
+            let rows = rows.collect();
+            page = page.child(home_section(
+                Section::Waiting,
+                Section::Waiting.label(),
+                rows,
+            ));
         }
-        // The newest journal entries across the projects, which the sidebar does not show.
-        let mut recent: Vec<(&Project, &JournalEntry)> = sections
-            .iter()
-            .flat_map(|(_, ps)| ps.iter().copied())
-            .flat_map(|p| {
-                self.snapshot
-                    .journals
-                    .get(&p.slug)
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e.time.is_some())
-                    .map(move |e| (p, e))
-            })
-            .collect();
-        recent.sort_by(|a, b| b.1.time.cmp(&a.1.time));
-        recent.truncate(6);
-        if !recent.is_empty() {
-            let today = Local::now().date_naive();
-            let mut rows = div()
-                .flex()
-                .flex_col()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .overflow_hidden();
-            for (i, (p, entry)) in recent.into_iter().enumerate() {
-                let slug = p.slug.clone();
-                let (meta, body) = entry_text(entry);
-                // One line per entry, so a long entry keeps to two lines here.
-                let body = body
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                let when = entry
-                    .time
-                    .map(|t| format!("{} {meta}", text::day(t.date(), today)))
-                    .unwrap_or(meta);
-                rows = rows.child(
-                    div()
-                        .id(("recent", i))
-                        .flex()
-                        .gap(px(14.0))
-                        .px(px(16.0))
-                        .py(px(10.0))
-                        .bg(rgb(CARD))
-                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(RAISED)))
-                        .on_click(cx.listener(move |root, _, window, cx| {
-                            root.select(Some(slug.clone()), window, cx);
-                            root.journal_open = true;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(180.0))
-                                .flex_none()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(p.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .child(entry_meta(entry, when).truncate())
-                                .child(
-                                    div()
-                                        .line_clamp(2)
-                                        .text_ellipsis()
-                                        .child(text::one_paragraph(&body)),
-                                ),
-                        ),
-                );
-            }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(icon_heading(icons::RECENT, MUTED, "Recent activity"))
-                    .child(rows),
-            );
+        if !self.snapshot.unfiled.is_empty() {
+            page = page.child(self.home_unfiled(now, cx));
         }
-        if !unfiled.is_empty() {
-            // One bordered list, as Waiting and Recent activity are.
-            let mut rows = div()
-                .flex()
-                .flex_col()
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .overflow_hidden();
-            for (i, item) in unfiled.iter().enumerate() {
-                let state = self.snapshot.state(item);
-                let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
-                let (status, tone) = self.item_status(item);
-                let commented = state.and_then(|s| text::last_comment(s, now));
-                let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
-                let filed = (*item).clone();
-                rows = rows.child(
-                    div()
-                        .id(SharedString::from(format!("home-unfiled-{}", item.key())))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .bg(rgb(CARD))
-                        .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
-                        .when_some(url, |d, url| {
-                            d.cursor_pointer().hover(|s| s.bg(rgb(RAISED))).on_click(
-                                cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)),
-                            )
-                        })
-                        .child(icon(icons::item(item), 16.0, chip(tone).1))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                                .children(commented.map(|c| {
-                                    div()
-                                        .text_size(px(SIZE_SM))
-                                        .text_color(rgb(SECONDARY))
-                                        .child(c)
-                                })),
-                        )
-                        .child(pill(status, chip(tone)))
-                        .child(
-                            button(
-                                SharedString::from(format!("home-file-{}", item.key())),
-                                "Add to project…",
-                            )
-                            .text_size(px(SIZE_SM))
-                            .on_click(cx.listener(
-                                move |root, _, window, cx| {
-                                    cx.stop_propagation();
-                                    root.file_item(filed.clone(), window, cx);
-                                },
-                            )),
-                        ),
-                );
-            }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(icon_heading(icons::UNFILED, MUTED, "Unfiled"))
-                    .child(rows),
-            );
-        }
-        page
-    }
-
-    fn ready_card(
-        &self,
-        p: &Project,
-        now: DateTime<Utc>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // A live project's tagline is the one the sidebar shows; a frozen one's says why it is
-        // ready.
-        let live = p.state == State::Live;
-        let (reason, tone) = if live {
-            (text::status(&self.snapshot, p, now), Tone::Good)
-        } else {
-            (p.cleared().unwrap_or("ready").to_string(), Tone::Busy)
-        };
-        let handoff = p.handoff.as_ref().filter(|_| !live);
-        let (doing, next) = match self.snapshot.plans.get(&p.slug) {
-            Some(plan) => ctx_core::planning::plan_doing_and_next(plan),
-            None => (p.written_doing(), p.written_next()),
-        };
-        let doing = Some(doing).filter(|d| !d.trim().is_empty());
-        let written = doing.is_some() || !next.trim().is_empty();
-        let changes = self
-            .snapshot
-            .since
-            .get(&p.slug)
-            .map(|s| s.changes.len())
-            .unwrap_or(0);
-        let mut since = Vec::new();
-        if changes > 0 {
-            since.push(match changes {
-                1 => "1 change since you left".to_string(),
-                n => format!("{n} changes since you left"),
-            });
-        }
-        if let Some(h) = handoff {
-            since.push(format!("frozen {}", text::ago(h.time, now)));
-        }
-        let slug = p.slug.clone();
-        let thaw = p.slug.clone();
         div()
+            .id("home")
             .flex_1()
             .min_w(px(0.0))
-            .p(px(16.0))
+            .overflow_y_scroll()
+            .px(px(40.0))
+            .py(px(32.0))
+            .child(page)
+    }
+
+    /// The project to take up next: what to do in it, why, and a button that does it.
+    fn up_next(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
+        let news = self.snapshot.news.get(&p.slug);
+        let next = self.snapshot.next_step(p);
+        let plan = self.snapshot.plans.get(&p.slug);
+        let why = news.map(|n| match n.at() {
+            Some(at) => format!("{} {}", n.headline(), text::ago(at, now)),
+            None => n.headline(),
+        });
+        let progress = plan.map(|plan| {
+            let (finished, total) = plan.progress();
+            format!("{finished} of {total} steps finished")
+        });
+        let why: Vec<String> = why.into_iter().chain(progress).collect();
+        let message = match news {
+            Some(News::Finished { message, .. }) => Some(text::one_paragraph(&text::plain(
+                &text::without_links(message),
+            ))),
+            _ => None,
+        };
+        // The action already says the next step unless something new comes before it.
+        let after = match news {
+            Some(News::Cleared { .. }) | None => None,
+            _ => next.as_deref(),
+        };
+        let button_id = |what: &str| SharedString::from(format!("next-{what}-{}", p.slug));
+        let open = |label: &'static str, main: bool, cx: &mut Context<Self>| {
+            let slug = p.slug.clone();
+            let id = button_id("open");
+            if main {
+                primary(id, label)
+            } else {
+                button(id, label)
+            }
+            .on_click(
+                cx.listener(move |root, _, window, cx| root.select(Some(slug.clone()), window, cx)),
+            )
+        };
+        let slug = p.slug.clone();
+        let mut buttons = div().flex().gap(px(8.0));
+        buttons =
+            match news {
+                _ if p.state != State::Live => buttons
+                    .child(primary(button_id("thaw"), "Thaw").on_click(
+                        cx.listener(move |root, _, window, cx| root.thaw(&slug, window, cx)),
+                    ))
+                    .child(open("Look first", false, cx)),
+                Some(News::Question { .. }) => {
+                    buttons.child(primary(button_id("answer"), "Answer").on_click(cx.listener(
+                        move |root, _, window, cx| {
+                            root.select(Some(slug.clone()), window, cx);
+                            root.open_plan(window, cx);
+                        },
+                    )))
+                }
+                Some(News::Cleared { .. }) | None if next.is_some() => {
+                    let planned = plan.is_some();
+                    let label = if planned {
+                        "Continue in Claude"
+                    } else {
+                        "Ask Claude to do this…"
+                    };
+                    buttons
+                        .child(primary(button_id("claude"), label).on_click(cx.listener(
+                            move |root, _, window, cx| {
+                                root.select(Some(slug.clone()), window, cx);
+                                if planned {
+                                    root.continue_plan(&slug, window, cx);
+                                } else {
+                                    root.ask_claude(&slug, window, cx);
+                                }
+                            },
+                        )))
+                        .child(open("Open", false, cx))
+                }
+                _ => buttons.child(open("Open", true, cx)),
+            };
+        let card = div()
+            .p(px(20.0))
             .rounded(px(10.0))
             .bg(rgb(CARD))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(CONTROL_BORDER))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            // The name gets the card's full width, and the reason sits under it, so a long reason
-            // never cuts the name short.
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(SIZE_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(p.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .truncate()
-                            .child(pill(reason, chip(tone))),
-                    ),
-            )
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .children(doing.map(|d| field("Doing", &d)))
-                    .when(!next.trim().is_empty(), |d| d.child(field("Next", &next)))
-                    // Says so rather than leaving a gap where the handoff would be.
-                    .when(!written, |d| {
-                        d.child(
-                            div()
-                                .text_color(rgb(SECONDARY))
-                                .child("No handoff written."),
-                        )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(project_dot(p))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(SECONDARY))
+                                    .child(p.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(SIZE_PAGE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_clamp(3)
+                            .text_ellipsis()
+                            .child(text::action(news, next.as_deref())),
+                    )
+                    .when(!why.is_empty(), |d| {
+                        let color = if news.is_some() { LIVE } else { SECONDARY };
+                        d.child(div().text_color(rgb(color)).child(why.join(" · ")))
                     }),
             )
-            .when(!since.is_empty(), |d| {
-                d.child(
-                    div()
-                        .text_size(px(SIZE_SM))
-                        .text_color(rgb(SECONDARY))
-                        .child(since.join(" · ")),
-                )
-            })
-            // Cards in a row share a height, and the buttons line up along the bottom.
-            .child(div().flex_1())
+            .children(message.map(|m| {
+                div()
+                    .pl(px(12.0))
+                    .border_l_2()
+                    .border_color(rgb(CLAUDE))
+                    .text_color(rgb(SECONDARY))
+                    .line_clamp(3)
+                    .text_ellipsis()
+                    .child(m)
+            }))
+            .children(after.map(|next| field("Next", next)))
+            .child(buttons);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(heading("Up next"))
+            .child(card)
+    }
+
+    /// A project's row on the home view, which opens the project: its name, then what `middle`
+    /// and `end` say of it.
+    fn home_row(
+        &self,
+        p: &Project,
+        middle: impl IntoElement,
+        end: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let slug = p.slug.clone();
+        div()
+            .id(SharedString::from(format!("home-{}", p.slug)))
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .px(px(16.0))
+            .py(px(9.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RAISED)))
+            .on_click(
+                cx.listener(move |root, _, window, cx| root.select(Some(slug.clone()), window, cx)),
+            )
             .child(
                 div()
+                    .w(px(HOME_NAME_WIDTH))
+                    .flex_none()
                     .flex()
+                    .items_center()
                     .gap(px(8.0))
-                    .when(live, |d| {
-                        let slug = slug.clone();
-                        d.child(
-                            primary(SharedString::from(format!("open-{}", p.slug)), "Open")
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.select(Some(slug.clone()), window, cx)
-                                })),
-                        )
-                    })
-                    .when(!live, |d| {
-                        d.child(
-                            primary(SharedString::from(format!("thaw-{}", p.slug)), "Thaw")
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.thaw(&thaw, window, cx)
-                                })),
-                        )
-                        .child(
-                            button(SharedString::from(format!("look-{}", p.slug)), "Look first")
-                                .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.select(Some(slug.clone()), window, cx)
-                                })),
-                        )
-                    }),
+                    .child(project_dot(p))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(p.name.clone()),
+                    ),
             )
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(middle))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(SIZE_SM))
+                    .text_color(rgb(MUTED))
+                    .child(end),
+            )
+    }
+
+    fn ready_row(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let news = self.snapshot.news.get(&p.slug);
+        let next = self.snapshot.next_step(p);
+        let action = div().truncate().child(text::action(news, next.as_deref()));
+        // A row with news says when, and any other says how far its plan is.
+        let end = match (news, self.snapshot.plans.get(&p.slug)) {
+            (Some(n), _) => {
+                let when = n.at().map(|at| format!(" {}", text::ago(at, now)));
+                div()
+                    .max_w(px(220.0))
+                    .truncate()
+                    .text_color(rgb(LIVE))
+                    .child(n.headline() + &when.unwrap_or_default())
+            }
+            (None, Some(plan)) => {
+                let (finished, total) = plan.progress();
+                div().child(format!("{finished}/{total}"))
+            }
+            (None, None) => div(),
+        };
+        self.home_row(p, action, end, cx)
+    }
+
+    fn needs_step_row(
+        &self,
+        p: &Project,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let status = div()
+            .truncate()
+            .text_color(rgb(SECONDARY))
+            .child(text::status(&self.snapshot, p, now));
+        let (write, done) = (p.slug.clone(), p.slug.clone());
+        let links = div()
+            .flex()
+            .gap(px(14.0))
+            .child(
+                link(
+                    SharedString::from(format!("home-step-{}", p.slug)),
+                    "Write a next step…",
+                )
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    cx.stop_propagation();
+                    root.edit_handoff(&write, window, cx);
+                })),
+            )
+            .child(
+                link(
+                    SharedString::from(format!("home-done-{}", p.slug)),
+                    "Mark done…",
+                )
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    cx.stop_propagation();
+                    root.done(&done, window, cx);
+                })),
+            );
+        self.home_row(p, status, links, cx)
+    }
+
+    fn waiting_row(
+        &self,
+        p: &Project,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        // A live project waits on its wait, or else on Claude working in it.
+        let wait = p.wait.as_ref().filter(|w| w.is_waiting());
+        let on = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_color(rgb(SECONDARY))
+            .child(icon(
+                wait.map_or(icons::CLAUDE_SESSION, |w| icons::wait(&w.condition)),
+                14.0,
+                WAIT,
+            ))
+            .child(div().min_w(px(0.0)).truncate().child(
+                wait.map_or_else(|| "Claude working".to_string(), |w| w.condition.describe()),
+            ));
+        let lasted = wait.map(|w| text::lasted(w.set, now)).unwrap_or_default();
+        self.home_row(p, on, lasted, cx)
+    }
+
+    /// Your items that no project holds, folded to one line until you open it.
+    fn home_unfiled(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
+        let unfiled = &self.snapshot.unfiled;
+        let open = self.home_unfiled_open;
+        let section = div().flex().flex_col().gap(px(10.0)).child(
+            div()
+                .id("home-unfiled-toggle")
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.home_unfiled_open = !root.home_unfiled_open;
+                    cx.notify();
+                }))
+                .child(disclosure(open))
+                .child(icon_heading(icons::UNFILED, MUTED, "Unfiled"))
+                .child(count_badge(unfiled.len())),
+        );
+        if !open {
+            return section;
+        }
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .overflow_hidden();
+        for (i, item) in unfiled.iter().enumerate() {
+            let state = self.snapshot.state(item);
+            let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
+            let (status, tone) = self.item_status(item);
+            let commented = state.and_then(|s| text::last_comment(s, now));
+            let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
+            let filed = (*item).clone();
+            rows = rows.child(
+                div()
+                    .id(SharedString::from(format!("home-unfiled-{}", item.key())))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .bg(rgb(CARD))
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                    .when_some(url, |d, url| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(RAISED)))
+                            .on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
+                    })
+                    .child(icon(icons::item(item), 16.0, chip(tone).1))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                            .children(commented.map(|c| {
+                                div()
+                                    .text_size(px(SIZE_SM))
+                                    .text_color(rgb(SECONDARY))
+                                    .child(c)
+                            })),
+                    )
+                    .child(pill(status, chip(tone)))
+                    .child(
+                        button(
+                            SharedString::from(format!("home-file-{}", item.key())),
+                            "Add to project…",
+                        )
+                        .text_size(px(SIZE_SM))
+                        .on_click(cx.listener(
+                            move |root, _, window, cx| {
+                                cx.stop_propagation();
+                                root.file_item(filed.clone(), window, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        section.child(rows)
     }
 
     /// Sets the panel's width so its right edge sits at `x`.
@@ -3206,6 +3201,66 @@ fn warning(title: &'static str, text: String, hide: impl IntoElement) -> Div {
                 .child(div().text_color(rgb(SECONDARY)).child(text)),
         )
         .child(hide)
+}
+
+/// A project's dot: filled while it is live, and a ring while it is frozen.
+fn project_dot(project: &Project) -> Div {
+    match Group::of(project) {
+        Group::Live => dot(LIVE),
+        Group::Ready => ring(ACCENT),
+        Group::Waiting => ring(WAIT),
+        Group::Done => ring(MUTED),
+    }
+}
+
+/// What the home view says when no project is ready.
+fn nothing_ready(needs_step: usize, waiting: usize) -> Div {
+    let hint = match (needs_step, waiting) {
+        (0, 0) => "Press ⌘N to make a project.",
+        (0, _) => "Every project waits on something.",
+        _ => "Give a project below its next step.",
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .text_size(px(SIZE_PAGE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Nothing is ready"),
+        )
+        .child(div().text_color(rgb(SECONDARY)).child(hint))
+}
+
+/// A section of the home view: its heading, then its rows in one bordered list.
+fn home_section(section: Section, label: &'static str, rows: Vec<Stateful<Div>>) -> Div {
+    let (name, color) = icons::section(section);
+    let count = rows.len();
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(CARD))
+        .overflow_hidden();
+    for (i, row) in rows.into_iter().enumerate() {
+        list = list.child(row.when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER))));
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(icon_heading(name, color, label))
+                .child(count_badge(count)),
+        )
+        .child(list)
 }
 
 fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {

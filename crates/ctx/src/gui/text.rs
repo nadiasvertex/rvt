@@ -3,6 +3,7 @@
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use ctx_core::changes::Change;
 use ctx_core::item::{ItemRef, ItemState};
+use ctx_core::next::News;
 use ctx_core::order::Group;
 use ctx_core::store::Project;
 
@@ -113,20 +114,36 @@ pub fn change(c: &Change) -> String {
     format!("{} {}", c.label, c.text)
 }
 
+/// What to do in a project, from what is new in it and its next step.
+pub fn action(news: Option<&News>, next: Option<&str>) -> String {
+    match news {
+        Some(News::Permission) => "Answer Claude's request for permission".into(),
+        Some(News::Question { text, .. }) => format!("Answer Claude: {}", one_paragraph(text)),
+        Some(News::Finished { .. }) => "See what Claude did".into(),
+        Some(News::Cleared { .. }) | None => match next {
+            Some(next) => one_paragraph(&plain(next)),
+            None => "Choose the next step".into(),
+        },
+    }
+}
+
+/// How long something has lasted, such as `4m`, `3h` or `2d`.
+pub fn lasted(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let said = ago(since, now);
+    said.strip_suffix(" ago").unwrap_or("now").to_string()
+}
+
 /// The line under a project's name in the sidebar.
 pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> String {
-    let live = Group::of(project) == Group::Live;
-    if let Some(cleared) = project.wait.as_ref().and_then(|w| w.cleared.as_ref())
-        && !live
-    {
-        return cleared.reason.clone();
-    }
     if let Some(wait) = project.wait.as_ref().filter(|w| w.is_waiting()) {
         return snapshot
             .plans
             .get(&project.slug)
             .and_then(|plan| ctx_core::planning::waiting_line(plan, &wait.condition))
             .unwrap_or_else(|| format!("waiting on {}", wait.condition.describe()));
+    }
+    if let Some(news) = snapshot.news.get(&project.slug) {
+        return news.headline();
     }
     let first_change = snapshot
         .since
@@ -208,6 +225,29 @@ pub fn plain(markdown: &str) -> String {
         .join("\n")
 }
 
+/// Text with each Markdown link, such as `[PR 12](https://…)`, reduced to its words.
+pub fn without_links(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut rest = markdown;
+    while let Some((start, middle, end)) = link_at(rest) {
+        out.push_str(&rest[..start]);
+        out.push_str(&rest[start + 1..middle]);
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// Where the first Markdown link starts, where its words end, and where it ends. A link cut
+/// short ends with the text.
+fn link_at(text: &str) -> Option<(usize, usize, usize)> {
+    let middle = text.find("](")?;
+    let start = text[..middle].rfind('[')?;
+    let end = text[middle..]
+        .find(')')
+        .map_or(text.len(), |i| middle + i + 1);
+    Some((start, middle, end))
+}
+
 /// `Today`, `Yesterday`, or a date such as `Mon 23 Nov`.
 pub fn day(date: NaiveDate, today: NaiveDate) -> String {
     match (today - date).num_days() {
@@ -217,58 +257,12 @@ pub fn day(date: NaiveDate, today: NaiveDate) -> String {
     }
 }
 
-pub fn greeting(now: DateTime<Local>) -> &'static str {
-    match now.format("%H").to_string().parse::<u32>().unwrap_or(12) {
-        0..12 => "Good morning",
-        12..18 => "Good afternoon",
-        _ => "Good evening",
-    }
-}
-
 fn count(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
     }
-}
-
-/// The line under the home view's greeting, such as `2 projects are ready for you, 2 are
-/// waiting, and 1 item has no project.`
-pub fn home_summary(ready: usize, waiting: usize, unfiled: usize) -> String {
-    let mut parts = Vec::new();
-    if ready > 0 {
-        let verb = if ready == 1 { "is" } else { "are" };
-        parts.push(format!(
-            "{} {verb} ready for you",
-            count(ready, "project", "projects")
-        ));
-    }
-    if waiting > 0 {
-        let verb = if waiting == 1 { "is" } else { "are" };
-        if parts.is_empty() {
-            parts.push(format!(
-                "{} {verb} waiting",
-                count(waiting, "project", "projects")
-            ));
-        } else {
-            parts.push(format!("{waiting} {verb} waiting"));
-        }
-    }
-    if unfiled > 0 {
-        let verb = if unfiled == 1 { "has" } else { "have" };
-        parts.push(format!(
-            "{} {verb} no project",
-            count(unfiled, "item", "items")
-        ));
-    }
-    let sentence = match parts.as_slice() {
-        [] => return "Nothing is waiting for you.".into(),
-        [one] => one.clone(),
-        [a, b] => format!("{a} and {b}"),
-        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
-    };
-    format!("{sentence}.")
 }
 
 #[cfg(test)]
@@ -391,16 +385,37 @@ mod tests {
     }
 
     #[test]
-    fn the_home_summary_lists_what_there_is() {
+    fn the_action_is_what_is_new_or_else_the_next_step() {
+        let at = Utc::now();
+        let finished = News::Finished {
+            message: "Built it.".into(),
+            at,
+        };
+        let cleared = News::Cleared {
+            reason: "PR 12 merged".into(),
+            at,
+        };
         assert_eq!(
-            home_summary(2, 2, 1),
-            "2 projects are ready for you, 2 are waiting, and 1 item has no project."
+            action(Some(&finished), Some("Ship it")),
+            "See what Claude did"
         );
-        assert_eq!(home_summary(1, 0, 0), "1 project is ready for you.");
-        assert_eq!(
-            home_summary(0, 1, 3),
-            "1 project is waiting and 3 items have no project."
-        );
-        assert_eq!(home_summary(0, 0, 0), "Nothing is waiting for you.");
+        assert_eq!(action(Some(&cleared), Some("**Ship** it")), "Ship it");
+        assert_eq!(action(Some(&cleared), None), "Choose the next step");
+        assert_eq!(action(None, Some("Ship it")), "Ship it");
+    }
+
+    #[test]
+    fn a_wait_says_how_long_it_has_lasted() {
+        let now = Utc::now();
+        assert_eq!(lasted(now - chrono::Duration::days(3), now), "3d");
+        assert_eq!(lasted(now, now), "now");
+    }
+
+    #[test]
+    fn links_are_reduced_to_their_words() {
+        let linked = "See [PR 12](https://a/12) and [é](b) [x]";
+        assert_eq!(without_links(linked), "See PR 12 and é [x]");
+        assert_eq!(without_links("Opened [PR 12](https://a"), "Opened PR 12");
+        assert_eq!(without_links("odd ](text"), "odd ](text");
     }
 }

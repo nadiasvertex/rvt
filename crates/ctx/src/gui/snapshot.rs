@@ -13,8 +13,9 @@ use ctx_core::config::Config;
 use ctx_core::inbox;
 use ctx_core::item::{ItemRef, ItemState};
 use ctx_core::live::{self, LiveSession, Status};
+use ctx_core::next::{self, News};
 use ctx_core::ops::{self, Since};
-use ctx_core::order::{self, Section};
+use ctx_core::order::{self, Section, Standing};
 use ctx_core::plan::Plan;
 use ctx_core::planning;
 use ctx_core::store::{self, ClaudeSession, Note, Project, State};
@@ -49,6 +50,8 @@ pub struct Snapshot {
     pub resumable: HashSet<String>,
     /// Each project's active plan.
     pub plans: HashMap<String, Plan>,
+    /// What happened in each project since you last saw it.
+    pub news: HashMap<String, News>,
     /// Claude settings files that run older ctx hooks and lack the newer ones.
     pub hooks_lacking: Vec<PathBuf>,
     /// Claude's installed ctx skill, when it is not the one this ctx has.
@@ -77,6 +80,7 @@ impl Snapshot {
         let mut journals = HashMap::new();
         let mut claude = HashMap::new();
         let mut all_notes = HashMap::new();
+        let mut news = HashMap::new();
         let mut session_titles = HashMap::new();
         for p in projects.iter().filter(|p| p.state != State::Done) {
             for session in p.claude_sessions.iter().filter(|s| s.name.is_none()) {
@@ -91,7 +95,9 @@ impl Snapshot {
                 plans.insert(p.slug.clone(), plan);
             }
             let notes = store::notes(&p.slug);
-            since.insert(p.slug.clone(), ops::since(p, &cache.items, &notes));
+            let changed = ops::since(p, &cache.items, &notes);
+            let seen = changed.time;
+            since.insert(p.slug.clone(), changed);
             all_notes.insert(p.slug.clone(), notes);
             journals.insert(p.slug.clone(), journal(&store::journal(&p.slug)));
             let live: Vec<_> = p
@@ -99,6 +105,16 @@ impl Snapshot {
                 .iter()
                 .filter_map(|s| running.get(&s.id).map(|l| (s.clone(), l.clone())))
                 .collect();
+            let events = store::events(&p.slug);
+            // ctx cannot read that a session asks for permission from its status alone, which
+            // it knows only as one that is neither busy nor idle.
+            let asking = live
+                .iter()
+                .any(|(s, l)| l.status == Status::Other && next::asks_permission(&events, &s.id));
+            let plan = plans.get(&p.slug);
+            if let Some(found) = next::news(p, plan, &events, asking, seen) {
+                news.insert(p.slug.clone(), found);
+            }
             claude.insert(p.slug.clone(), live);
         }
         Snapshot {
@@ -113,6 +129,7 @@ impl Snapshot {
             session_titles,
             resumable,
             plans,
+            news,
             hooks_lacking: watch::hooks_lacking(&config_dirs),
             old_skill: cfg
                 .map(|c| c.claude.skill_path())
@@ -125,7 +142,11 @@ impl Snapshot {
     }
 
     pub fn sections(&self) -> Vec<(Section, Vec<&Project>)> {
-        order::sections(&self.projects, &self.order, |p| self.claude_busy(&p.slug))
+        order::sections(&self.projects, &self.order, |p| Standing {
+            busy: self.claude_busy(&p.slug),
+            news: self.news.contains_key(&p.slug),
+            next: self.next_step(p).is_some(),
+        })
     }
 
     /// The projects in `section`, in sidebar order.
@@ -141,17 +162,22 @@ impl Snapshot {
         self.cache.items.get(&item.key())
     }
 
-    /// Whether Claude works now in one of the project's sessions.
+    /// Whether Claude works now in one of the project's sessions. A session that waits for your
+    /// permission does not count.
     pub fn claude_busy(&self, slug: &str) -> bool {
-        self.claude
-            .get(slug)
-            .is_some_and(|c| c.iter().any(|(_, l)| l.status != Status::Idle))
+        let asking = self.news.get(slug) == Some(&News::Permission);
+        self.claude.get(slug).is_some_and(|c| {
+            c.iter().any(|(_, l)| match l.status {
+                Status::Busy => true,
+                Status::Idle => false,
+                Status::Other => !asking,
+            })
+        })
     }
 
-    /// The projects ready for you: the live ones that wait on nothing while Claude works in none
-    /// of their sessions, then the frozen ones whose wait cleared or that wait on nothing.
-    pub fn ready(&self) -> Vec<&Project> {
-        self.section(Section::Ready)
+    /// The project's next step, if it has one you can take.
+    pub fn next_step(&self, project: &Project) -> Option<String> {
+        next::next_step(project, self.plans.get(&project.slug))
     }
 }
 
@@ -248,10 +274,9 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use ctx_core::store::Entry;
-    use ctx_core::wait::{Condition, Wait};
     use std::path::PathBuf;
 
-    fn project(slug: &str, state: State, wait: Option<Wait>) -> Project {
+    fn project(slug: &str, state: State, wait: Option<ctx_core::wait::Wait>) -> Project {
         Project {
             name: slug.into(),
             slug: slug.into(),
@@ -314,39 +339,38 @@ mod tests {
     }
 
     #[test]
-    fn ready_lists_live_projects_free_to_work_on_before_frozen_ones() {
-        let waits = || Some(Wait::new(Condition::Manual { text: "Bob".into() }));
-        let mut cleared = Wait::new(Condition::Manual { text: "Bob".into() });
-        cleared.cleared = Some(ctx_core::wait::Cleared {
-            at: Utc::now(),
-            reason: "Bob answered".into(),
-        });
+    fn a_session_asking_for_permission_is_ready_and_a_busy_one_waits() {
+        let with_next = |slug| Project {
+            next: "call Bob".into(),
+            ..project(slug, State::Live, None)
+        };
         let snapshot = Snapshot {
             projects: vec![
-                project("frozen-ready", State::Frozen, Some(cleared)),
-                project("live-free", State::Live, None),
-                project("live-waiting", State::Live, waits()),
-                project("live-claude-busy", State::Live, None),
-                project("live-claude-idle", State::Live, None),
-                project("frozen-waiting", State::Frozen, waits()),
-                project("done", State::Done, None),
+                with_next("busy"),
+                with_next("unknown"),
+                with_next("free"),
+                with_next("asking"),
+                project("no-step", State::Live, None),
             ],
-            order: [
-                "frozen-ready",
-                "live-free",
-                "live-claude-busy",
-                "live-claude-idle",
-            ]
-            .map(String::from)
-            .to_vec(),
+            order: ["busy", "unknown", "free", "asking", "no-step"]
+                .map(String::from)
+                .to_vec(),
             claude: HashMap::from([
-                ("live-claude-busy".to_string(), vec![session(Status::Busy)]),
-                ("live-claude-idle".to_string(), vec![session(Status::Idle)]),
+                ("busy".to_string(), vec![session(Status::Busy)]),
+                ("unknown".to_string(), vec![session(Status::Other)]),
+                ("free".to_string(), vec![session(Status::Idle)]),
+                ("asking".to_string(), vec![session(Status::Other)]),
             ]),
+            news: HashMap::from([("asking".to_string(), News::Permission)]),
             ..Snapshot::default()
         };
-        let slugs: Vec<&str> = snapshot.ready().iter().map(|p| p.slug.as_str()).collect();
-        assert_eq!(slugs, ["live-free", "live-claude-idle", "frozen-ready"]);
+        let slugs = |section| -> Vec<&str> {
+            let members = snapshot.section(section);
+            members.iter().map(|p| p.slug.as_str()).collect()
+        };
+        assert_eq!(slugs(Section::Ready), ["asking", "free"]);
+        assert_eq!(slugs(Section::NeedsStep), ["no-step"]);
+        assert_eq!(slugs(Section::Waiting), ["busy", "unknown"]);
     }
 
     #[test]

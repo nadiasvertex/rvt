@@ -85,13 +85,22 @@ pub fn leave(terminals: &dyn Terminals, slug: &str) {
     let Ok(project) = store::load(slug) else {
         return;
     };
-    let cache = cache::load();
-    let _ = store::save_mark(
-        slug,
-        MarkKind::Visit,
-        &store::mark_now(&project, &cache.items),
-    );
+    mark_visit(&project);
     save_layout(terminals, &project);
+}
+
+/// Records that you have seen the project as it is now.
+fn mark_visit(project: &Project) {
+    let cache = cache::load();
+    let mark = store::mark_now(project, &cache.items);
+    let _ = store::save_mark(&project.slug, MarkKind::Visit, &mark);
+}
+
+/// Records the visit mark of the project you are looking at when the app quits.
+pub fn quit_from(slug: &str) {
+    if let Ok(project) = store::load(slug) {
+        mark_visit(&project);
+    }
 }
 
 /// Leaves `from`, makes sure the target workspace is open, and moves the user there.

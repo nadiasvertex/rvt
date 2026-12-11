@@ -110,50 +110,69 @@ impl Group {
     }
 }
 
-/// A sidebar section: what is ready for you, then what waits on something else.
+/// A sidebar section: what you can work on, then what needs you to say what comes next, then
+/// what waits on something else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Ready,
+    NeedsStep,
     Waiting,
+}
+
+/// What places a project in a section beside its state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// Claude works now in one of the project's sessions.
+    pub busy: bool,
+    /// Something happened since you last saw the project.
+    pub news: bool,
+    /// The project has a next step you can take.
+    pub next: bool,
 }
 
 impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Ready => "Ready",
+            Section::NeedsStep => "Needs a next step",
             Section::Waiting => "Waiting",
         }
     }
 
-    /// The section a project shows in, or `None` for a done one. `busy` says whether Claude
-    /// works now in one of the project's sessions, which makes a live project wait on Claude.
-    pub fn of(project: &Project, busy: bool) -> Option<Section> {
+    /// The section a project shows in, or `None` for a done one. A live project where Claude is
+    /// busy waits on Claude.
+    pub fn of(project: &Project, standing: Standing) -> Option<Section> {
         match Group::of(project) {
-            Group::Live if project.waiting() || busy => Some(Section::Waiting),
-            Group::Live | Group::Ready => Some(Section::Ready),
-            Group::Waiting => Some(Section::Waiting),
             Group::Done => None,
+            Group::Waiting => Some(Section::Waiting),
+            Group::Live if project.waiting() || standing.busy => Some(Section::Waiting),
+            _ if standing.news || standing.next => Some(Section::Ready),
+            _ => Some(Section::NeedsStep),
         }
     }
 }
 
-/// The Ready and Waiting sections. Each lists its live projects, then its frozen ones, both in
-/// sidebar order. Sections with no projects are left out, and so are done projects.
+/// The sections. Ready lists the projects with something new first, so the top of it is what to
+/// do next. Then each section lists its live projects before its frozen ones, all in sidebar
+/// order. Sections with no projects are left out, and so are done projects.
 pub fn sections<'a>(
     projects: &'a [Project],
     order: &[String],
-    busy: impl Fn(&Project) -> bool,
+    standing: impl Fn(&Project) -> Standing,
 ) -> Vec<(Section, Vec<&'a Project>)> {
     let arranged = arrange(projects, order);
-    [Section::Ready, Section::Waiting]
+    [Section::Ready, Section::NeedsStep, Section::Waiting]
         .into_iter()
         .map(|section| {
             let mut members: Vec<&Project> = arranged
                 .iter()
                 .copied()
-                .filter(|p| Section::of(p, busy(p)) == Some(section))
+                .filter(|p| Section::of(p, standing(p)) == Some(section))
                 .collect();
-            members.sort_by_key(|p| p.state != State::Live);
+            members.sort_by_key(|p| {
+                let news = section == Section::Ready && standing(p).news;
+                (!news, p.state != State::Live)
+            });
             (section, members)
         })
         .filter(|(_, ps)| !ps.is_empty())
@@ -206,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn sections_put_what_is_ready_first_and_live_before_frozen() {
+    fn sections_put_news_first_then_live_before_frozen() {
         let _home = TempHome::new("order-sections");
         let waits = || Some(Wait::new(Condition::Manual { text: "x".into() }));
         let mut ps = vec![
@@ -227,15 +246,25 @@ mod tests {
             "live-busy",
             "done",
         ]);
-        let busy = |p: &Project| p.slug == "live-busy";
-        let names: Vec<(Section, Vec<String>)> = sections(&ps, &order, busy)
+        ps.push(project("live-idle", State::Live, 7));
+        ps.push(project("frozen-news", State::Frozen, 8));
+        let standing = |p: &Project| Standing {
+            busy: p.slug == "live-busy",
+            news: p.slug == "frozen-news",
+            next: p.slug.ends_with("-ready"),
+        };
+        let names: Vec<(Section, Vec<String>)> = sections(&ps, &order, standing)
             .iter()
             .map(|(s, ps)| (*s, slugs(ps)))
             .collect();
         assert_eq!(
             names,
             [
-                (Section::Ready, owned(&["live-ready", "frozen-ready"])),
+                (
+                    Section::Ready,
+                    owned(&["frozen-news", "live-ready", "frozen-ready"])
+                ),
+                (Section::NeedsStep, owned(&["live-idle"])),
                 (
                     Section::Waiting,
                     owned(&["live-waiting", "live-busy", "frozen-waiting"])
@@ -254,7 +283,10 @@ mod tests {
         ];
         ps[1].wait = Some(Wait::new(Condition::Manual { text: "x".into() }));
         let order = owned(&["c", "b", "a"]);
-        let none = |_: &Project| false;
+        let none = |_: &Project| Standing {
+            next: true,
+            ..Standing::default()
+        };
         let grouped = sections(&ps, &order, none);
         assert_eq!(slugs(&grouped[0].1), ["c", "a"]);
         assert_eq!(slugs(&grouped[1].1), ["b"]);

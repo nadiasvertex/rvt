@@ -72,8 +72,6 @@ pub const NOTE: IconName = IconName::StickyNote;
 pub const FILE: IconName = IconName::FileText;
 pub const REVIEW: IconName = IconName::GitPullRequest;
 pub const PLAN: IconName = IconName::ListChecks;
-/// The home view's Recent activity section.
-pub const RECENT: IconName = IconName::Clock;
 /// The Unfiled sections of the sidebar and the home view.
 pub const UNFILED: IconName = IconName::Inbox;
 
@@ -129,6 +127,7 @@ pub fn group(group: Group) -> (IconName, u32) {
 pub fn section(section: Section) -> (IconName, u32) {
     match section {
         Section::Ready => group(Group::Ready),
+        Section::NeedsStep => (IconName::Circle, MUTED),
         Section::Waiting => group(Group::Waiting),
     }
 }
@@ -185,8 +184,7 @@ fn added_item(described: &str) -> IconName {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppAssets, CLAUDE_SESSION, NOTE, RECENT, REVIEW, TERMINAL, UNFILED, entry, group, item,
-        wait,
+        AppAssets, CLAUDE_SESSION, NOTE, REVIEW, TERMINAL, UNFILED, entry, group, item, wait,
     };
     use chrono::Utc;
     use ctx_core::item::ItemRef;
@@ -324,7 +322,7 @@ mod tests {
         let mut drawn: Vec<IconName> = conditions.iter().map(wait).collect();
         drawn.extend(headings.iter().map(|h| entry(h).0));
         drawn.extend([Group::Live, Group::Ready, Group::Waiting, Group::Done].map(|g| group(g).0));
-        drawn.extend([TERMINAL, CLAUDE_SESSION, NOTE, REVIEW, RECENT, UNFILED]);
+        drawn.extend([TERMINAL, CLAUDE_SESSION, NOTE, REVIEW, UNFILED]);
         for name in drawn {
             let path = name.path();
             assert!(
