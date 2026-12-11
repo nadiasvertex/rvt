@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::model::{Details, Diagnosis, Discussion, Feed, Item, Review, Severity, Source, Status};
+use crate::model::{
+    Details, Diagnosis, Discussion, DiscussionNote, Feed, Item, Review, Severity, Source, Status,
+};
 
 /// The feeds a board shows before its config is read: one of each forge configured once.
 pub fn default_feeds() -> Vec<Feed> {
@@ -162,6 +164,8 @@ pub struct App {
     pub approval: Option<(String, Approval)>,
     /// The head commit of each item approved here that its forge does not list as approved yet.
     my_approvals: HashMap<String, Option<String>>,
+    /// How many notes you had on each item when you posted findings to it, until someone answers.
+    my_posts: HashMap<String, usize>,
     pub finding_cursor: usize,
     pub max_parallel: usize,
     /// The feeds the config names, in board order. Refreshes and the header cover only these.
@@ -220,6 +224,7 @@ impl App {
             confirm_approve: None,
             approval: None,
             my_approvals: HashMap::new(),
+            my_posts: HashMap::new(),
             finding_cursor: 0,
             max_parallel: 2,
             feeds: default_feeds(),
@@ -276,6 +281,58 @@ impl App {
         });
     }
 
+    /// Ends the wait on an item you posted findings to once its threads hold the new notes and
+    /// someone answered them. Threads fetched before the post lack the notes, so they settle
+    /// nothing.
+    fn settle_post(&mut self, key: &str) {
+        let Some(&notes_before) = self.my_posts.get(key) else {
+            return;
+        };
+        let answered = self
+            .items
+            .iter()
+            .find(|i| i.key() == key)
+            .is_some_and(|item| {
+                self.my_note_count(item) > notes_before
+                    && (self.threads_cleared(item) || self.answered_since_my_last_note(item))
+            });
+        if answered {
+            self.my_posts.remove(key);
+        }
+    }
+
+    fn notes(&self, item: &Item) -> impl Iterator<Item = &DiscussionNote> {
+        self.discussions
+            .get(&item.key())
+            .into_iter()
+            .flatten()
+            .flat_map(|d| &d.notes)
+    }
+
+    fn my_note_count(&self, item: &Item) -> usize {
+        self.me.get(&item.feed()).map_or(0, |me| {
+            self.notes(item)
+                .filter(|n| n.login.eq_ignore_ascii_case(me))
+                .count()
+        })
+    }
+
+    fn answered_since_my_last_note(&self, item: &Item) -> bool {
+        self.me.get(&item.feed()).is_some_and(|me| {
+            let (mine, others): (Vec<_>, Vec<_>) = self
+                .notes(item)
+                .partition(|n| n.login.eq_ignore_ascii_case(me));
+            let latest = |notes: Vec<&DiscussionNote>| notes.iter().map(|n| n.date).max();
+            latest(others) > latest(mine)
+        })
+    }
+
+    /// Approved or commented on here, with nothing from anyone else to act on since.
+    fn handled_here(&self, item: &Item) -> bool {
+        let key = item.key();
+        self.my_approvals.contains_key(&key) || self.my_posts.contains_key(&key)
+    }
+
     /// Items whose threads are worth watching: ones you wrote or review, ones open for review,
     /// whose threads say whether you already commented, and ones you posted findings to.
     fn watches(&self, item: &Item) -> bool {
@@ -324,7 +381,8 @@ impl App {
     ) -> Vec<Command> {
         self.discussions_loading.remove(&key);
         if let Ok(discussions) = result {
-            self.discussions.insert(key, discussions);
+            self.discussions.insert(key.clone(), discussions);
+            self.settle_post(&key);
             self.rebuild();
         }
         self.dispatch_discussions()
@@ -350,9 +408,11 @@ impl App {
     /// Whether `item` moves to the top of the board to wait for your approval, once its threads
     /// have loaded.
     fn awaits_my_approval(&self, item: &Item) -> bool {
-        if self.my_approvals.contains_key(&item.key()) {
-            return false;
-        }
+        !self.handled_here(item) && self.threads_cleared(item)
+    }
+
+    /// Whether the threads on `item` leave it ready for your approval.
+    fn threads_cleared(&self, item: &Item) -> bool {
         match (self.me.get(&item.feed()), self.discussions.get(&item.key())) {
             (Some(me), Some(discussions)) => item.awaits_my_approval(me, discussions),
             _ => false,
@@ -527,6 +587,7 @@ impl App {
         }
     }
 
+    /// Posts, and takes the item out of the review queue without waiting for the forge.
     fn start_post(&mut self, key: String) -> Vec<Command> {
         let item = self.items.iter().find(|i| i.key() == key).cloned();
         let review = self.reviews.get(&key).cloned();
@@ -537,7 +598,9 @@ impl App {
         if picks.is_empty() {
             return Vec::new();
         }
+        self.my_posts.insert(key.clone(), self.my_note_count(&item));
         self.posting.insert(key, Job::Running("starting".into()));
+        self.rebuild();
         vec![Command::PostFindings {
             item: Box::new(item),
             review: Box::new(review),
@@ -551,7 +614,8 @@ impl App {
         }
     }
 
-    /// Marks the findings that were posted. Results for a review that has since been replaced
+    /// Marks the findings that were posted. When none were, the item goes back in the review
+    /// queue. Results for a review that has since been replaced
     /// are dropped, since their indices point into the old findings.
     pub fn post_finished(
         &mut self,
@@ -567,6 +631,8 @@ impl App {
             self.posting.remove(&key);
         } else {
             let failed = if errors.len() == outcome.len() {
+                self.my_posts.remove(&key);
+                self.rebuild();
                 "Nothing was posted".to_string()
             } else {
                 format!(
@@ -668,7 +734,7 @@ impl App {
 
     /// Unknown threads keep an item in the review queue.
     fn awaits_my_review(&self, item: &Item) -> bool {
-        if self.my_approvals.contains_key(&item.key()) {
+        if self.handled_here(item) {
             return false;
         }
         let discussions = self
@@ -1921,6 +1987,96 @@ mod tests {
         app.items[2].head_sha = Some("newer".into());
         assert!(press(&mut app, "py").is_empty());
         assert!(matches!(app.posting.get(&key), Some(Job::Failed(e)) if e.contains("stale")));
+    }
+
+    /// The review queue with item 12, which has an answered thread of mine, once I post to it.
+    fn app_posting_in_the_queue() -> App {
+        let mut app = app_with_categories();
+        app.discussions_loaded(
+            "ado-repo-12".into(),
+            Ok(vec![
+                discussion("a", &["pat", "asmith"], 1),
+                discussion("b", &["pat", "ann"], 2),
+            ]),
+        );
+        app.reviews.insert(
+            "ado-repo-12".into(),
+            review_of("ado-repo-12", &[Severity::High, Severity::Medium]),
+        );
+        press(&mut app, "w");
+        select(&mut app, 12);
+        press(&mut app, "fp");
+        assert!(item_ids(&app).contains(&12), "it stays until y");
+        assert!(post_picks_of(&press(&mut app, "y")).is_some());
+        app
+    }
+
+    fn threads_after_post(last: &[&str]) -> Vec<Discussion> {
+        vec![
+            discussion("a", &["pat", "asmith"], 1),
+            discussion("b", &["pat", "ann"], 2),
+            discussion("c", last, 5),
+        ]
+    }
+
+    #[test]
+    fn posting_findings_takes_the_item_out_of_the_queue_until_someone_answers() {
+        let mut app = app_posting_in_the_queue();
+        let key = "ado-repo-12".to_string();
+        assert!(!item_ids(&app).contains(&12));
+
+        let before = app.discussions[&key].clone();
+        app.discussions_loaded(key.clone(), Ok(before));
+        assert!(
+            !item_ids(&app).contains(&12),
+            "threads fetched before the post do not bring it back"
+        );
+        let created = app.reviews[&key].created;
+        app.post_finished(key.clone(), created, vec![(0, Ok(())), (1, Ok(()))]);
+        app.discussions_loaded(key.clone(), Ok(threads_after_post(&["pat"])));
+        assert!(
+            !item_ids(&app).contains(&12),
+            "an older answer does not bring it back"
+        );
+        app.discussions_loaded(key, Ok(threads_after_post(&["pat", "asmith"])));
+        assert!(item_ids(&app).contains(&12));
+    }
+
+    #[test]
+    fn resolving_every_posted_thread_puts_the_item_up_for_approval() {
+        let mut app = app_posting_in_the_queue();
+        let mut threads = threads_after_post(&["pat"]);
+        for thread in &mut threads {
+            thread.status = crate::model::ThreadStatus::Resolved;
+        }
+        app.discussions_loaded("ado-repo-12".into(), Ok(threads));
+        assert!(describe(&app).contains(&"- to approve 1".to_string()));
+    }
+
+    #[test]
+    fn posting_takes_an_item_out_of_to_approve_at_once() {
+        let mut app = app_with_categories();
+        let review = review_of("ado-repo-12", &[Severity::High]);
+        app.reviews.insert("ado-repo-12".into(), review);
+        select(&mut app, 12);
+        press(&mut app, "fpy");
+        assert!(!describe(&app).contains(&"- to approve 1".to_string()));
+        assert!(item_ids(&app).contains(&12), "it returns to its group");
+    }
+
+    #[test]
+    fn only_a_post_that_failed_entirely_puts_the_item_back_in_the_queue() {
+        let key = || "ado-repo-12".to_string();
+        let denied = || Err("denied".to_string());
+        let mut app = app_posting_in_the_queue();
+        let created = app.reviews[&key()].created;
+        app.post_finished(key(), created, vec![(0, Ok(())), (1, denied())]);
+        assert!(!item_ids(&app).contains(&12));
+
+        let mut app = app_posting_in_the_queue();
+        let created = app.reviews[&key()].created;
+        app.post_finished(key(), created, vec![(0, denied()), (1, denied())]);
+        assert!(item_ids(&app).contains(&12));
     }
 
     #[test]
