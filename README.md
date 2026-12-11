@@ -122,9 +122,13 @@ items you posted findings to, and uses them to fill two sections at the top of t
   where someone answered you.
 
 An item you approve leaves To approve and the `w` view as soon as you confirm. It comes back if the
-vote fails, or if the forge drops your approval, as it may after new commits. rvt otherwise treats an
-item as approved based on its overall status. A GitLab MR that can merge but that nobody approved
-still counts as open for review.
+vote fails, or if the forge drops your approval, as it may after new commits.
+
+An item you post findings to leaves them as soon as you confirm, too. It comes back if nothing could
+be posted, or when someone answers or your threads are resolved.
+
+Otherwise, rvt treats an item as approved based on its overall status. A GitLab MR that can merge
+but that nobody approved still counts as open for review.
 
 ## How ADO PRs get an area
 
