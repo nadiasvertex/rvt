@@ -752,10 +752,10 @@ impl Workspace {
                 .on_key_down(cx.listener(Self::rename_key))
                 .px(px(4.0))
                 .rounded(px(4.0))
-                .bg(rgb(RAISED))
+                .bg(themed(RAISED))
                 .border_1()
-                .border_color(rgb(ACCENT))
-                .text_color(rgb(TEXT))
+                .border_color(themed(ACCENT))
+                .text_color(themed(TEXT))
                 .child(format!("{text}▏")),
             None => div()
                 .min_w(px(0.0))
@@ -774,17 +774,18 @@ impl Workspace {
             .pl(px(14.0))
             .pr(px(8.0))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .text_size(px(SIZE_SM))
             .cursor_pointer()
             .when(active, |d| {
-                d.bg(rgb(BACKGROUND))
-                    .text_color(rgb(TEXT))
+                d.bg(themed(BACKGROUND))
+                    .text_color(themed(TEXT))
                     .border_b_2()
-                    .border_color(rgb(ACCENT))
+                    .border_color(themed(ACCENT))
             })
             .when(!active, |d| {
-                d.text_color(rgb(SECONDARY)).hover(|s| s.bg(rgb(RAISED)))
+                d.text_color(themed(SECONDARY))
+                    .hover(|s| s.bg(themed(RAISED)))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -810,11 +811,11 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .rounded(px(4.0))
-                    .text_color(rgb(MUTED))
+                    .text_color(themed(MUTED))
                     .when(!active, |d| {
                         d.invisible().group_hover("tab", |s| s.visible())
                     })
-                    .hover(|s| s.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(themed(SELECTED)).text_color(themed(TEXT)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |ws, _, window, cx| {
@@ -845,7 +846,7 @@ impl Workspace {
             .gap(px(6.0))
             .px(px(8.0))
             .border_l_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(
                 small_button("new-terminal", "+ Terminal")
                     .my(px(6.0))
@@ -872,9 +873,9 @@ impl Workspace {
             .flex_none()
             .flex()
             .items_stretch()
-            .bg(rgb(SURFACE))
+            .bg(themed(SURFACE))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(tabs)
             .child(add)
     }
@@ -904,7 +905,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .gap(px(12.0))
-            .text_color(rgb(SECONDARY))
+            .text_color(themed(SECONDARY))
             .child(message)
             .when(held.is_some(), |d| {
                 d.child(div().text_size(px(SIZE_SM)).child(hint))
@@ -962,8 +963,8 @@ impl Render for Workspace {
                     .flex_none()
                     .px(px(14.0))
                     .py(px(6.0))
-                    .bg(rgb(chip(ctx_core::item::Tone::Bad).0))
-                    .text_color(rgb(BAD))
+                    .bg(themed(chip(ctx_core::item::Tone::Bad).0))
+                    .text_color(themed(BAD))
                     .child(e)
             }))
             .child(div().flex_1().min_h(px(0.0)).child(content))

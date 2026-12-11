@@ -57,6 +57,7 @@ impl DoubleShift {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Home,
+    Settings,
     NewProject,
     Freeze,
     Thaw,
@@ -81,6 +82,7 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Home => "Go home",
+            Action::Settings => "Settings",
             Action::NewProject => "New project",
             Action::Freeze => "Freeze the project",
             Action::Thaw => "Thaw the project",
@@ -104,6 +106,7 @@ impl Action {
 
     pub fn keys(self) -> &'static str {
         match self {
+            Action::Settings => "⌘,",
             Action::NewProject => "⌘N",
             Action::NewTerminal => "⌘T",
             Action::NewClaude => "⌘⇧T",
@@ -121,7 +124,7 @@ impl Action {
 /// The actions that apply with the selected project in `state`, whose label has `query`.
 /// `has_plan` says whether the project has an active plan.
 pub fn actions(query: &str, state: Option<State>, has_plan: bool) -> Vec<Action> {
-    let mut all = vec![Action::NewProject, Action::ToggleSidebar];
+    let mut all = vec![Action::NewProject, Action::ToggleSidebar, Action::Settings];
     if let Some(state) = state {
         all.push(Action::Home);
         match state {
@@ -394,8 +397,8 @@ impl Render for Palette {
                     .px(px(14.0))
                     .py(px(7.0))
                     .cursor_pointer()
-                    .when(i == self.selected, |d| d.bg(rgb(SELECTED)))
-                    .hover(|s| s.bg(rgb(RAISED)))
+                    .when(i == self.selected, |d| d.bg(themed(SELECTED)))
+                    .hover(|s| s.bg(themed(RAISED)))
                     .on_click(
                         cx.listener(move |_, _, _, cx| cx.emit(PaletteEvent::Run(choice.clone()))),
                     )
@@ -411,7 +414,7 @@ impl Render for Palette {
                                     div()
                                         .truncate()
                                         .text_size(px(SIZE_SM))
-                                        .text_color(rgb(SECONDARY))
+                                        .text_color(themed(SECONDARY))
                                         .child(e.detail.clone()),
                                 )
                             }),
@@ -420,7 +423,7 @@ impl Render for Palette {
                         d.child(
                             div()
                                 .text_size(px(SIZE_SM))
-                                .text_color(rgb(MUTED))
+                                .text_color(themed(MUTED))
                                 .child(e.keys),
                         )
                     }),
@@ -431,7 +434,7 @@ impl Render for Palette {
                 div()
                     .px(px(14.0))
                     .py(px(10.0))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child("Nothing matches."),
             );
         }
@@ -439,9 +442,9 @@ impl Render for Palette {
             .w(px(620.0))
             .mt(px(80.0))
             .rounded(px(12.0))
-            .bg(rgb(SURFACE))
+            .bg(themed(SURFACE))
             .border_1()
-            .border_color(rgb(CONTROL_BORDER))
+            .border_color(themed(CONTROL_BORDER))
             .shadow_lg()
             .overflow_hidden()
             .capture_key_down(cx.listener(Self::key))
@@ -449,7 +452,7 @@ impl Render for Palette {
                 div()
                     .p(px(10.0))
                     .border_b_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(themed(BORDER))
                     .child(Input::new(&self.input)),
             )
             .child(list)
@@ -520,7 +523,7 @@ mod tests {
     fn actions_follow_the_selected_project() {
         assert_eq!(
             actions("", None, false),
-            [Action::NewProject, Action::ToggleSidebar]
+            [Action::NewProject, Action::ToggleSidebar, Action::Settings]
         );
         let live = actions("", Some(State::Live), false);
         assert!(live.contains(&Action::Freeze) && !live.contains(&Action::Thaw));

@@ -21,13 +21,14 @@ mod view;
 mod workspace;
 
 use anyhow::Result;
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
-use root::{AddItem, NewProject, OpenPalette, Root, TogglePanel, ToggleSidebar, WaitOnTab};
+use root::{
+    AddItem, NewProject, OpenPalette, Root, Settings, TogglePanel, ToggleSidebar, WaitOnTab,
+};
 use workspace::{CloseTab, NewBriefedClaude, NewClaude, NewTerminal, NextTab, PreviousTab};
 
 actions!(ctx, [Quit]);
@@ -53,10 +54,9 @@ pub fn run() -> Result<i32> {
                 cx.background_executor()
                     .prevent_app_nap("Terminals and the watcher run in the background"),
             );
-            // Rendered Markdown in note tabs takes its colors from the component theme.
-            Theme::change(ThemeMode::Dark, None, cx);
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-,", Settings, None),
                 KeyBinding::new("cmd-i", TogglePanel, None),
                 KeyBinding::new("cmd-b", ToggleSidebar, None),
                 KeyBinding::new("cmd-n", NewProject, None),
@@ -74,7 +74,11 @@ pub fn run() -> Result<i32> {
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.set_menus([Menu {
                 name: "ctx".into(),
-                items: vec![MenuItem::action("Quit ctx", Quit)],
+                items: vec![
+                    MenuItem::action("Settings…", Settings),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit ctx", Quit),
+                ],
                 disabled: false,
             }]);
             cx.on_window_closed(|cx, _| cx.quit()).detach();

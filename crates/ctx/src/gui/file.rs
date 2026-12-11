@@ -115,14 +115,14 @@ impl Render for FileView {
             .px(px(20.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child(self.path.to_string_lossy().into_owned()),
             )
             .child(button("file-edit", "Open in editor").on_click(cx.listener(
@@ -134,7 +134,7 @@ impl Render for FileView {
             None => div(),
             Some(Err(why)) => div()
                 .p(px(24.0))
-                .text_color(rgb(SECONDARY))
+                .text_color(themed(SECONDARY))
                 .child(why.clone()),
             Some(Ok(markdown)) => div().px(px(28.0)).py(px(22.0)).max_w(px(1000.0)).child(
                 TextView::markdown(
@@ -148,7 +148,7 @@ impl Render for FileView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
+            .bg(themed(BACKGROUND))
             .child(toolbar)
             .child(
                 div()

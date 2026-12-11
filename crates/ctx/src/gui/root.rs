@@ -15,6 +15,7 @@ use ctx_core::order::{self, Group, Section};
 use ctx_core::plan::{Author, Plan, Stamp, Step, StepId, StepStatus};
 use ctx_core::store::{Project, State};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -22,7 +23,7 @@ use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
     self, AddItemDialog, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog,
-    NextStepDialog, Pick, PickDialog, PromptDialog, WaitDialog,
+    NextStepDialog, Pick, PickDialog, PromptDialog, SettingsDialog, WaitDialog,
 };
 use super::icons::{self, icon};
 use super::plan::CONTINUE_PROMPT;
@@ -40,7 +41,8 @@ actions!(
         NewProject,
         OpenPalette,
         WaitOnTab,
-        AddItem
+        AddItem,
+        Settings
     ]
 );
 
@@ -80,12 +82,12 @@ impl Render for Dragged {
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(6.0))
-            .bg(rgb(SELECTED))
+            .bg(themed(SELECTED))
             .border_1()
-            .border_color(rgb(CONTROL_BORDER))
+            .border_color(themed(CONTROL_BORDER))
             .font_family(UI_FONT)
             .text_size(px(SIZE_BODY))
-            .text_color(rgb(TEXT))
+            .text_color(themed(TEXT))
             .child(self.name.clone())
     }
 }
@@ -260,6 +262,7 @@ impl Root {
                                     Ok("freeze") => root.freeze(&slug, window, cx),
                                     Ok("wait") => root.wait(&slug, window, cx),
                                     Ok("new") => root.new_project(window, cx),
+                                    Ok("settings") => root.settings(window, cx),
                                     Ok("palette") => root.open_palette(window, cx),
                                     _ => {}
                                 }
@@ -287,6 +290,9 @@ impl Root {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         });
+        show_appearance(window, cx);
+        cx.observe_window_appearance(window, |_, window, cx| show_appearance(window, cx))
+            .detach();
         // Quitting leaves the selected project, so what you saw in it is not new next time.
         cx.on_app_quit(|root, _| {
             if let Some(slug) = &root.selected {
@@ -453,6 +459,7 @@ impl Root {
     ) {
         let events = cx.subscribe_in(&dialog, window, |root, _, event, window, cx| match event {
             DialogEvent::Close => root.close_dialog(window, cx),
+            DialogEvent::SettingsChanged => root.take_up_settings(window, cx),
             DialogEvent::Created(slug) => {
                 let slug = slug.clone();
                 root.close_dialog(window, cx);
@@ -671,6 +678,7 @@ impl Root {
         let ws = self.workspace_entity().cloned();
         match (action, slug) {
             (Action::Home, _) => self.select(None, window, cx),
+            (Action::Settings, _) => self.settings(window, cx),
             (Action::NewProject, _) => self.new_project(window, cx),
             (Action::TogglePanel, _) => self.toggle_panel(cx),
             (Action::ToggleSidebar, _) => self.toggle_sidebar(cx),
@@ -912,6 +920,20 @@ impl Root {
         self.show_dialog(dialog, window, cx);
     }
 
+    fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|_| SettingsDialog::new());
+        self.show_dialog(dialog, window, cx);
+    }
+
+    /// Uses the config file's settings as they are now. The watcher keeps the ones it started
+    /// with until the app starts again.
+    fn take_up_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(config) = ctx_core::config::load() {
+            self.config = Arc::new(Some(config));
+        }
+        show_appearance(window, cx);
+    }
+
     /// Makes a frozen project live and shows its workspace with its saved tabs.
     fn thaw(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let s = slug.to_string();
@@ -1124,7 +1146,7 @@ impl Root {
             .px(px(18.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .text_size(px(SIZE_SM))
             .child(if frozen {
                 primary("act-thaw", "Thaw")
@@ -1157,9 +1179,9 @@ impl Root {
                     .px(px(14.0))
                     .py(px(10.0))
                     .rounded(px(8.0))
-                    .bg(rgb(RAISED))
+                    .bg(themed(RAISED))
                     .border_1()
-                    .border_color(rgb(CONTROL_BORDER))
+                    .border_color(themed(CONTROL_BORDER))
                     .shadow_lg()
                     .child(text.clone())
             }))
@@ -1184,9 +1206,9 @@ impl Root {
             .flex_none()
             .flex()
             .items_center()
-            .bg(rgb(SURFACE))
+            .bg(themed(SURFACE))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 if event.click_count == 2 {
@@ -1200,7 +1222,7 @@ impl Root {
                     .flex_1()
                     .flex()
                     .justify_center()
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.to_string()),
             )
@@ -1270,8 +1292,8 @@ impl Root {
                     .rounded(px(6.0))
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .when(home, |d| d.bg(rgb(SELECTED)))
-                    .when(!home, |d| d.hover(|s| s.bg(rgb(RAISED))))
+                    .when(home, |d| d.bg(themed(SELECTED)))
+                    .when(!home, |d| d.hover(|s| s.bg(themed(RAISED))))
                     .on_click(cx.listener(|root, _, window, cx| root.select(None, window, cx)))
                     .child("Home"),
             )
@@ -1281,9 +1303,9 @@ impl Root {
                     .px(px(8.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .hover(|s| s.bg(themed(RAISED)).text_color(themed(TEXT)))
                     .on_click(cx.listener(|root, _, window, cx| root.new_project(window, cx)))
                     .child("+ New project  ⌘N"),
             );
@@ -1307,7 +1329,7 @@ impl Root {
                     .id("unfiled-toggle")
                     .rounded(px(6.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)))
+                    .hover(|s| s.bg(themed(RAISED)))
                     .pt(px(4.0))
                     .on_click(cx.listener(|root, _, _, cx| {
                         root.unfiled_open = !root.unfiled_open;
@@ -1343,9 +1365,9 @@ impl Root {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE))
+            .bg(themed(SURFACE))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(list)
     }
 
@@ -1384,8 +1406,8 @@ impl Root {
             .py(px(7.0))
             .rounded(px(6.0))
             .cursor_pointer()
-            .when(selected, |d| d.bg(rgb(SELECTED)))
-            .when(!selected, |d| d.hover(|s| s.bg(rgb(RAISED))))
+            .when(selected, |d| d.bg(themed(SELECTED)))
+            .when(!selected, |d| d.hover(|s| s.bg(themed(RAISED))))
             .child(
                 div()
                     .flex()
@@ -1405,7 +1427,7 @@ impl Root {
                 div()
                     .pl(px(16.0))
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .truncate()
                     .child(text::status(&self.snapshot, project, now)),
             )
@@ -1416,7 +1438,7 @@ impl Root {
                     .right(px(4.0))
                     .h(px(2.0))
                     .rounded(px(1.0))
-                    .bg(rgb(ACCENT))
+                    .bg(themed(ACCENT))
                     .map(|d| {
                         if above {
                             d.top(px(-2.0))
@@ -1474,7 +1496,7 @@ impl Root {
             .rounded(px(6.0))
             .when_some(url.clone(), |d, url| {
                 d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)))
+                    .hover(|s| s.bg(themed(RAISED)))
                     .on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
             })
             .child(
@@ -1498,10 +1520,10 @@ impl Root {
                             .px(px(4.0))
                             .rounded(px(4.0))
                             .text_size(px(SIZE_SM))
-                            .text_color(rgb(MUTED))
+                            .text_color(themed(MUTED))
                             .invisible()
                             .group_hover("unfiled-row", |s| s.visible())
-                            .hover(|s| s.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
+                            .hover(|s| s.bg(themed(SELECTED)).text_color(themed(TEXT)))
                             .tooltip(|window, cx| {
                                 Tooltip::new("Add to a project").build(window, cx)
                             })
@@ -1516,7 +1538,7 @@ impl Root {
                             div()
                                 .flex_none()
                                 .text_size(px(SIZE_SM))
-                                .text_color(rgb(MUTED))
+                                .text_color(themed(MUTED))
                                 .child("↗"),
                         )
                     }),
@@ -1704,9 +1726,9 @@ impl Root {
         let card = div()
             .p(px(20.0))
             .rounded(px(10.0))
-            .bg(rgb(CARD))
+            .bg(themed(CARD))
             .border_1()
-            .border_color(rgb(CONTROL_BORDER))
+            .border_color(themed(CONTROL_BORDER))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -1726,7 +1748,7 @@ impl Root {
                                     .min_w(px(0.0))
                                     .truncate()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(SECONDARY))
+                                    .text_color(themed(SECONDARY))
                                     .child(p.name.clone()),
                             ),
                     )
@@ -1740,15 +1762,15 @@ impl Root {
                     )
                     .when(!why.is_empty(), |d| {
                         let color = if news.is_some() { LIVE } else { SECONDARY };
-                        d.child(div().text_color(rgb(color)).child(why.join(" · ")))
+                        d.child(div().text_color(themed(color)).child(why.join(" · ")))
                     }),
             )
             .children(message.map(|m| {
                 div()
                     .pl(px(12.0))
                     .border_l_2()
-                    .border_color(rgb(CLAUDE))
-                    .text_color(rgb(SECONDARY))
+                    .border_color(themed(CLAUDE))
+                    .text_color(themed(SECONDARY))
                     .line_clamp(3)
                     .text_ellipsis()
                     .child(m)
@@ -1781,7 +1803,7 @@ impl Root {
             .px(px(16.0))
             .py(px(9.0))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(RAISED)))
+            .hover(|s| s.bg(themed(RAISED)))
             .on_click(
                 cx.listener(move |root, _, window, cx| root.select(Some(slug.clone()), window, cx)),
             )
@@ -1807,7 +1829,7 @@ impl Root {
                 div()
                     .flex_none()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
+                    .text_color(themed(MUTED))
                     .child(end),
             )
     }
@@ -1823,7 +1845,7 @@ impl Root {
                 div()
                     .max_w(px(220.0))
                     .truncate()
-                    .text_color(rgb(LIVE))
+                    .text_color(themed(LIVE))
                     .child(n.headline() + &when.unwrap_or_default())
             }
             (None, Some(plan)) => {
@@ -1843,7 +1865,7 @@ impl Root {
     ) -> Stateful<Div> {
         let status = div()
             .truncate()
-            .text_color(rgb(SECONDARY))
+            .text_color(themed(SECONDARY))
             .child(text::status(&self.snapshot, p, now));
         let (write, done) = (p.slug.clone(), p.slug.clone());
         let links = div()
@@ -1884,7 +1906,7 @@ impl Root {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .text_color(rgb(SECONDARY))
+            .text_color(themed(SECONDARY))
             .child(icon(
                 wait.map_or(icons::CLAUDE_SESSION, |w| icons::wait(&w.condition)),
                 14.0,
@@ -1924,7 +1946,7 @@ impl Root {
             .flex_col()
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .overflow_hidden();
         for (i, item) in unfiled.iter().enumerate() {
             let state = self.snapshot.state(item);
@@ -1941,11 +1963,11 @@ impl Root {
                     .gap(px(12.0))
                     .px(px(16.0))
                     .py(px(12.0))
-                    .bg(rgb(CARD))
-                    .when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER)))
+                    .bg(themed(CARD))
+                    .when(i > 0, |d| d.border_t_1().border_color(themed(BORDER)))
                     .when_some(url, |d, url| {
                         d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(RAISED)))
+                            .hover(|s| s.bg(themed(RAISED)))
                             .on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
                     })
                     .child(icon(icons::item(item), 16.0, chip(tone).1))
@@ -1960,7 +1982,7 @@ impl Root {
                             .children(commented.map(|c| {
                                 div()
                                     .text_size(px(SIZE_SM))
-                                    .text_color(rgb(SECONDARY))
+                                    .text_color(themed(SECONDARY))
                                     .child(c)
                             })),
                     )
@@ -2042,7 +2064,7 @@ impl Root {
             .pt(px(16.0))
             .pb(px(12.0))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .flex()
             .items_center()
             .gap(px(10.0))
@@ -2076,9 +2098,9 @@ impl Root {
             .relative()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE))
+            .bg(themed(SURFACE))
             .border_r_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(edge)
             .child(header)
             .child(self.actions(p, cx))
@@ -2103,7 +2125,7 @@ impl Root {
                     div()
                         .flex_none()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(themed(TEXT))
                         .child(label.to_string()),
                 )
                 .when_some(title, |row, title| {
@@ -2112,7 +2134,7 @@ impl Root {
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_color(rgb(SECONDARY))
+                            .text_color(themed(SECONDARY))
                             .child(title),
                     )
                 }),
@@ -2137,9 +2159,9 @@ impl Root {
                     .gap(px(6.0))
                     .pl(px(2.0))
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
+                    .text_color(themed(MUTED))
                     .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT)))
+                    .hover(|s| s.text_color(themed(TEXT)))
                     .on_click(cx.listener(move |root, _, _, cx| {
                         if !root.since_groups_open.remove(&key) {
                             root.since_groups_open.insert(key.clone());
@@ -2241,7 +2263,7 @@ impl Root {
                     .gap(px(8.0))
                     .pl(px(22.0))
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child(div().min_w(px(0.0)).child(meta.join(" · ")))
                     .children(wait),
             )
@@ -2281,13 +2303,13 @@ impl Root {
                     .cursor_pointer()
                     .map(|d| {
                         if on {
-                            d.border_color(rgb(ACCENT))
-                                .bg(rgb(SELECTED))
-                                .text_color(rgb(TEXT))
+                            d.border_color(themed(ACCENT))
+                                .bg(themed(SELECTED))
+                                .text_color(themed(TEXT))
                         } else {
-                            d.border_color(rgb(CONTROL_BORDER))
-                                .text_color(rgb(SECONDARY))
-                                .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                            d.border_color(themed(CONTROL_BORDER))
+                                .text_color(themed(SECONDARY))
+                                .hover(|s| s.bg(themed(RAISED)).text_color(themed(TEXT)))
                         }
                     })
                     .on_click(cx.listener(move |root, _, _, cx| {
@@ -2327,7 +2349,7 @@ impl Root {
             .gap(px(8.0))
             .py(px(4.0))
             .text_size(px(SIZE_SM))
-            .text_color(rgb(SECONDARY))
+            .text_color(themed(SECONDARY))
             .child(icon(icons::item(item), 12.0, MUTED))
             .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
             .child(
@@ -2357,7 +2379,7 @@ impl Root {
             .px(px(10.0))
             .rounded(px(6.0))
             .when(clickable, |d| {
-                d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
+                d.cursor_pointer().hover(|s| s.bg(themed(RAISED)))
             })
             .when_some(review, |d, item| {
                 d.on_click(cx.listener(move |root, _, window, cx| {
@@ -2554,7 +2576,7 @@ impl Root {
                 None => {}
             }
             if doing.trim().is_empty() && next.trim().is_empty() && p.wait.is_none() {
-                fields = fields.child(div().text_color(rgb(SECONDARY)).child(
+                fields = fields.child(div().text_color(themed(SECONDARY)).child(
                     "No plan yet. Approve one in Claude's plan mode, or use Edit to write the next \
                      step.",
                 ));
@@ -2584,7 +2606,7 @@ impl Root {
                 .px(px(12.0))
                 .py(px(10.0))
                 .rounded(px(8.0))
-                .bg(rgb(RAISED))
+                .bg(themed(RAISED))
                 .flex()
                 .flex_col()
                 .gap(px(10.0));
@@ -2601,9 +2623,9 @@ impl Root {
                         .items_center()
                         .gap(px(6.0))
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(SECONDARY))
+                        .text_color(themed(SECONDARY))
                         .cursor_pointer()
-                        .hover(|s| s.text_color(rgb(TEXT)))
+                        .hover(|s| s.text_color(themed(TEXT)))
                         .on_click(cx.listener(|root, _, _, cx| {
                             root.since_open = !root.since_open;
                             cx.notify();
@@ -2620,7 +2642,7 @@ impl Root {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(themed(MUTED))
                                     .child(
                                         hidden
                                             .iter()
@@ -2674,7 +2696,7 @@ impl Root {
                     div()
                         .px(px(10.0))
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(MUTED))
+                        .text_color(themed(MUTED))
                         .child("No items yet. Add a PR, MR, work item, branch or URL."),
                 );
             }
@@ -2708,9 +2730,9 @@ impl Root {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(SECONDARY))
+                        .text_color(themed(SECONDARY))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                        .hover(|s| s.bg(themed(RAISED)).text_color(themed(TEXT)))
                         .on_click(cx.listener(|root, _, _, cx| {
                             root.closed_items_open = !root.closed_items_open;
                             cx.notify();
@@ -2726,7 +2748,7 @@ impl Root {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_color(rgb(MUTED))
+                                .text_color(themed(MUTED))
                                 .child(
                                     finished
                                         .iter()
@@ -2871,7 +2893,7 @@ impl Root {
                         .py(px(8.0))
                         .rounded(px(6.0))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(RAISED)))
+                        .hover(|s| s.bg(themed(RAISED)))
                         .on_click(cx.listener(move |root, _, window, cx| {
                             root.open_note(path.clone(), window, cx)
                         }))
@@ -2893,7 +2915,7 @@ impl Root {
                         .child(
                             div()
                                 .text_size(px(SIZE_SM))
-                                .text_color(rgb(SECONDARY))
+                                .text_color(themed(SECONDARY))
                                 .child(format!(
                                     "{} · {}",
                                     text::note_source(&note.source),
@@ -3028,7 +3050,7 @@ impl Root {
                     .gap(px(2.0))
                     .pl(px(10.0))
                     .border_l_2()
-                    .border_color(rgb(CONTROL_BORDER))
+                    .border_color(themed(CONTROL_BORDER))
                     .child(entry_meta(entry, meta))
                     .child(div().child(text));
                 *section = std::mem::replace(section, div()).child(row);
@@ -3082,8 +3104,8 @@ impl Render for Root {
             .font_family(UI_FONT)
             .text_size(px(SIZE_BODY))
             .line_height(relative(1.45))
-            .text_color(rgb(TEXT))
-            .bg(rgb(BACKGROUND))
+            .text_color(themed(TEXT))
+            .bg(themed(BACKGROUND))
             .track_focus(&self.focus)
             .relative()
             .on_action(cx.listener(|root, _: &TogglePanel, _, cx| root.toggle_panel(cx)))
@@ -3093,6 +3115,11 @@ impl Render for Root {
                 }
             }))
             .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
+            .on_action(cx.listener(|root, _: &Settings, window, cx| {
+                if root.dialog.is_none() {
+                    root.settings(window, cx);
+                }
+            }))
             .on_action(cx.listener(|root, _: &NewProject, window, cx| root.new_project(window, cx)))
             .on_action(cx.listener(|root, _: &AddItem, window, cx| {
                 if let Some(slug) = root.selected.clone() {
@@ -3173,6 +3200,21 @@ impl Render for Root {
     }
 }
 
+/// Puts the app in the light or dark colors that the settings and the system ask for.
+fn show_appearance(window: &mut Window, cx: &mut App) {
+    let app = ctx_core::config::read().map(|c| c.app).unwrap_or_default();
+    let light = is_light(app.appearance, window.appearance());
+    set_light(light, app.terminals);
+    // Rendered Markdown and text inputs take their colors from the component theme.
+    let mode = if light {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    Theme::change(mode, Some(window), cx);
+    cx.refresh_windows();
+}
+
 /// Whether the item has review threads the review tab can show: a PR or an MR.
 fn reviewable(item: &ctx_core::item::ItemRef) -> bool {
     item.is_review()
@@ -3189,7 +3231,7 @@ fn warning(title: &'static str, text: String, hide: impl IntoElement) -> Div {
         .px(px(16.0))
         .py(px(12.0))
         .rounded(px(10.0))
-        .bg(rgb(chip(Tone::Warn).0))
+        .bg(themed(chip(Tone::Warn).0))
         .child(icon(IconName::TriangleAlert, 16.0, WAIT))
         .child(
             div()
@@ -3198,7 +3240,7 @@ fn warning(title: &'static str, text: String, hide: impl IntoElement) -> Div {
                 .flex_col()
                 .gap(px(4.0))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(div().text_color(rgb(SECONDARY)).child(text)),
+                .child(div().text_color(themed(SECONDARY)).child(text)),
         )
         .child(hide)
 }
@@ -3230,7 +3272,7 @@ fn nothing_ready(needs_step: usize, waiting: usize) -> Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Nothing is ready"),
         )
-        .child(div().text_color(rgb(SECONDARY)).child(hint))
+        .child(div().text_color(themed(SECONDARY)).child(hint))
 }
 
 /// A section of the home view: its heading, then its rows in one bordered list.
@@ -3242,11 +3284,11 @@ fn home_section(section: Section, label: &'static str, rows: Vec<Stateful<Div>>)
         .flex_col()
         .rounded(px(10.0))
         .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CARD))
+        .border_color(themed(BORDER))
+        .bg(themed(CARD))
         .overflow_hidden();
     for (i, row) in rows.into_iter().enumerate() {
-        list = list.child(row.when(i > 0, |d| d.border_t_1().border_color(rgb(BORDER))));
+        list = list.child(row.when(i > 0, |d| d.border_t_1().border_color(themed(BORDER))));
     }
     div()
         .flex()
@@ -3264,7 +3306,7 @@ fn home_section(section: Section, label: &'static str, rows: Vec<Stateful<Div>>)
 }
 
 fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
-    small_button(id, label).when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
+    small_button(id, label).when(on, |d| d.bg(themed(SELECTED)).text_color(themed(TEXT)))
 }
 
 fn section_heading(section: Section, count: usize) -> Div {
@@ -3297,7 +3339,7 @@ fn change_line(c: &ctx_core::changes::Change) -> Div {
                 .flex_1()
                 .min_w(px(0.0))
                 .text_size(px(SIZE_SM))
-                .text_color(rgb(SECONDARY))
+                .text_color(themed(SECONDARY))
                 .text_ellipsis()
                 .line_clamp(2)
                 .child(c.text.clone()),
@@ -3332,7 +3374,7 @@ fn field(label: &str, value: &str) -> Div {
             div()
                 .w(px(LABEL_WIDTH))
                 .flex_none()
-                .text_color(rgb(SECONDARY))
+                .text_color(themed(SECONDARY))
                 .child(label.to_string()),
         )
         .child(div().flex_1().min_w(px(0.0)).child(text::plain(value)))
@@ -3343,7 +3385,7 @@ fn muted_field(label: &str, value: &str) -> impl IntoElement + use<> {
     colored_field(label, value, SECONDARY)
 }
 
-fn colored_field(label: &str, value: &str, color: u32) -> Div {
+fn colored_field(label: &str, value: &str, color: Color) -> Div {
     div()
         .flex()
         .gap(px(10.0))
@@ -3351,14 +3393,14 @@ fn colored_field(label: &str, value: &str, color: u32) -> Div {
             div()
                 .w(px(LABEL_WIDTH))
                 .flex_none()
-                .text_color(rgb(SECONDARY))
+                .text_color(themed(SECONDARY))
                 .child(label.to_string()),
         )
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .text_color(rgb(color))
+                .text_color(themed(color))
                 .child(value.to_string()),
         )
 }
@@ -3368,8 +3410,8 @@ fn session_row(
     id: String,
     name: String,
     detail: String,
-    color: u32,
-    (glyph, tint): (IconName, u32),
+    color: Color,
+    (glyph, tint): (IconName, Color),
     action: Option<&'static str>,
 ) -> Stateful<Div> {
     let action_id = SharedString::from(format!("{id}-action"));
@@ -3382,7 +3424,7 @@ fn session_row(
         .py(px(8.0))
         .rounded(px(6.0))
         .when(action.is_some(), |d| {
-            d.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
+            d.cursor_pointer().hover(|s| s.bg(themed(RAISED)))
         })
         .child(icon(glyph, 14.0, tint))
         .child(
@@ -3396,7 +3438,7 @@ fn session_row(
                 .child(
                     div()
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(color))
+                        .text_color(themed(color))
                         .child(detail),
                 ),
         )
@@ -3420,7 +3462,7 @@ fn entry_meta(entry: &JournalEntry, meta: String) -> Div {
         .items_center()
         .gap(px(6.0))
         .text_size(px(SIZE_SM))
-        .text_color(rgb(SECONDARY))
+        .text_color(themed(SECONDARY))
         .child(icon(name, 12.0, color))
         .child(div().min_w(px(0.0)).truncate().child(meta))
 }

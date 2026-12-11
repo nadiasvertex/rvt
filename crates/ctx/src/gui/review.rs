@@ -480,7 +480,7 @@ impl ReviewView {
                 (None, false) => String::new(),
             };
             return div()
-                .text_color(rgb(if self.fetch_error.is_some() {
+                .text_color(themed(if self.fetch_error.is_some() {
                     BAD
                 } else {
                     SECONDARY
@@ -541,7 +541,7 @@ impl ReviewView {
                     .flex_wrap()
                     .gap_x(px(16.0))
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .children(facts.into_iter().map(|f| div().child(f))),
             )
             .when(!pr.description.trim().is_empty(), |d| {
@@ -549,9 +549,9 @@ impl ReviewView {
                     div()
                         .p(px(14.0))
                         .rounded(px(10.0))
-                        .bg(rgb(CARD))
+                        .bg(themed(CARD))
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(themed(BORDER))
                         .child(
                             TextView::markdown(
                                 SharedString::from(format!("pr-{}", self.item.key())),
@@ -579,11 +579,11 @@ impl ReviewView {
                 .gap(px(2.0))
                 .pl(px(10.0))
                 .border_l_2()
-                .border_color(rgb(CONTROL_BORDER))
+                .border_color(themed(CONTROL_BORDER))
                 .child(
                     div()
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(SECONDARY))
+                        .text_color(themed(SECONDARY))
                         .child(format!("{} · {}", n.author, text::ago(n.date, Utc::now()))),
                 )
                 .child(
@@ -618,7 +618,7 @@ impl ReviewView {
                     .min_w(px(0.0))
                     .truncate()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child(place),
             )
             .child(pill(
@@ -631,9 +631,13 @@ impl ReviewView {
             .gap(px(10.0))
             .p(px(16.0))
             .rounded(px(10.0))
-            .bg(rgb(CARD))
+            .bg(themed(CARD))
             .border_1()
-            .border_color(rgb(if selected { 0x3d6bb0 } else { BORDER }))
+            .border_color(themed(if selected {
+                Color::new(0x3d6bb0, 0x7da7e8)
+            } else {
+                BORDER
+            }))
             .child(header)
             .children(response.map(|(_, r)| {
                 div()
@@ -714,7 +718,7 @@ impl ReviewView {
                             .child("Resolve the thread when posting"),
                     )
                     .when(!status.is_empty(), |d| {
-                        d.child(div().text_color(rgb(LIVE)).child(status.join(" · ")))
+                        d.child(div().text_color(themed(LIVE)).child(status.join(" · ")))
                     }),
             )
             .into_any_element()
@@ -812,7 +816,7 @@ impl ReviewView {
         if out.is_empty() && self.pr.is_some() {
             out.push(
                 div()
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child("No open threads.")
                     .into_any_element(),
             );
@@ -888,13 +892,13 @@ impl Render for ReviewView {
             .px(px(20.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(220.0))
                     .truncate()
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child(status),
             )
             .child(
@@ -938,13 +942,13 @@ impl Render for ReviewView {
                 .px(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
-                .bg(rgb(RAISED))
-                .text_color(rgb(if bad { BAD } else { LIVE }))
+                .bg(themed(RAISED))
+                .text_color(themed(if bad { BAD } else { LIVE }))
                 .child(m)
         });
         let intro =
             (self.evaluation.is_none() && !busy).then(|| {
-                div().text_size(px(SIZE_SM)).text_color(rgb(SECONDARY)).child(
+                div().text_size(px(SIZE_SM)).text_color(themed(SECONDARY)).child(
                 "Ask Claude to read the open threads that wait on you. It judges each comment \
                  against the code in a checkout of the branch, plans a fix and drafts a reply. \
                  Check the ones to act on, then post the replies, or have Claude make the fixes, \
@@ -983,7 +987,7 @@ impl Render for ReviewView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
+            .bg(themed(BACKGROUND))
             .child(toolbar)
             .child(
                 div()

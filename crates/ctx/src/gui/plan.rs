@@ -27,7 +27,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// The height of a step's row, where the gutter's arcs meet it.
 const ROW_HEIGHT: f32 = 36.0;
 /// The outline of the current step's card: the accent, dimmed toward the background.
-const CURRENT_BORDER: u32 = 0x355a8c;
+const CURRENT_BORDER: Color = Color::new(0x355a8c, 0x8fb3ea);
 /// The space between the gutter's lanes, and the widest the gutter grows.
 const LANE_GAP: f32 = 10.0;
 const GUTTER_MAX: f32 = 90.0;
@@ -243,20 +243,20 @@ impl PlanView {
                             .flex_1()
                             .h(px(6.0))
                             .rounded(px(3.0))
-                            .bg(rgb(BORDER))
+                            .bg(themed(BORDER))
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(fraction))
                                     .rounded(px(3.0))
-                                    .bg(rgb(LIVE)),
+                                    .bg(themed(LIVE)),
                             ),
                     )
                     .child(
                         div()
                             .flex_none()
                             .text_size(px(SIZE_SM))
-                            .text_color(rgb(SECONDARY))
+                            .text_color(themed(SECONDARY))
                             .child(format!("{finished} of {total} steps finished")),
                     ),
             )
@@ -276,7 +276,7 @@ impl PlanView {
             .h(px(ROW_HEIGHT))
             .rounded(px(6.0))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(RAISED)))
+            .hover(|s| s.bg(themed(RAISED)))
             .on_click(cx.listener(move |view, _, _, cx| view.toggle(id.clone(), cx)))
             .child(disclosure(open))
             .child(
@@ -284,7 +284,7 @@ impl PlanView {
                     .flex_none()
                     .w(px(26.0))
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(if current { ACCENT } else { MUTED }))
+                    .text_color(themed(if current { ACCENT } else { MUTED }))
                     .when(current, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(step.id.to_string()),
             )
@@ -292,7 +292,7 @@ impl PlanView {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_color(rgb(if step.status.is_finished() {
+                    .text_color(themed(if step.status.is_finished() {
                         SECONDARY
                     } else {
                         TEXT
@@ -305,7 +305,7 @@ impl PlanView {
                     div()
                         .flex_none()
                         .text_size(px(SIZE_XS))
-                        .text_color(rgb(ACCENT))
+                        .text_color(themed(ACCENT))
                         .child("current"),
                 )
             })
@@ -315,7 +315,9 @@ impl PlanView {
             .flex_col()
             .rounded(px(8.0))
             .when(current, |d| {
-                d.bg(rgb(CARD)).border_1().border_color(rgb(CURRENT_BORDER))
+                d.bg(themed(CARD))
+                    .border_1()
+                    .border_color(themed(CURRENT_BORDER))
             })
             .child(row);
         if open {
@@ -336,7 +338,7 @@ impl PlanView {
             let when = since
                 .map(|t| format!(", since {}", super::text::ago(t, Utc::now())))
                 .unwrap_or_default();
-            detail = detail.child(div().text_color(rgb(WAIT)).child(match on {
+            detail = detail.child(div().text_color(themed(WAIT)).child(match on {
                 Condition::Manual { .. } => format!("Blocked on {}{when}.", on.describe()),
                 _ => format!(
                     "Blocked on {}{when}. ctx unblocks it when that happens.",
@@ -357,7 +359,7 @@ impl PlanView {
             detail = detail.child(
                 div()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(if waiting.is_empty() { SECONDARY } else { WAIT }))
+                    .text_color(themed(if waiting.is_empty() { SECONDARY } else { WAIT }))
                     .child(if waiting.is_empty() {
                         format!("Needed {}, all finished", names.join(", "))
                     } else {
@@ -385,7 +387,7 @@ impl PlanView {
                     .child(
                         div()
                             .flex_1()
-                            .text_color(rgb(if check.done { SECONDARY } else { TEXT }))
+                            .text_color(themed(if check.done { SECONDARY } else { TEXT }))
                             .child(check.text.clone()),
                     ),
             );
@@ -394,7 +396,7 @@ impl PlanView {
             detail = detail.child(
                 div()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child(format!("Item: {}", item.label())),
             );
         }
@@ -407,11 +409,11 @@ impl PlanView {
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(6.0))
-                    .bg(rgb(RAISED))
+                    .bg(themed(RAISED))
                     .child(
                         div()
                             .text_size(px(SIZE_XS))
-                            .text_color(rgb(MUTED))
+                            .text_color(themed(MUTED))
                             .child(format!(
                                 "{} · {}",
                                 note.stamp.author,
@@ -442,9 +444,9 @@ impl PlanView {
                 .px(px(12.0))
                 .py(px(10.0))
                 .rounded(px(8.0))
-                .bg(rgb(CARD))
+                .bg(themed(CARD))
                 .border_1()
-                .border_color(rgb(0x5a4527))
+                .border_color(themed(Color::new(0x5a4527, 0xe0c48f)))
                 .child(
                     div()
                         .flex()
@@ -452,7 +454,7 @@ impl PlanView {
                         .child(
                             div()
                                 .flex_none()
-                                .text_color(rgb(WAIT))
+                                .text_color(themed(WAIT))
                                 .child(question.id.to_string()),
                         )
                         .child(div().flex_1().min_w(px(0.0)).child(question.text.clone())),
@@ -493,16 +495,23 @@ impl PlanView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(themed(MUTED))
                                     .child(question.id.to_string()),
                             )
                             .child(div().flex_1().min_w(px(0.0)).child(question.text.clone())),
                     )
-                    .child(div().pl(px(28.0)).text_color(rgb(SECONDARY)).child(format!(
+                    .child(
+                        div()
+                            .pl(px(28.0))
+                            .text_color(themed(SECONDARY))
+                            .child(format!(
                                 "{} answered: {}",
-                                answer.map(|a| a.stamp.author.to_string()).unwrap_or_default(),
+                                answer
+                                    .map(|a| a.stamp.author.to_string())
+                                    .unwrap_or_default(),
                                 answer.map(|a| a.text.as_str()).unwrap_or_default()
-                            ))),
+                            )),
+                    ),
             );
         }
         Some(
@@ -529,7 +538,7 @@ impl PlanView {
             if !decision.reason.trim().is_empty() {
                 entry = entry.child(
                     div()
-                        .text_color(rgb(SECONDARY))
+                        .text_color(themed(SECONDARY))
                         .child(decision.reason.clone()),
                 );
             }
@@ -568,11 +577,11 @@ impl Render for PlanView {
             .flex_col()
             .gap(px(22.0));
         if let Some(error) = &self.error {
-            page = page.child(div().text_color(rgb(BAD)).child(error.clone()));
+            page = page.child(div().text_color(themed(BAD)).child(error.clone()));
         }
         match self.plan.clone() {
             None => {
-                page = page.child(div().text_color(rgb(SECONDARY)).child(
+                page = page.child(div().text_color(themed(SECONDARY)).child(
                     "This project has no active plan. Approve a plan in Claude Code's plan \
                      mode in one of its terminals, or run ctx plan new --from <file>.",
                 ));
@@ -629,7 +638,7 @@ impl Render for PlanView {
                 }
             }
         }
-        div().size_full().bg(rgb(BACKGROUND)).child(
+        div().size_full().bg(themed(BACKGROUND)).child(
             div()
                 .id("plan-body")
                 .size_full()
@@ -759,7 +768,7 @@ impl Graph {
             marker.line_to(point(tip - px(7.0), at + px(5.0)));
             marker.close();
             if let Ok(path) = marker.build() {
-                window.paint_path(path, rgb(ACCENT));
+                window.paint_path(path, themed(ACCENT));
             }
         }
         let colour = |edge: Edge| match edge {
@@ -787,7 +796,7 @@ impl Graph {
                     line.curve_to(point(x + radius, end), point(x, end));
                     line.line_to(point(right - px(4.0), end));
                     if let Ok(path) = line.build() {
-                        window.paint_path(path, rgb(colour(*edge)));
+                        window.paint_path(path, themed(colour(*edge)));
                     }
                     let mut head = PathBuilder::fill();
                     head.move_to(point(right, end));
@@ -795,7 +804,7 @@ impl Graph {
                     head.line_to(point(right - px(5.0), end + px(3.5)));
                     head.close();
                     if let Ok(path) = head.build() {
-                        window.paint_path(path, rgb(colour(*edge)));
+                        window.paint_path(path, themed(colour(*edge)));
                     }
                 }
                 let mut dot = PathBuilder::fill();
@@ -813,7 +822,7 @@ impl Graph {
                 if pass == Edge::Ready
                     && let Ok(path) = dot.build()
                 {
-                    window.paint_path(path, rgb(SECONDARY));
+                    window.paint_path(path, themed(SECONDARY));
                 }
             }
         }

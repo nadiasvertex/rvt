@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use ctx_core::brief::{self, Draft, Stage};
-use ctx_core::config::Config;
+use ctx_core::config::{self, Appearance, Config, TerminalColors};
 use ctx_core::item::{self, Hosts, ItemRef, ItemState, ParseContext};
 use ctx_core::store::{self, Handoff, Project};
 use ctx_core::wait::{self, Condition};
@@ -39,6 +39,8 @@ pub enum DialogEvent {
         slug: String,
         prompt: String,
     },
+    /// The user changed a setting, which the window takes up.
+    SettingsChanged,
     /// The dialog finished its work on a project; the window goes home and shows this note.
     Home(String),
 }
@@ -72,9 +74,9 @@ fn frame(
         .w(px(width))
         .p(px(20.0))
         .rounded(px(12.0))
-        .bg(rgb(SURFACE))
+        .bg(themed(SURFACE))
         .border_1()
-        .border_color(rgb(CONTROL_BORDER))
+        .border_color(themed(CONTROL_BORDER))
         .shadow_lg()
         .flex()
         .flex_col()
@@ -86,14 +88,14 @@ fn frame(
                 .child(title.to_string()),
         )
         .child(body)
-        .children(error.map(|e| div().text_color(rgb(BAD)).child(e.to_string())))
+        .children(error.map(|e| div().text_color(themed(BAD)).child(e.to_string())))
         .child(div().flex().justify_end().gap(px(8.0)).child(buttons))
 }
 
 fn label(text: &str) -> Div {
     div()
         .text_size(px(SIZE_SM))
-        .text_color(rgb(SECONDARY))
+        .text_color(themed(SECONDARY))
         .child(text.to_string())
 }
 
@@ -122,7 +124,7 @@ impl Render for ConfirmDialog {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .text_color(rgb(SECONDARY))
+            .text_color(themed(SECONDARY))
             .children(self.lines.iter().map(|l| div().child(l.clone())));
         let buttons = div()
             .flex()
@@ -138,6 +140,159 @@ impl Render for ConfirmDialog {
             );
         frame(&self.title, body, None, buttons, 460.0)
             .on_action(cx.listener(|_, _: &Confirm, _, cx| cx.emit(DialogEvent::Confirmed)))
+    }
+}
+
+/// The app's settings. Each change is saved to the config file and takes effect at once.
+pub struct SettingsDialog {
+    settings: Option<Config>,
+    error: Option<String>,
+}
+
+impl EventEmitter<DialogEvent> for SettingsDialog {}
+
+impl SettingsDialog {
+    pub fn new() -> Self {
+        let mut dialog = SettingsDialog {
+            settings: None,
+            error: None,
+        };
+        dialog.read();
+        dialog
+    }
+
+    fn read(&mut self) {
+        match config::read() {
+            Ok(settings) => self.settings = Some(settings),
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn set<V: Into<config::Value>>(
+        &mut self,
+        section: &str,
+        key: &str,
+        to: V,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = config::set(section, key, to)
+            .err()
+            .map(|e| format!("Could not save the setting: {e:#}"));
+        self.read();
+        cx.emit(DialogEvent::SettingsChanged);
+        cx.notify();
+    }
+
+    fn rows(&self, settings: &Config, cx: &mut Context<Self>) -> Div {
+        let appearance = [
+            ("System", Appearance::System),
+            ("Light", Appearance::Light),
+            ("Dark", Appearance::Dark),
+        ]
+        .map(|(name, to)| {
+            segment(name, name, settings.app.appearance == to).on_click(
+                cx.listener(move |d, _, _, cx| d.set("app", "appearance", to.as_str(), cx)),
+            )
+        });
+        let terminals = [
+            ("Match the app", TerminalColors::App),
+            ("Always dark", TerminalColors::Dark),
+        ]
+        .map(|(name, to)| {
+            segment(name, name, settings.app.terminals == to).on_click(
+                cx.listener(move |d, _, _, cx| d.set("app", "terminals", to.as_str(), cx)),
+            )
+        });
+        let (close, summarize) = (
+            settings.workspace.close_on_freeze,
+            settings.claude.summarize_on_freeze,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(heading("Appearance"))
+            .child(setting("App", segmented(appearance)))
+            .child(setting("Terminals", segmented(terminals)))
+            .child(heading("When you freeze a project").mt(px(8.0)))
+            .child(
+                check_row(
+                    "set-close",
+                    close,
+                    "Start with closing the project's tabs checked",
+                )
+                .on_click(
+                    cx.listener(move |d, _, _, cx| {
+                        d.set("workspace", "close_on_freeze", !close, cx)
+                    }),
+                ),
+            )
+            .child(
+                check_row(
+                    "set-summary",
+                    summarize,
+                    "Have Claude suggest a summary afterward",
+                )
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.set("claude", "summarize_on_freeze", !summarize, cx)
+                })),
+            )
+    }
+
+    fn open_file(&mut self, cx: &mut Context<Self>) {
+        let opened = std::process::Command::new("open")
+            .arg("-t")
+            .arg(config::path())
+            .spawn();
+        if let Err(e) = opened {
+            self.error = Some(format!("Could not open the config file: {e}"));
+            cx.notify();
+        }
+    }
+}
+
+/// A setting's name with its control at the right.
+fn setting(name: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(name)
+        .child(control)
+}
+
+/// A setting that is on or off.
+fn check_row(id: &'static str, on: bool, text: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .child(checkbox(on))
+        .child(text)
+}
+
+impl Render for SettingsDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.settings.clone() {
+            Some(settings) => self.rows(&settings, cx),
+            None => div(),
+        };
+        let buttons = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                button("settings-file", "Open config file")
+                    .on_click(cx.listener(|d, _, _, cx| d.open_file(cx))),
+            )
+            .child(
+                primary("settings-done", "Done")
+                    .child(keys("⌘↩"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DialogEvent::Close))),
+            );
+        frame("Settings", body, self.error.as_deref(), buttons, 480.0)
+            .on_action(cx.listener(|_, _: &Confirm, _, cx| cx.emit(DialogEvent::Close)))
     }
 }
 
@@ -254,12 +409,12 @@ fn mark(on: bool) -> Div {
         .flex_none()
         .rounded_full()
         .border_1()
-        .border_color(rgb(if on { ACCENT } else { MUTED }))
+        .border_color(themed(if on { ACCENT } else { MUTED }))
         .flex()
         .items_center()
         .justify_center()
         .when(on, |d| {
-            d.child(div().size(px(6.0)).rounded_full().bg(rgb(ACCENT)))
+            d.child(div().size(px(6.0)).rounded_full().bg(themed(ACCENT)))
         })
 }
 
@@ -273,8 +428,8 @@ fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<
         .flex()
         .gap(px(10.0))
         .cursor_pointer()
-        .when(on, |d| d.bg(rgb(SELECTED)))
-        .when(!on, |d| d.hover(|s| s.bg(rgb(RAISED))))
+        .when(on, |d| d.bg(themed(SELECTED)))
+        .when(!on, |d| d.hover(|s| s.bg(themed(RAISED))))
         .child(mark(on).mt(px(3.0)))
         .child(
             div()
@@ -286,7 +441,7 @@ fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<
                     d.child(
                         div()
                             .text_size(px(SIZE_SM))
-                            .text_color(rgb(SECONDARY))
+                            .text_color(themed(SECONDARY))
                             .truncate()
                             .child(detail.to_string()),
                     )
@@ -450,7 +605,7 @@ impl Render for WaitDialog {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .when(typed, |d| d.bg(rgb(SELECTED)))
+            .when(typed, |d| d.bg(themed(SELECTED)))
             .on_click(cx.listener(|d, _, window, cx| {
                 d.picked = Picked::Typed;
                 d.error = None;
@@ -489,8 +644,8 @@ impl Render for WaitDialog {
                         .py(px(8.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(WAIT))
-                        .text_color(rgb(WAIT))
+                        .border_color(themed(WAIT))
+                        .text_color(themed(WAIT))
                         .text_size(px(SIZE_SM))
                         .child(
                             "ctx can't check this, so no alarm will be set. You will need to \
@@ -598,7 +753,7 @@ impl Render for PickDialog {
             );
         }
         let body = if self.options.is_empty() {
-            div().text_color(rgb(SECONDARY)).child(self.empty)
+            div().text_color(themed(SECONDARY)).child(self.empty)
         } else {
             div().child(list)
         };
@@ -752,7 +907,7 @@ impl Render for AddItemDialog {
             .child(
                 div()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
+                    .text_color(themed(MUTED))
                     .child("A branch is read in the project's directory: `branch` for the current one, or `branch:name`."),
             );
         if !self.unfiled.is_empty() {
@@ -890,7 +1045,7 @@ impl Render for NewProjectDialog {
             .child(
                 div()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
+                    .text_color(themed(MUTED))
                     .child("In a git repository, the current branch becomes the first item."),
             );
         let buttons = div()
@@ -956,7 +1111,7 @@ impl PlanSteps {
                     div()
                         .w(px(56.0))
                         .flex_none()
-                        .text_color(rgb(MUTED))
+                        .text_color(themed(MUTED))
                         .child(label.to_string()),
                 )
                 .child(div().flex_1().min_w(px(0.0)).child(value.to_string()))
@@ -975,7 +1130,7 @@ impl PlanSteps {
             .p(px(12.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(label("From the plan"))
             .child(row("Doing", &none(&self.doing)))
             .child(row("Next", &none(&self.next)))
@@ -1072,7 +1227,7 @@ impl Render for HandoffDialog {
                 .child(
                     div()
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(MUTED))
+                        .text_color(themed(MUTED))
                         .child("To do something before the next step, add a step to the plan."),
                 ),
             None => div()
@@ -1086,7 +1241,7 @@ impl Render for HandoffDialog {
                 .child(
                     div()
                         .text_size(px(SIZE_SM))
-                        .text_color(rgb(MUTED))
+                        .text_color(themed(MUTED))
                         .child("To change what the project waits on, use Wait…"),
                 ),
         };
@@ -1189,7 +1344,7 @@ impl Render for NextStepDialog {
             .child(
                 div()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(MUTED))
+                    .text_color(themed(MUTED))
                     .child("It goes right after the step in progress, or before the next one."),
             );
         let buttons = div()
@@ -1263,7 +1418,7 @@ impl Render for PromptDialog {
             .gap(px(8.0))
             .child(
                 div()
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child("Claude starts in a new tab with this prompt. Change it as you like."),
             )
             .child(Textarea::new(&self.prompt));
@@ -1592,7 +1747,7 @@ impl FreezeDialog {
             .p(px(4.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .flex()
             .flex_col()
             .gap(px(2.0));
@@ -1618,7 +1773,7 @@ impl FreezeDialog {
     fn progress_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let DraftState::Running(stage) = self.draft else {
             return match &self.draft {
-                DraftState::Failed(e) => Some(label(e).text_color(rgb(WAIT)).into_any_element()),
+                DraftState::Failed(e) => Some(label(e).text_color(themed(WAIT)).into_any_element()),
                 _ => None,
             };
         };
@@ -1629,7 +1784,7 @@ impl FreezeDialog {
                 .gap(px(6.0))
                 .p(px(12.0))
                 .rounded(px(8.0))
-                .bg(rgb(RAISED))
+                .bg(themed(RAISED))
                 .child(
                     div()
                         .flex()
@@ -1645,12 +1800,12 @@ impl FreezeDialog {
                     div()
                         .h(px(4.0))
                         .rounded(px(2.0))
-                        .bg(rgb(CONTROL_BORDER))
+                        .bg(themed(CONTROL_BORDER))
                         .child(
                             div()
                                 .h_full()
                                 .rounded(px(2.0))
-                                .bg(rgb(ACCENT))
+                                .bg(themed(ACCENT))
                                 .w(relative(self.progress.clamp(0.0, 1.0))),
                         ),
                 )
@@ -1679,7 +1834,7 @@ impl Render for FreezeDialog {
                 .p(px(12.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgb(BORDER))
+                .border_color(themed(BORDER))
                 .child(label(&format!(
                     "Last handoff, {}",
                     text::ago(h.time, Utc::now())
@@ -1687,7 +1842,7 @@ impl Render for FreezeDialog {
                 .children(
                     lines
                         .into_iter()
-                        .map(|l| div().text_color(rgb(SECONDARY)).child(l)),
+                        .map(|l| div().text_color(themed(SECONDARY)).child(l)),
                 )
         });
         let close_tabs = self.close_tabs;

@@ -7,6 +7,10 @@ use forge::config::{
     require_a_forge,
 };
 use serde::Deserialize;
+pub use toml_edit::Value;
+use toml_edit::{DocumentMut, Item, Table, value};
+
+use crate::store;
 
 const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab], [github] and [[forgejo]]. ctx follows PRs, MRs and work
 # items from the ones that are set.
@@ -38,6 +42,12 @@ const DEFAULT_CONFIG: &str = r#"# Fill in any of [ado], [gitlab], [github] and [
 # # Without one, ctx reads public repositories only and cannot post replies.
 # token_env = "CODEBERG_TOKEN"
 # # token_command = "security find-generic-password -s codeberg.org -w"
+
+[app]
+# "system" follows the system's light or dark appearance. "light" and "dark" always use that one.
+appearance = "system"
+# "app" gives the terminals the app's appearance. "dark" keeps them dark.
+terminals = "app"
 
 [workspace]
 # Whether the freeze dialog starts with "close the project's terminals" checked.
@@ -97,6 +107,8 @@ pub struct Config {
     #[serde(default)]
     pub forgejo: Vec<ForgejoConfig>,
     #[serde(default)]
+    pub app: AppConfig,
+    #[serde(default)]
     /// Read from `[workspace]`, or from `[tmux]` in configs written before the ctx app.
     #[serde(alias = "tmux")]
     pub workspace: WorkspaceConfig,
@@ -144,6 +156,54 @@ impl Config {
         }
         Ok(self.import.tools.iter().map(String::as_str).collect())
     }
+}
+
+/// Whether the app is light or dark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    /// The value as the config file has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
+}
+
+/// Whether the app's terminals are light or dark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalColors {
+    /// As the app is.
+    #[default]
+    App,
+    Dark,
+}
+
+impl TerminalColors {
+    /// The value as the config file has it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TerminalColors::App => "app",
+            TerminalColors::Dark => "dark",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub appearance: Appearance,
+    pub terminals: TerminalColors,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -274,9 +334,20 @@ pub fn config_dir() -> PathBuf {
         .join("ctx")
 }
 
+pub fn path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
 pub fn load() -> Result<Config> {
+    let cfg = read()?;
+    check(&cfg, &cfg.path)?;
+    Ok(cfg)
+}
+
+/// The config file's settings, whether or not it names a forge yet.
+pub fn read() -> Result<Config> {
     let dir = config_dir();
-    let path = dir.join("config.toml");
+    let path = path();
     if !path.exists() {
         fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
         fs::write(&path, DEFAULT_CONFIG)
@@ -285,9 +356,45 @@ pub fn load() -> Result<Config> {
     let text =
         fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
     let mut cfg = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
-    check(&cfg, &path)?;
     cfg.path = path;
     Ok(cfg)
+}
+
+/// Changes one setting in the config file and keeps the rest of the file, with its comments, as
+/// it is.
+pub fn set(section: &str, key: &str, to: impl Into<Value>) -> Result<()> {
+    let path = read()?.path;
+    // A config kept elsewhere through a link stays a link.
+    let file = fs::canonicalize(&path).unwrap_or(path);
+    let text =
+        fs::read_to_string(&file).with_context(|| format!("could not read {}", file.display()))?;
+    let text = with_setting(&text, section, key, to.into())?;
+    store::write_atomic(&file, text.as_bytes())
+}
+
+fn with_setting(text: &str, section: &str, key: &str, to: Value) -> Result<String> {
+    let mut doc: DocumentMut = text.parse()?;
+    // The config may still have [workspace] under its old name, and cannot have both.
+    let section = match section {
+        "workspace" if doc.contains_key("tmux") => "tmux",
+        other => other,
+    };
+    let table = doc
+        .entry(section)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_mut()
+        .with_context(|| format!("{section} is not a section"))?;
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            let decor = old.decor().clone();
+            *old = to;
+            *old.decor_mut() = decor;
+        }
+        None => table[key] = value(to),
+    }
+    let text = doc.to_string();
+    parse(&text)?;
+    Ok(text)
 }
 
 /// Fails when the config names no forge or a [[forgejo]] section is incomplete. ctx follows
@@ -331,6 +438,36 @@ group = "group"
         assert_eq!(cfg.claude.summary_model, "haiku");
         assert_eq!(cfg.claude.import_model, "sonnet");
         assert_eq!(cfg.claude.respond_model, "opus");
+    }
+
+    #[test]
+    fn the_app_follows_the_system_unless_told_otherwise() {
+        assert_eq!(parse(GITLAB).unwrap().app, AppConfig::default());
+        let app = parse(DEFAULT_CONFIG).unwrap().app;
+        assert_eq!(app, AppConfig::default());
+        assert_eq!(app.appearance, Appearance::System);
+        for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
+            let text = with_setting("", "app", "appearance", appearance.as_str().into()).unwrap();
+            assert_eq!(parse(&text).unwrap().app.appearance, appearance);
+        }
+        for terminals in [TerminalColors::App, TerminalColors::Dark] {
+            let text = with_setting("", "app", "terminals", terminals.as_str().into()).unwrap();
+            assert_eq!(parse(&text).unwrap().app.terminals, terminals);
+        }
+    }
+
+    #[test]
+    fn changing_a_setting_keeps_the_rest_of_the_file() {
+        let before = "# mine\n[tmux]\n# why\nclose_on_freeze = true # for now\n\n[watch]\n";
+        let after = with_setting(before, "workspace", "close_on_freeze", false.into()).unwrap();
+        assert_eq!(after, before.replace("true", "false"));
+        let after = with_setting(before, "app", "appearance", "light".into()).unwrap();
+        assert_eq!(after, format!("{before}\n[app]\nappearance = \"light\"\n"));
+    }
+
+    #[test]
+    fn a_setting_the_config_would_not_take_is_refused() {
+        assert!(with_setting(GITLAB, "app", "appearance", "pink".into()).is_err());
     }
 
     #[test]

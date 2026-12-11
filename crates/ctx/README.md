@@ -84,6 +84,7 @@ them without thawing. Notes and PRs still open in tabs, and the saved layout sta
 | Keys | What they do |
 | ---- | ------------ |
 | ⌘K or ⇧ ⇧ | Open the command palette |
+| ⌘, | Open Settings |
 | ⌘N | Make a project |
 | ⌘T | Open a terminal in the current tab's directory |
 | ⌘⇧T | Open a Claude tab in the project directory |
@@ -179,6 +180,19 @@ A GitHub PR is named `owner/repo#12` and a Forgejo PR `Codeberg:owner/repo#12`, 
 is the `name` of its `[[forgejo]]` section. Their URLs work as well. A Forgejo instance without a
 token shows public repositories only, cannot post replies, and finds none of your PRs for the home
 screen.
+In the app, ⌘, opens Settings, which saves to the same file and keeps its comments:
+
+| Setting | In the file | What it does |
+| ------- | ----------- | ------------ |
+| App | `appearance` in `[app]` | `system` (the default) follows the system's light or dark appearance, and `light` and `dark` always use that one |
+| Terminals | `terminals` in `[app]` | `app` (the default) matches the app, and `dark` keeps terminals dark |
+| Start with closing the project's tabs checked | `close_on_freeze` in `[workspace]` | Sets how the freeze dialog starts |
+| Have Claude suggest a summary afterward | `summarize_on_freeze` in `[claude]` | Writes a suggested summary after each freeze |
+
+A change in Settings takes effect at once. After you edit the file yourself, start ctx again. A
+program that is running in a terminal when the appearance changes may keep the colors it started
+with.
+
 The `[workspace]` section was called `[tmux]` before, and ctx still reads it under that name.
 
 To let Claude Code sessions clear waits, merge the output of `ctx hooks` into the

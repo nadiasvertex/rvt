@@ -88,14 +88,14 @@ impl Render for NoteView {
             .px(px(20.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(themed(BORDER))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .truncate()
                     .text_size(px(SIZE_SM))
-                    .text_color(rgb(SECONDARY))
+                    .text_color(themed(SECONDARY))
                     .child(self.path.to_string_lossy().into_owned()),
             )
             .child(button("note-edit", "Open in editor").on_click(cx.listener(
@@ -106,7 +106,7 @@ impl Render for NoteView {
         let body = match &self.note {
             None => div()
                 .p(px(24.0))
-                .text_color(rgb(SECONDARY))
+                .text_color(themed(SECONDARY))
                 .child("This note could not be read. It may have been moved or deleted."),
             Some(note) => {
                 let mut meta = vec![text::note_source(&note.source)];
@@ -132,14 +132,14 @@ impl Render for NoteView {
                             .child(
                                 div()
                                     .text_size(px(SIZE_SM))
-                                    .text_color(rgb(SECONDARY))
+                                    .text_color(themed(SECONDARY))
                                     .child(meta.join(" · ")),
                             )
                             .when(!note.link.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .text_size(px(SIZE_SM))
-                                        .text_color(rgb(ACCENT))
+                                        .text_color(themed(ACCENT))
                                         .truncate()
                                         .child(note.link.clone()),
                                 )
@@ -158,7 +158,7 @@ impl Render for NoteView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
+            .bg(themed(BACKGROUND))
             .child(toolbar)
             .child(
                 div()

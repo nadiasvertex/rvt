@@ -76,12 +76,12 @@ pub const PLAN: IconName = IconName::ListChecks;
 pub const UNFILED: IconName = IconName::Inbox;
 
 /// An icon at a size, in a color.
-pub fn icon(name: IconName, size: f32, color: u32) -> Svg {
+pub fn icon(name: IconName, size: f32, color: Color) -> Svg {
     svg()
         .path(name.path())
         .flex_none()
         .size(px(size))
-        .text_color(rgb(color))
+        .text_color(themed(color))
 }
 
 /// What kind of thing an item is: a PR, an MR, a work item, a branch, a file or a link.
@@ -114,7 +114,7 @@ pub fn wait(condition: &Condition) -> IconName {
 }
 
 /// A sidebar group's icon and color, which the home view's matching section shares.
-pub fn group(group: Group) -> (IconName, u32) {
+pub fn group(group: Group) -> (IconName, Color) {
     match group {
         Group::Live => (IconName::Activity, LIVE),
         Group::Ready => (IconName::BellRing, ACCENT),
@@ -124,7 +124,7 @@ pub fn group(group: Group) -> (IconName, u32) {
 }
 
 /// A sidebar section's icon and color, which the home view's matching section shares.
-pub fn section(section: Section) -> (IconName, u32) {
+pub fn section(section: Section) -> (IconName, Color) {
     match section {
         Section::Ready => group(Group::Ready),
         Section::NeedsStep => (IconName::Circle, MUTED),
@@ -133,7 +133,7 @@ pub fn section(section: Section) -> (IconName, u32) {
 }
 
 /// A journal entry's icon and color, from the heading ctx wrote for it.
-pub fn entry(heading: &str) -> (IconName, u32) {
+pub fn entry(heading: &str) -> (IconName, Color) {
     if heading.starts_with("frozen Claude session") && heading.ends_with(" lost") {
         return (IconName::TriangleAlert, BAD);
     }

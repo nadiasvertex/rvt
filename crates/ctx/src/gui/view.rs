@@ -458,7 +458,7 @@ impl Render for TerminalView {
         div()
             .size_full()
             .p(px(PADDING))
-            .bg(hsla(palette::BACKGROUND))
+            .bg(hsla(palette::background()))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -542,7 +542,7 @@ impl Frame {
             let extent = size(shaped.width.max(self.cell_width), self.line_height);
             window.paint_quad(fill(
                 Bounds::new(*origin, extent),
-                hsla(palette::BACKGROUND),
+                hsla(palette::background()),
             ));
             let _ = shaped.paint(*origin, self.line_height, TextAlign::Left, None, window, cx);
         }
@@ -607,19 +607,16 @@ fn layout(
             std::mem::swap(&mut fg, &mut bg);
         }
         if cell.flags.contains(Flags::DIM) {
-            fg = Rgb {
-                r: (fg.r as u16 * 2 / 3) as u8,
-                g: (fg.g as u16 * 2 / 3) as u8,
-                b: (fg.b as u16 * 2 / 3) as u8,
-            };
+            fg = palette::dim(fg, bg);
         }
         if selection.is_some_and(|s| s.contains(indexed.point)) {
-            bg = palette::SELECTION;
+            bg = palette::selection();
         }
         if block_cursor && indexed.point == cursor.point {
             bg = palette::named(NamedColor::Cursor, colors);
             fg = palette::named(NamedColor::Background, colors);
         }
+        fg = palette::readable(cell.c, fg, bg);
         if bg != palette::named(NamedColor::Background, colors) {
             match backgrounds.last_mut() {
                 Some((l, c, w, color)) if *l == line && *c + *w == column && *color == bg => {
