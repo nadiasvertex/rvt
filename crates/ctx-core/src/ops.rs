@@ -341,6 +341,54 @@ pub fn mark_claude_thawed(slug: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes Claude sessions that no longer run: hands the files Claude keeps of each to `trash`,
+/// then drops the session from every project. `default_config` is the Claude config directory
+/// of a session recorded without one.
+pub fn delete_claudes(
+    sessions: &[ClaudeSession],
+    default_config: Option<PathBuf>,
+    trash: &dyn Fn(&[PathBuf]) -> Result<()>,
+) -> Result<()> {
+    let projects = store::list();
+    let dirs = claude_config_dirs(default_config.clone(), &projects);
+    if let Some(s) = sessions.iter().find(|s| live::is_running(&dirs, &s.id)) {
+        bail!("Claude session {} is still running", s.label());
+    }
+    let mut files = Vec::new();
+    for session in sessions {
+        let mut session = session.clone();
+        session.config_dir = session.config_dir.or_else(|| default_config.clone());
+        if let Some(transcript) = session.transcript() {
+            // Claude keeps what subagents and large outputs wrote in a directory beside it.
+            let beside = transcript.with_extension("");
+            files.push(transcript);
+            files.extend(Some(beside).filter(|d| d.is_dir()));
+        }
+    }
+    if !files.is_empty() {
+        trash(&files)?;
+    }
+    let deleted = |s: &ClaudeSession| sessions.iter().any(|d| d.id == s.id);
+    for p in projects
+        .iter()
+        .filter(|p| p.claude_sessions.iter().any(deleted))
+    {
+        store::update(&p.slug, |p| p.claude_sessions.retain(|s| !deleted(s)))?;
+    }
+    store::commit(match sessions.len() {
+        1 => "Delete a Claude session",
+        _ => "Delete Claude sessions",
+    });
+    Ok(())
+}
+
+/// Moves files to the macOS Trash.
+pub fn trash(files: &[PathBuf]) -> Result<()> {
+    let mut command = std::process::Command::new("/usr/bin/trash");
+    forge::exec::run_with(command.args(files), None)?;
+    Ok(())
+}
+
 /// How long `end_claude` waits for each way of ending Claude to work.
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -725,8 +773,6 @@ pub fn dismiss(slug: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Rewrites what the user is doing and the next step. The last handoff takes the same text, so
-/// a field cleared here stays clear rather than showing the handoff's text again.
 /// The Left off note for `text`, naming the active plan's current step. Empty text is none.
 fn left_off(text: &str, plan: Option<&Plan>) -> Option<store::LeftOff> {
     let text = text.trim();
@@ -753,6 +799,24 @@ pub fn set_left_off(slug: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Sets what to do next: adds a step to the active plan after the step in progress, or rewrites
+/// the next step of a project with no plan.
+pub fn set_next(slug: &str, text: &str, stamp: &Stamp) -> Result<()> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        bail!("say what to do next");
+    }
+    match crate::planning::active(slug) {
+        Some(plan) => {
+            crate::planning::change(slug, &plan.slug, stamp, |p| p.add_next(&text, ""))?;
+            Ok(())
+        }
+        None => set_handoff(slug, &store::load(slug)?.written_doing(), &text),
+    }
+}
+
+/// Rewrites what the user is doing and the next step. The last handoff takes the same text, so
+/// a field cleared here stays clear rather than showing the handoff's text again.
 pub fn set_handoff(slug: &str, doing: &str, next: &str) -> Result<()> {
     let (doing, next) = (doing.trim().to_string(), next.trim().to_string());
     store::update(slug, |p| {
@@ -1449,6 +1513,89 @@ mod tests {
             "Left off: tests red, uncommitted"
         );
         assert!(matches!(plan.steps[0].status, StepStatus::Blocked { .. }));
+    }
+
+    #[test]
+    fn what_is_next_goes_in_the_plan_or_in_the_project() {
+        let _home = TempHome::new("ops-next");
+        store::create("Work", None).unwrap();
+        set_handoff("work", "the parser", "old").unwrap();
+        set_next("work", " Fix\n the lexer ", &user()).unwrap();
+        let project = store::load("work").unwrap();
+        assert_eq!(project.written_next(), "Fix the lexer");
+        assert_eq!(project.written_doing(), "the parser");
+        assert!(set_next("work", " ", &user()).is_err());
+
+        crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        set_next("work", "Ask jdoe", &user()).unwrap();
+        let plan = crate::planning::active("work").unwrap();
+        assert_eq!(plan.current().unwrap().title, "Ask jdoe");
+    }
+
+    /// A session of `project` whose transcript is under `config`.
+    fn session_in(config: &Path, id: &str) -> ClaudeSession {
+        let dir = config.join("projects").join("-src");
+        std::fs::create_dir_all(dir.join(id)).unwrap();
+        std::fs::write(dir.join(format!("{id}.jsonl")), "{}").unwrap();
+        ClaudeSession {
+            id: id.into(),
+            started: Utc::now(),
+            cwd: None,
+            terminal: None,
+            config_dir: None,
+            name: None,
+            frozen: None,
+        }
+    }
+
+    #[test]
+    fn deleting_a_claude_session_trashes_its_files_and_leaves_the_others() {
+        let home = TempHome::new("ops-delete-claude");
+        let config = home.dir.join("claude");
+        let (old, kept) = (session_in(&config, "old"), session_in(&config, "kept"));
+        for name in ["Work", "Play"] {
+            let project = store::create(name, None).unwrap();
+            store::update(&project.slug, |p| {
+                p.claude_sessions = vec![old.clone(), kept.clone()]
+            })
+            .unwrap();
+        }
+        let trashed = std::cell::RefCell::new(Vec::new());
+        let trash = |files: &[PathBuf]| {
+            trashed.borrow_mut().extend_from_slice(files);
+            Ok(())
+        };
+        delete_claudes(std::slice::from_ref(&old), Some(config.clone()), &trash).unwrap();
+        let dir = config.join("projects").join("-src");
+        assert_eq!(*trashed.borrow(), [dir.join("old.jsonl"), dir.join("old")]);
+        for slug in ["work", "play"] {
+            assert_eq!(store::load(slug).unwrap().claude_sessions, [kept.clone()]);
+        }
+
+        // One that cannot be trashed stays, so the user can try again.
+        let fails = |_: &[PathBuf]| bail!("no");
+        assert!(delete_claudes(std::slice::from_ref(&kept), Some(config), &fails).is_err());
+        assert_eq!(store::load("work").unwrap().claude_sessions, [kept]);
+    }
+
+    #[test]
+    fn a_running_claude_session_is_not_deleted() {
+        let home = TempHome::new("ops-delete-running");
+        let config = home.dir.join("claude");
+        let session = session_in(&config, "busy");
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let record = format!(
+            r#"{{"pid":{},"sessionId":"busy","kind":"bg","startedAt":{}}}"#,
+            child.id(),
+            Utc::now().timestamp_millis() + 1000
+        );
+        std::fs::write(config.join("sessions").join("1.json"), record).unwrap();
+        let trash = |_: &[PathBuf]| -> Result<()> { panic!("trashed a running session") };
+        let result = delete_claudes(&[session], Some(config), &trash);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(result.unwrap_err().to_string().contains("still running"));
     }
 
     #[test]

@@ -91,7 +91,7 @@ impl Action {
             Action::Done => "Mark the project done",
             Action::NewTerminal => "New terminal",
             Action::NewClaude => "New Claude tab",
-            Action::NewBriefedClaude => "New Claude tab with the project's context",
+            Action::NewBriefedClaude => "Catch me up with Claude",
             Action::RenameTab => "Rename the tab",
             Action::CloseTab => "Close the tab",
             Action::TogglePanel => "Show or hide the panel",
@@ -100,7 +100,7 @@ impl Action {
             Action::EditHandoff => "Edit the handoff",
             Action::AddItem => "Add an item to the project",
             Action::OpenPlan => "Open the plan",
-            Action::ContinuePlan => "Continue the plan in Claude",
+            Action::ContinuePlan => "Start the plan's next step in Claude",
         }
     }
 

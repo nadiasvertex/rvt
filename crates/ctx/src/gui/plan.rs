@@ -34,9 +34,6 @@ const GUTTER_MAX: f32 = 90.0;
 /// The column at the gutter's left edge where the marker points at the current step.
 const MARKER_WIDTH: f32 = 12.0;
 
-/// What Claude is asked when the user continues the plan from the app.
-pub const CONTINUE_PROMPT: &str = "Continue the active plan from its current step.";
-
 /// What a plan tab asks of the workspace.
 pub enum PlanEvent {
     /// Show the plan's Markdown file in a tab.
@@ -202,7 +199,7 @@ impl PlanView {
         }
         if !plan.status.is_closed() {
             actions = actions.child(
-                primary("plan-continue", "Continue in Claude")
+                primary("plan-continue", "Start in Claude")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(PlanEvent::Continue))),
             );
         }

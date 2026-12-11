@@ -15,10 +15,10 @@ project that Home shows as Up next.
 2. **Add what belongs to it.** Press ⌘⇧A to add its work items, PRs and MRs. Claude adds the ones
    it creates.
 3. **Plan it.** Press ⌘⇧T for a Claude tab and approve a plan in plan mode, which becomes the
-   project's plan. For a small job, skip the plan and use Edit beside Handoff to write the next
-   step.
-4. **Work.** Choose Continue in Claude under the plan's next step. Claude marks steps finished and
-   writes the journal, so you don't keep notes on progress.
+   project's plan. For a small job, skip the plan and write one next step.
+4. **Work.** If you know what to do, choose Start in Claude. If you're not sure, choose Catch me
+   up, and Claude checks where things stand and offers what to do next. Claude marks steps
+   finished and writes the journal, so you don't keep notes on progress.
 5. **Set a wait when you need something from someone else.** Press Wait… and pick the review, build
    or date. ctx watches for it. With a plan only the current step waits, and the project stays in
    Ready while another step can be done.
@@ -34,9 +34,9 @@ shows under Waiting, and comes back to Ready when Claude stops.
 | -- | --- |
 | Stop until something happens, and keep the tabs | Wait… |
 | Put the project away and close its tabs | Freeze… |
-| Do something before the plan's next step | Do something else first… |
-| Change what comes next in a project with no plan | Edit, beside Handoff |
-| Record something the plan doesn't say, such as work half done | Left off, in Edit or Freeze… |
+| Find out where you are and what to do next | Catch me up, or ⌘⇧C |
+| Do something other than the next step | Change…, beside Next |
+| Record something the plan doesn't say, such as work half done | Edit the handoff in the palette, or Freeze… |
 
 The rest of this page is reference.
 
@@ -88,6 +88,7 @@ them without thawing. Notes and PRs still open in tabs, and the saved layout sta
 | ⌘N | Make a project |
 | ⌘T | Open a terminal in the current tab's directory |
 | ⌘⇧T | Open a Claude tab in the project directory |
+| ⌘⇧C | Have Claude catch you up in a new tab |
 | ⌘W | Close the tab |
 | ⌘⇧W | Wait on the current tab: a Claude tab waits for that session to stop or ask for input, and a PR or MR tab waits for any activity on it. A terminal or note tab opens the wait dialog. |
 | ⌘⇧[ and ⌘⇧] | Move between tabs |
@@ -99,7 +100,7 @@ teal while Claude works, as the panel's Claude sessions do. Double-click a tab t
 it, and clear the name to go back. Every terminal has `CTX_PROJECT` and `CTX_TERMINAL` set, so the
 Claude hooks and the commands below know which project and terminal they run in.
 
-The panel has the handoff, what changed since you left, items, Claude sessions, notes and the
+The panel has what to do next, the notes from last time, what changed since you left, items, Claude sessions, notes and the
 journal, with buttons to freeze, thaw, set a wait on, or finish the project. Merged and closed
 items fold into one line under the open ones, which names them. Clicking a PR or MR opens it in a
 tab, clicking a file shows it in a tab, with Markdown rendered and other text shown as code, and
@@ -109,13 +110,23 @@ frozen one resumes it in a new Claude tab. A session is listed by the name you g
 Claude gave it, or its first prompt. The three newest sessions of the last week that ended
 without being frozen, such as when the app quit, are listed too and resume the same way.
 
-Edit beside the handoff, or Edit the handoff in the palette, changes what you are doing and the
-next step without freezing the project.
+The × on a session that isn't running deletes it, and Delete ended… deletes every ended session
+of the project that isn't frozen. Deleting moves Claude's transcript to the Trash and takes the
+session off the list.
 
-Ask Claude to do this…, under the next step of a live project, shows a prompt that asks Claude
-to take that step. The prompt lists the project's items and files and tells Claude to use the
-`ctx` skill (see Setup) to find out more. You can change it before Send to Claude starts Claude
-with it in a new tab of the project.
+Next, at the top of the panel, shows one thing to do: the plan's current step, or the first
+sentence of the next step you wrote. It reads Now while a step is in progress.
+
+- **Start in Claude** opens a Claude tab that takes the step, after checking that it still makes
+  sense. It reads Go to Claude while a Claude session runs in a tab of the project, and shows
+  that tab. A project must be live to start.
+- **Catch me up** opens a Claude tab that looks at the project's PRs, work items and branches,
+  says where you are in a sentence, and offers up to three things to do. Type a number, and
+  Claude records the choice in ctx and does it.
+- **Change…** sets something else to do next. With a plan, it adds a step to the plan.
+
+Notes from last time, under it, unfolds to what you or Claude wrote when you last left the
+project. Edit the handoff in the palette changes it without freezing the project.
 
 The wait dialog lists what ctx can watch: any activity, CI or a merge on each open PR or MR, any
 activity on or the end of each open work item, a Claude session stopping, and a few times. The

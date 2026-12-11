@@ -74,6 +74,34 @@ pub fn ended(session: &LiveSession) -> bool {
     !session.file.is_file() || !process_starts().contains_key(&session.pid)
 }
 
+/// Whether a process still runs the session, in a terminal or in the background.
+pub fn is_running(config_dirs: &[PathBuf], id: &str) -> bool {
+    let started = process_starts();
+    config_dirs
+        .iter()
+        .flat_map(|dir| read_registry(&dir.join("sessions")))
+        .filter_map(|(_, text)| serde_json::from_str::<Record>(&text).ok())
+        .any(|record| record.session_id.as_deref() == Some(id) && runs(&record, &started))
+}
+
+/// Whether the process that wrote the record still runs. A file left by a killed process, or by
+/// a process whose pid was reused, fails the start time check. Either recorded start time may
+/// match: `procStart` is local time, which differs when ctx and Claude run in different time
+/// zones, and `startedAt` is taken a little after the process starts.
+fn runs(record: &Record, started: &HashMap<u32, Started>) -> bool {
+    let Some(process) = record.pid.and_then(|pid| started.get(&pid)) else {
+        return false;
+    };
+    let same_text = record
+        .proc_start
+        .as_deref()
+        .is_some_and(|t| t.trim() == process.text);
+    let same_epoch = record
+        .started_at
+        .is_some_and(|ms| (0..=START_SLACK_SECS).contains(&(ms / 1000 - process.epoch)));
+    same_text || same_epoch
+}
+
 fn read_registry(dir: &Path) -> Vec<(PathBuf, String)> {
     fs::read_dir(dir)
         .into_iter()
@@ -85,25 +113,14 @@ fn read_registry(dir: &Path) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// A live interactive session from one registry file. A file left by a killed process, or by
-/// a process whose pid was reused, fails the start time check. Either recorded start time may
-/// match: `procStart` is local time, which differs when ctx and Claude run in different time
-/// zones, and `startedAt` is taken a little after the process starts.
+/// A live interactive session from one registry file.
 fn parse(file: &Path, text: &str, started: &HashMap<u32, Started>) -> Option<LiveSession> {
     let record: Record = serde_json::from_str(text).ok()?;
     if record.kind.as_deref() != Some("interactive") {
         return None;
     }
     let pid = record.pid?;
-    let process = started.get(&pid)?;
-    let same_text = record
-        .proc_start
-        .as_deref()
-        .is_some_and(|t| t.trim() == process.text);
-    let same_epoch = record
-        .started_at
-        .is_some_and(|ms| (0..=START_SLACK_SECS).contains(&(ms / 1000 - process.epoch)));
-    if !same_text && !same_epoch {
+    if !runs(&record, started) {
         return None;
     }
     let status = match record.status.as_deref() {

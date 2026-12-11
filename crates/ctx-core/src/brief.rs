@@ -379,12 +379,13 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
     let planned = crate::planning::active(slug).is_some();
     let what = if planned {
         "The project follows the active plan below, which already records the step in progress \
-         and the next step. Write where the user left off, in one to three plain sentences: only \
-         what the plan does not record, such as work half done, uncommitted changes, a failing \
+         and the next step. Write where the user left off, in one plain sentence of at most 25 \
+         words: only what the plan does not record, such as work half done, uncommitted changes, a failing \
          test or a thread to pick up. Leave doing and next empty."
     } else {
-        "Write what they were doing, in one or two plain sentences, and the next step, in one \
-         sentence. Leave left_off empty."
+        "Write what they were doing, in one plain sentence of at most 25 words. Write the next \
+         step as a single action in at most 12 words that start with a verb, such as `Get PR \
+         4711 reviewed`, with no reasons or later steps. Leave left_off empty."
     };
     let prompt = format!(
         "The user is setting this project aside and needs a handoff for when they come back. \

@@ -6,6 +6,16 @@ use std::fmt::Write as _;
 use crate::item::ItemRef;
 use crate::store::{self, Project};
 
+/// Keeps Claude from working on a step that events have overtaken.
+const CHECK_FIRST: &str = "First check that it still makes sense: look at the state of the PRs, \
+     work items and branches it touches. If something has changed, tell me in a line or two what \
+     you would do instead and stop there.";
+
+/// A prompt that asks Claude to take the active plan's current step.
+pub fn plan_step() -> String {
+    format!("Continue the active plan from its current step. {CHECK_FIRST}")
+}
+
 /// A prompt that asks Claude to take `step` on the project, with pointers to the project's
 /// items and files and a directive to use the `ctx` skill.
 pub fn next_step(project: &Project, step: &str) -> String {
@@ -14,6 +24,8 @@ pub fn next_step(project: &Project, step: &str) -> String {
         project.name,
         step.trim()
     );
+    out.push_str(CHECK_FIRST);
+    out.push_str("\n\n");
     out.push_str(
         "## About the project\n\n\
          I track this project with ctx. Use the ctx skill to find out more about it before you \
@@ -36,11 +48,40 @@ pub fn next_step(project: &Project, step: &str) -> String {
     out
 }
 
-/// The first prompt of a session that holds a briefing: a recap the user can check before they
-/// say what to do.
-pub const RECAP: &str = "In a few short lines, tell me where this project stands, from what ctx \
-     gave you: what I am doing, the current or next step, and anything it is waiting on or \
-     blocked by. Do not look anything else up or change anything. Then ask me what to do.";
+/// The first prompt of a session that holds a briefing, which says how to answer it.
+pub const CATCH_UP: &str = "Catch me up.";
+
+/// How a session that holds a briefing answers `CATCH_UP`.
+const CATCH_UP_RULES: &str = "\
+## When the user says \"Catch me up\"
+
+The user does not know where the project stands or what to do next. Tell them in a few seconds \
+of reading.
+
+1. Check what is true now. What ctx gave you may be out of date, above all the next step and \
+where the user left off. Look up only the few PRs, MRs, work items and branches that bear on \
+what to do next, all at once and at most five. Give each command a timeout of 15 seconds, and go \
+by what ctx gave you when one doesn't answer in time, without running it again. Read only: \
+change nothing yet.
+2. Answer in exactly this form, with nothing before or after it:
+
+   **You're here:** <one sentence on where the work stands now>
+
+   **Do next:**
+   1. <the best thing to do>
+
+   **Or:**
+   2. <another choice>
+   3. <another choice>
+
+   Each choice is something you can do, in at most 12 words that start with a verb and name the \
+PR, work item or step. Give one to three. When the best thing is to wait on someone, say so: \
+\"Wait for the review of PR 4711 and switch projects\".
+3. Stop there. The user answers with a number or in their own words.
+4. Record the choice in ctx, so the app shows it: `ctx plan start <step>` for a step of the \
+active plan, `ctx next \"<choice>\"` for anything else, or `ctx wait <condition>` for a wait \
+(`ctx plan block <step> <condition>` with a plan). Then do it, without asking again.
+";
 
 /// The most journal entries a briefing gives, newest last.
 const JOURNAL_ENTRIES: usize = 6;
@@ -87,6 +128,8 @@ pub fn briefing(project: &Project) -> String {
     }
     out.push('\n');
     out.push_str(&files(project));
+    out.push('\n');
+    out.push_str(CATCH_UP_RULES);
     out
 }
 
@@ -195,6 +238,7 @@ mod tests {
         );
         for expected in [
             "Use the ctx skill",
+            CHECK_FIRST,
             "What I am doing: Reworking the tokenizer",
             "- PR 4711 (`pr:4711`)",
             "- work item 98 (`wi:98`)",
@@ -252,6 +296,13 @@ mod tests {
                 "missing {expected:?} in:\n{briefing}"
             );
         }
+        assert!(
+            briefing.contains(&format!(
+                "## When the user says \"{}\"",
+                CATCH_UP.trim_end_matches('.')
+            )),
+            "{briefing}"
+        );
         assert!(!briefing.contains("body 2"), "{briefing}");
         assert!(
             briefing.find("entry 3") < briefing.find("entry 8"),

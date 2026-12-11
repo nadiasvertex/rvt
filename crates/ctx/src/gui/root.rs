@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Utc};
 use ctx_core::config::Config;
 use ctx_core::item::{ItemRef, Tone};
-use ctx_core::live::Status;
+use ctx_core::live::{LiveSession, Status};
 use ctx_core::next::News;
 use ctx_core::ops;
 use ctx_core::order::{self, Group, Section};
-use ctx_core::plan::{Author, Plan, Stamp, Step, StepId, StepStatus};
-use ctx_core::store::{Project, State};
+use ctx_core::plan::{Author, Plan, Stamp, StepId, StepStatus};
+use ctx_core::store::{ClaudeSession, Project, State};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
@@ -23,10 +23,9 @@ use super::bridge::{self, Bridge, Command};
 use super::commands::{Action, Choice, DoubleShift, Listed, Palette, PaletteEvent};
 use super::dialogs::{
     self, AddItemDialog, ConfirmDialog, DialogEvent, FreezeDialog, HandoffDialog, NewProjectDialog,
-    NextStepDialog, Pick, PickDialog, PromptDialog, SettingsDialog, WaitDialog,
+    NextStepDialog, Pick, PickDialog, SettingsDialog, WaitDialog,
 };
 use super::icons::{self, icon};
-use super::plan::CONTINUE_PROMPT;
 use super::snapshot::{JournalEntry, Snapshot, fingerprint};
 use super::text;
 use super::theme::*;
@@ -153,6 +152,8 @@ pub struct Root {
     closed_items_open: bool,
     /// Whether the panel folds its items away under their heading.
     items_folded: bool,
+    /// Whether the panel shows the notes from the last time the user worked on the project.
+    notes_open: bool,
     /// The kind of item the panel lists, by `ItemRef::kind_label`, or `None` for every kind.
     item_kind: Option<&'static str>,
     since_open: bool,
@@ -262,6 +263,7 @@ impl Root {
                                     Ok("freeze") => root.freeze(&slug, window, cx),
                                     Ok("wait") => root.wait(&slug, window, cx),
                                     Ok("new") => root.new_project(window, cx),
+                                    Ok("next") => root.change_next(&slug, window, cx),
                                     Ok("settings") => root.settings(window, cx),
                                     Ok("palette") => root.open_palette(window, cx),
                                     _ => {}
@@ -321,6 +323,7 @@ impl Root {
             journal_open,
             closed_items_open: false,
             items_folded: false,
+            notes_open: false,
             item_kind: None,
             since_open: false,
             since_groups_open: BTreeSet::new(),
@@ -353,6 +356,7 @@ impl Root {
         self.closed_items_open = false;
         self.item_kind = None;
         self.since_open = false;
+        self.notes_open = false;
         self.since_groups_open.clear();
         // Leaving a project records the visit, so "since you left" starts from now.
         if let Some(from) = self.selected.clone().filter(|f| Some(f) != slug.as_ref()) {
@@ -478,11 +482,6 @@ impl Root {
                 if let Some(run) = run {
                     run(root, i, window, cx);
                 }
-            }
-            DialogEvent::SendToClaude { slug, prompt } => {
-                let (slug, prompt) = (slug.clone(), prompt.clone());
-                root.close_dialog(window, cx);
-                root.send_to_claude(&slug, prompt, window, cx);
             }
             DialogEvent::Home(note) => {
                 let note = note.clone();
@@ -690,7 +689,7 @@ impl Root {
             (Action::AddItem, Some(s)) => self.add_to_project(&s, window, cx),
             (Action::EditHandoff, Some(s)) => self.edit_handoff(&s, window, cx),
             (Action::OpenPlan, Some(_)) => self.open_plan(window, cx),
-            (Action::ContinuePlan, Some(s)) => self.continue_plan(&s, window, cx),
+            (Action::ContinuePlan, Some(s)) => self.start_plan(&s, window, cx),
             (Action::ShowJournal, Some(_)) => {
                 self.journal_open = true;
                 if !self.panel_open {
@@ -872,29 +871,36 @@ impl Root {
         self.show_dialog(dialog, window, cx);
     }
 
-    fn add_next_step(
-        &mut self,
-        slug: &str,
-        plan: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn change_next(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.load(slug, cx) else {
             return;
         };
-        let plan = plan.to_string();
-        let dialog = cx.new(|cx| NextStepDialog::new(project, plan, window, cx));
+        let plan = self.snapshot.plans.get(slug).cloned();
+        let dialog = cx.new(|cx| NextStepDialog::new(project, plan.as_ref(), window, cx));
         self.show_dialog(dialog, window, cx);
     }
 
-    /// Shows the prompt that hands the project's next step to Claude, for the user to check.
-    fn ask_claude(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows the tab where Claude runs in the project, or else starts Claude on what is next.
+    fn start(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.load(slug, cx) else {
             return;
         };
-        let step = project.written_next();
-        let dialog = cx.new(|cx| PromptDialog::new(project, &step, window, cx));
-        self.show_dialog(dialog, window, cx);
+        if let Some(tab) = self.claude_tab(&project, cx) {
+            self.show_terminal(&tab, window, cx);
+        } else if self.snapshot.plans.contains_key(slug) {
+            self.start_plan(slug, window, cx);
+        } else {
+            let prompt = ctx_core::prompt::next_step(&project, &project.written_next());
+            self.send_to_claude(slug, prompt, window, cx);
+        }
+    }
+
+    /// Has Claude say where the project stands and offer what to do next, in a new tab.
+    fn catch_up(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_workspace_of(slug, window, cx);
+        if let Some(ws) = self.workspaces.get(slug).cloned() {
+            ws.update(cx, |ws, cx| ws.new_briefed_claude(window, cx));
+        }
     }
 
     /// Starts Claude with the prompt in a new tab of the project's workspace.
@@ -1088,8 +1094,8 @@ impl Root {
     }
 
     /// Starts Claude on the current step of the project's active plan.
-    fn continue_plan(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_to_claude(slug, CONTINUE_PROMPT.to_string(), window, cx);
+    fn start_plan(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_to_claude(slug, ctx_core::prompt::plan_step(), window, cx);
     }
 
     fn open_file(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1108,7 +1114,7 @@ impl Root {
     /// Resumes a frozen Claude session in a new tab of the selected project.
     fn resume_session(
         &mut self,
-        session: &ctx_core::store::ClaudeSession,
+        session: &ClaudeSession,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1121,6 +1127,80 @@ impl Root {
         self.run_op("mark the Claude session resumed", cx, move |_| {
             ops::mark_claude_thawed(&slug, &id)
         });
+    }
+
+    fn confirm_delete_sessions(
+        &mut self,
+        sessions: Vec<ClaudeSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = sessions.len();
+        let lines = vec![
+            "ctx moves their transcripts to the Trash, so they can no longer be resumed.".into(),
+            "Sessions that are running or frozen stay.".into(),
+        ];
+        self.confirm(
+            format!("Delete {count} ended Claude sessions?"),
+            lines,
+            "Delete",
+            Box::new(move |root, _, cx| root.delete_sessions(sessions, cx)),
+            window,
+            cx,
+        );
+    }
+
+    /// Deletes Claude sessions that no longer run.
+    fn delete_sessions(&mut self, sessions: Vec<ClaudeSession>, cx: &mut Context<Self>) {
+        let done = match sessions.as_slice() {
+            [one] => format!(
+                "Deleted {}. Its transcript is in the Trash.",
+                self.session_name(one)
+            ),
+            many => format!(
+                "Deleted {} Claude sessions. Their transcripts are in the Trash.",
+                many.len()
+            ),
+        };
+        let config_dir = self.claude.config_dir.clone();
+        let task =
+            cx.background_spawn(
+                async move { ops::delete_claudes(&sessions, config_dir, &ops::trash) },
+            );
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let note = match task.await {
+                Ok(()) => done,
+                Err(e) => format!("Could not delete: {e:#}"),
+            };
+            let _ = this.update(cx, |root, cx| root.toast(note, cx));
+        })
+        .detach();
+    }
+
+    /// Deletes the session in its row. The Trash keeps the transcript, so it asks nothing first.
+    fn delete_session_button(
+        &self,
+        session: &ClaudeSession,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let session = session.clone();
+        div()
+            .id(SharedString::from(format!("session-{}-delete", session.id)))
+            .flex_none()
+            .size(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_color(themed(MUTED))
+            .cursor_pointer()
+            .hover(|s| s.bg(themed(SELECTED)).text_color(themed(BAD)))
+            .tooltip(|window, cx| Tooltip::new("Delete this session").build(window, cx))
+            .on_click(cx.listener(move |root, _, _, cx| {
+                cx.stop_propagation();
+                root.delete_sessions(vec![session.clone()], cx);
+            }))
+            .child("×")
     }
 
     /// Opens an item in the browser.
@@ -1152,7 +1232,7 @@ impl Root {
                 primary("act-thaw", "Thaw")
                     .on_click(cx.listener(move |root, _, window, cx| root.thaw(&a, window, cx)))
             } else {
-                primary("act-freeze", "Freeze…")
+                button("act-freeze", "Freeze…")
                     .on_click(cx.listener(move |root, _, window, cx| root.freeze(&a, window, cx)))
             })
             .child(
@@ -1702,21 +1782,12 @@ impl Root {
                     )))
                 }
                 Some(News::Cleared { .. }) | None if next.is_some() => {
-                    let planned = plan.is_some();
-                    let label = if planned {
-                        "Continue in Claude"
-                    } else {
-                        "Ask Claude to do this…"
-                    };
+                    let label = start_label(self.claude_tab(p, cx).is_some());
                     buttons
                         .child(primary(button_id("claude"), label).on_click(cx.listener(
                             move |root, _, window, cx| {
                                 root.select(Some(slug.clone()), window, cx);
-                                if planned {
-                                    root.continue_plan(&slug, window, cx);
-                                } else {
-                                    root.ask_claude(&slug, window, cx);
-                                }
+                                root.start(&slug, window, cx);
                             },
                         )))
                         .child(open("Open", false, cx))
@@ -1775,7 +1846,7 @@ impl Root {
                     .text_ellipsis()
                     .child(m)
             }))
-            .children(after.map(|next| field("Next", next)))
+            .children(after.map(|next| field("Next", &text::first_sentence(next))))
             .child(buttons);
         div()
             .flex()
@@ -1867,10 +1938,21 @@ impl Root {
             .truncate()
             .text_color(themed(SECONDARY))
             .child(text::status(&self.snapshot, p, now));
-        let (write, done) = (p.slug.clone(), p.slug.clone());
+        let (catch_up, write, done) = (p.slug.clone(), p.slug.clone(), p.slug.clone());
         let links = div()
             .flex()
             .gap(px(14.0))
+            .child(
+                link(
+                    SharedString::from(format!("home-catch-up-{}", p.slug)),
+                    "Catch me up",
+                )
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    cx.stop_propagation();
+                    root.select(Some(catch_up.clone()), window, cx);
+                    root.catch_up(&catch_up, window, cx);
+                })),
+            )
             .child(
                 link(
                     SharedString::from(format!("home-step-{}", p.slug)),
@@ -1878,7 +1960,7 @@ impl Root {
                 )
                 .on_click(cx.listener(move |root, _, window, cx| {
                     cx.stop_propagation();
-                    root.edit_handoff(&write, window, cx);
+                    root.change_next(&write, window, cx);
                 })),
             )
             .child(
@@ -2398,113 +2480,240 @@ impl Root {
             })
     }
 
-    /// The handoff of a project with an active plan: the plan's step in progress and next step,
-    /// where the user left off, and the steps that wait on something.
-    fn plan_handoff(
+    /// The project's Claude sessions that run now, each with the app's tab it runs in, if any.
+    fn running_sessions(
         &self,
         p: &Project,
-        plan: &Plan,
-        now: DateTime<Utc>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let (finished, total) = plan.progress();
-        let line = |s: &Step| format!("{} {}", s.id, s.title);
-        let current = plan.current();
-        let doing = current.filter(|s| s.status == StepStatus::Doing);
-        let next = match current {
-            Some(s) if s.status != StepStatus::Doing && plan.is_ready(s) => Some(s),
-            _ => plan.upcoming().find(|s| plan.is_ready(s)),
+        cx: &App,
+    ) -> Vec<(&ClaudeSession, &LiveSession, Option<String>)> {
+        let workspace = self.workspaces.get(&p.slug);
+        self.snapshot
+            .claude
+            .get(&p.slug)
+            .into_iter()
+            .flatten()
+            .map(|(session, live)| {
+                let tab = session
+                    .terminal
+                    .clone()
+                    .or_else(|| live.terminal.clone())
+                    .filter(|t| workspace.is_some_and(|ws| ws.read(cx).has_terminal(t)));
+                (session, live, tab)
+            })
+            .collect()
+    }
+
+    /// The tab of the Claude session started last in the project, of those that run now.
+    fn claude_tab(&self, p: &Project, cx: &App) -> Option<String> {
+        self.running_sessions(p, cx)
+            .into_iter()
+            .filter_map(|(session, _, tab)| Some((session.started, tab?)))
+            .max_by_key(|(started, _)| *started)
+            .map(|(_, tab)| tab)
+    }
+
+    /// What to do in the project now: one step, what holds it up, and the two ways to go on.
+    /// Someone who knows what to do starts it, and someone who does not asks to be caught up.
+    fn next_block(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
+        let plan = self.snapshot.plans.get(&p.slug);
+        let next = self.snapshot.next_step(p);
+        let doing = plan
+            .and_then(Plan::current)
+            .is_some_and(|s| s.status == StepStatus::Doing);
+        let title = if doing { "Now" } else { "Next" };
+        let mut block = match plan {
+            Some(plan) => {
+                let (finished, total) = plan.progress();
+                let progress = link("plan-open", format!("{finished} of {total} done"))
+                    .tooltip(|window, cx| Tooltip::new("Open the plan").build(window, cx))
+                    .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx)));
+                section_with(title, progress)
+            }
+            None => section(title),
         };
-        let mut fields = div().flex().flex_col().gap(px(6.0)).child(field(
-            "Plan",
-            &format!("{} · {finished} of {total} steps finished", plan.title),
-        ));
-        if let Some(s) = doing {
-            fields = fields.child(field("Doing", &line(s)));
-        }
-        fields = match next {
-            Some(s) => fields.child(field("Next", &line(s))),
-            None => fields.child(muted_field("Next", "No step is ready.")),
+        let (what, color) = match (&next, plan) {
+            (Some(next), _) => (text::first_sentence(next), TEXT),
+            (None, Some(_)) => ("Nothing to do until a wait ends.".to_string(), SECONDARY),
+            (None, None) => ("No next step yet.".to_string(), SECONDARY),
         };
-        let mut links = div().flex().gap(px(14.0)).child(
-            link("handoff-detour", "Do something else first…").on_click(cx.listener({
-                let (s, plan) = (p.slug.clone(), plan.slug.clone());
-                move |root, _, window, cx| root.add_next_step(&s, &plan, window, cx)
-            })),
-        );
-        // Claude can only start in a live project's workspace.
-        if p.state == State::Live {
+        let change = {
             let s = p.slug.clone();
-            links = links.child(link("plan-continue", "Continue in Claude").on_click(
-                cx.listener(move |root, _, window, cx| root.continue_plan(&s, window, cx)),
-            ));
-        }
-        fields = fields.child(
+            let label = if next.is_some() || plan.is_some() {
+                "Change…"
+            } else {
+                "Write one…"
+            };
+            link("next-change", label)
+                .pt(px(4.0))
+                .on_click(cx.listener(move |root, _, window, cx| root.change_next(&s, window, cx)))
+        };
+        block = block.child(
             div()
                 .flex()
-                .gap(px(10.0))
-                .child(div().w(px(LABEL_WIDTH)).flex_none())
-                .child(links),
+                .items_start()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(SIZE_TITLE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(themed(color))
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .child(what),
+                )
+                .child(change),
         );
-        if let Some(left) = &p.left_off {
-            fields = match ctx_core::planning::left_off_stale(left, plan) {
-                None => fields.child(field("Left off", &left.text)),
-                Some(stale) => {
-                    fields.child(muted_field("Left off", &format!("{} ({stale})", left.text)))
-                }
-            };
+        if let Some(then) = plan
+            .filter(|_| doing)
+            .and_then(|plan| plan.upcoming().find(|s| plan.is_ready(s)))
+        {
+            block = block.child(
+                div()
+                    .truncate()
+                    .text_color(themed(SECONDARY))
+                    .child(format!("Then: {}", then.title)),
+            );
         }
-        for (step, on, since) in plan.blocked() {
+        // Claude can only start work in a live project's workspace.
+        let live = p.state == State::Live;
+        let mut buttons = div().flex().gap(px(8.0)).pt(px(4.0));
+        let starts = live && next.is_some();
+        if starts {
+            let s = p.slug.clone();
+            buttons = buttons.child(
+                primary("next-start", start_label(self.claude_tab(p, cx).is_some()))
+                    .on_click(cx.listener(move |root, _, window, cx| root.start(&s, window, cx))),
+            );
+        }
+        let s = p.slug.clone();
+        let catch_up = if starts || !live {
+            button("next-catch-up", "Catch me up")
+        } else {
+            primary("next-catch-up", "Catch me up")
+        };
+        buttons = buttons.child(
+            catch_up
+                .tooltip(|window, cx| {
+                    Tooltip::new("Claude says where you are and what to do next  ⌘⇧C")
+                        .build(window, cx)
+                })
+                .on_click(cx.listener(move |root, _, window, cx| root.catch_up(&s, window, cx))),
+        );
+        block.child(buttons).children(self.waits(p, plan, now, cx))
+    }
+
+    /// What holds the project up: what it waits on and the questions Claude left.
+    fn waits(
+        &self,
+        p: &Project,
+        plan: Option<&Plan>,
+        now: DateTime<Utc>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut lines = Vec::new();
+        for (step, on, since) in plan.into_iter().flat_map(Plan::blocked) {
+            let plan = plan.map(|p| p.slug.clone()).unwrap_or_default();
             let when = since
                 .map(|t| format!(", since {}", text::ago(t, now)))
                 .unwrap_or_default();
-            let clear = {
-                let (s, plan, id) = (p.slug.clone(), plan.slug.clone(), step.id.clone());
-                link(SharedString::from(format!("clear-wait-{id}")), "Clear").on_click(
-                    cx.listener(move |root, _, _, cx| root.clear_step_wait(&s, &plan, &id, cx)),
-                )
-            };
-            fields = fields.child(
-                colored_field(
-                    "Waiting on",
-                    &format!("{} for {}{when}", on.describe(), step.id),
-                    WAIT,
-                )
-                .child(clear),
+            let (s, id) = (p.slug.clone(), step.id.clone());
+            let clear = link(SharedString::from(format!("clear-wait-{id}")), "Clear").on_click(
+                cx.listener(move |root, _, _, cx| root.clear_step_wait(&s, &plan, &id, cx)),
+            );
+            let what = format!("{} for {}{when}", on.describe(), step.id);
+            lines.push(
+                colored_field("Waiting on", &what, WAIT)
+                    .child(clear)
+                    .into_any_element(),
             );
         }
-        if let Some(cleared) = p.wait.as_ref().and_then(|w| w.cleared.as_ref())
-            && plan.blocked().next().is_none()
-        {
-            fields = fields.child(muted_field(
-                "Waiting on",
-                &format!(
-                    "Nothing now. Cleared {}: {}",
-                    text::ago(cleared.at, now),
-                    cleared.reason
-                ),
-            ));
+        if let Some(w) = p.wait.as_ref().filter(|w| plan.is_none() && w.is_waiting()) {
+            let s = p.slug.clone();
+            let clear = link("clear-wait", "Clear")
+                .on_click(cx.listener(move |root, _, _, cx| root.clear_wait(&s, cx)));
+            lines.push(
+                colored_field("Waiting on", &w.condition.describe(), WAIT)
+                    .child(clear)
+                    .into_any_element(),
+            );
         }
-        let open = plan.open_questions().count();
+        let open = plan.map_or(0, |plan| plan.open_questions().count());
         if open > 0 {
             let text = match open {
-                1 => "1 question for you".to_string(),
-                n => format!("{n} questions for you"),
+                1 => "1 for you".to_string(),
+                n => format!("{n} for you"),
             };
-            fields = fields.child(colored_field("Questions", &text, WAIT));
+            let answer = link("plan-answer", "Answer")
+                .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx)));
+            lines.push(
+                colored_field("Questions", &text, WAIT)
+                    .child(answer)
+                    .into_any_element(),
+            );
+        }
+        lines
+    }
+
+    /// What was written down the last time the user worked on the project, folded away: it is
+    /// background, and often older than the next step.
+    fn last_time(&self, p: &Project, cx: &mut Context<Self>) -> Option<Div> {
+        let plan = self.snapshot.plans.get(&p.slug);
+        let mut fields = Vec::new();
+        match plan {
+            Some(plan) => {
+                let left = p.left_off.as_ref()?;
+                fields.push(field("Left off", &left.text).into_any_element());
+                if let Some(stale) = ctx_core::planning::left_off_stale(left, plan) {
+                    fields.push(
+                        muted_field("", &format!("Out of date: {stale}.")).into_any_element(),
+                    );
+                }
+            }
+            None => {
+                let (doing, next) = (p.written_doing(), p.written_next());
+                if !doing.trim().is_empty() {
+                    fields.push(field("Doing", &doing).into_any_element());
+                }
+                // A short next step is all above already.
+                if text::first_sentence(&next) != next.trim().trim_end_matches('.') {
+                    fields.push(field("Next", &next).into_any_element());
+                }
+            }
+        }
+        if fields.is_empty() {
+            return None;
         }
         let s = p.slug.clone();
-        let controls = div()
+        let edit = link("handoff-edit", "Edit")
+            .on_click(cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)));
+        let title = div()
+            .id("last-time")
             .flex()
-            .gap(px(14.0))
-            .child(link("handoff-edit", "Edit").on_click(
-                cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)),
-            ))
-            .child(
-                link("plan-open", "Open the plan")
-                    .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx))),
-            );
-        section_with("Handoff", controls).child(fields)
+            .items_center()
+            .gap(px(6.0))
+            .cursor_pointer()
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.notes_open = !root.notes_open;
+                cx.notify();
+            }))
+            .child(disclosure(self.notes_open))
+            .child(heading("Notes from last time"));
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(title)
+            .child(edit);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(header)
+                .when(self.notes_open, |d| d.children(fields)),
+        )
     }
 
     fn panel_body(
@@ -2524,68 +2733,9 @@ impl Root {
             .flex_col()
             .gap(px(20.0));
 
-        // Handoff. With an active plan the plan says where the work is, and the handoff adds
-        // where the user left off.
-        if let Some(plan) = self.snapshot.plans.get(&p.slug) {
-            body = body.child(self.plan_handoff(p, plan, now, cx));
-        } else {
-            let next = p.written_next();
-            let doing = p.written_doing();
-            let mut fields = div().flex().flex_col().gap(px(6.0));
-            if !doing.trim().is_empty() {
-                fields = fields.child(field("Doing", &doing));
-            }
-            if !next.trim().is_empty() {
-                fields = fields.child(field("Next", &next));
-                // Claude can only start in a live project's workspace.
-                if p.state == State::Live {
-                    let s = p.slug.clone();
-                    fields = fields.child(
-                        div()
-                            .flex()
-                            .gap(px(10.0))
-                            .child(div().w(px(LABEL_WIDTH)).flex_none())
-                            .child(
-                                link("handoff-ask-claude", "Ask Claude to do this…").on_click(
-                                    cx.listener(move |root, _, window, cx| {
-                                        root.ask_claude(&s, window, cx)
-                                    }),
-                                ),
-                            ),
-                    );
-                }
-            }
-            match &p.wait {
-                Some(w) if w.is_waiting() => {
-                    let s = p.slug.clone();
-                    let clear = link("clear-wait", "Clear")
-                        .on_click(cx.listener(move |root, _, _, cx| root.clear_wait(&s, cx)));
-                    fields = fields.child(field("Waiting on", &w.condition.describe()).child(clear))
-                }
-                Some(w) => {
-                    let text = match &w.cleared {
-                        Some(c) => format!(
-                            "Nothing now. Cleared {}: {}",
-                            text::ago(c.at, now),
-                            c.reason
-                        ),
-                        None => "Nothing now.".to_string(),
-                    };
-                    fields = fields.child(muted_field("Waiting on", &text))
-                }
-                None => {}
-            }
-            if doing.trim().is_empty() && next.trim().is_empty() && p.wait.is_none() {
-                fields = fields.child(div().text_color(themed(SECONDARY)).child(
-                    "No plan yet. Approve one in Claude's plan mode, or use Edit to write the next \
-                     step.",
-                ));
-            }
-            let s = p.slug.clone();
-            let edit = link("handoff-edit", "Edit").on_click(
-                cx.listener(move |root, _, window, cx| root.edit_handoff(&s, window, cx)),
-            );
-            body = body.child(section_with("Handoff", edit).child(fields));
+        body = body.child(self.next_block(p, now, cx));
+        if let Some(notes) = self.last_time(p, cx) {
+            body = body.child(notes);
         }
 
         // Since you left.
@@ -2769,31 +2919,13 @@ impl Root {
 
         // Claude sessions: those running now, then those set aside to resume. A session listed
         // is one a tab shows or one `claude --resume` can open; any other would do nothing.
-        let resumable =
-            |s: &ctx_core::store::ClaudeSession| self.snapshot.resumable.contains(&s.id);
-        let workspace = self.workspaces.get(&p.slug).cloned();
-        // A session in one of the app's tabs shows that tab when clicked.
+        let resumable = |s: &ClaudeSession| self.snapshot.resumable.contains(&s.id);
         let running: Vec<_> = self
-            .snapshot
-            .claude
-            .get(&p.slug)
+            .running_sessions(p, cx)
             .into_iter()
-            .flatten()
-            .map(|(session, live)| {
-                let tab = session
-                    .terminal
-                    .clone()
-                    .or_else(|| live.terminal.clone())
-                    .filter(|t| {
-                        workspace
-                            .as_ref()
-                            .is_some_and(|ws| ws.read(cx).has_terminal(t))
-                    });
-                (session, live, tab)
-            })
             .filter(|(session, _, tab)| tab.is_some() || resumable(session))
             .collect();
-        let is_running = |s: &ctx_core::store::ClaudeSession| {
+        let is_running = |s: &ClaudeSession| {
             self.snapshot
                 .claude
                 .get(&p.slug)
@@ -2813,9 +2945,27 @@ impl Root {
             .filter(|s| now.signed_duration_since(s.started).num_days() < 7)
             .collect();
         ended.sort_by(|a, b| b.started.cmp(&a.started));
+        // Those the list leaves out count too, as they are no less out of use.
+        let deletable: Vec<_> = p
+            .claude_sessions
+            .iter()
+            .filter(|s| s.frozen.is_none() && !is_running(s) && resumable(s))
+            .cloned()
+            .collect();
         ended.truncate(3);
         if !running.is_empty() || !frozen.is_empty() || !ended.is_empty() {
-            let mut sessions = section("Claude sessions").gap(px(2.0));
+            let mut sessions = match deletable.len() {
+                0 | 1 => section("Claude sessions"),
+                _ => section_with(
+                    "Claude sessions",
+                    link("sessions-delete", "Delete ended…").on_click(cx.listener(
+                        move |root, _, window, cx| {
+                            root.confirm_delete_sessions(deletable.clone(), window, cx)
+                        },
+                    )),
+                ),
+            }
+            .gap(px(2.0));
             for (session, live, tab) in running {
                 let (state, color) = match live.status {
                     Status::Idle => ("waiting for you", SECONDARY),
@@ -2855,7 +3005,8 @@ impl Root {
                     SECONDARY,
                     (IconName::Snowflake, ICE),
                     Some("Resume"),
-                );
+                )
+                .child(self.delete_session_button(session, cx));
                 let session = session.clone();
                 sessions = sessions.child(row.on_click(cx.listener(move |root, _, window, cx| {
                     root.resume_session(&session, window, cx)
@@ -2869,7 +3020,8 @@ impl Root {
                     MUTED,
                     (icons::CLAUDE_SESSION, MUTED),
                     Some("Resume"),
-                );
+                )
+                .child(self.delete_session_button(session, cx));
                 let session = session.clone();
                 sessions = sessions.child(row.on_click(cx.listener(move |root, _, window, cx| {
                     root.resume_session(&session, window, cx)
@@ -2977,7 +3129,7 @@ impl Root {
 
     /// What a Claude session is called in the panel: the name Claude showed for it, the title
     /// from its transcript, or the start of its ID.
-    fn session_name(&self, session: &ctx_core::store::ClaudeSession) -> String {
+    fn session_name(&self, session: &ClaudeSession) -> String {
         session
             .name
             .clone()
@@ -3236,6 +3388,7 @@ fn warning(title: &'static str, text: String, hide: impl IntoElement) -> Div {
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.0))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -3344,6 +3497,15 @@ fn change_line(c: &ctx_core::changes::Change) -> Div {
                 .line_clamp(2)
                 .child(c.text.clone()),
         )
+}
+
+/// What the button that takes up the next step says.
+fn start_label(running: bool) -> &'static str {
+    if running {
+        "Go to Claude"
+    } else {
+        "Start in Claude"
+    }
 }
 
 fn section(title: &str) -> Div {

@@ -36,6 +36,7 @@ put things in a project:
 
 do the work:
   ctx plan <command>      plans in a project, step by step; ctx plan --help lists the commands
+  ctx next <step>         set what to do next; with a plan, adds a step after the one in progress
   ctx update <item>...    add a summary of finished work to the journal of each project that
         [--add <item>]... holds the items; --add puts new items in those projects too, and
         [--message T | --message -] [--project NAME] [--step <step>]
@@ -206,6 +207,13 @@ fn run(mut args: Vec<String>) -> Result<i32> {
             Ok(0)
         }
         Some("list" | "ls") => cmd_list(),
+        Some("next") => {
+            let slug = flag_project(&mut args)?;
+            let stamp = ctx_core::planning::stamp(&store::load(&slug)?);
+            ops::set_next(&slug, &args.join(" "), &stamp)?;
+            println!("set what to do next in {slug}");
+            Ok(0)
+        }
         Some("wait") => cmd_wait(args),
         Some("note") => {
             let slug = flag_project(&mut args)?;

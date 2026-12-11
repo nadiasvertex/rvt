@@ -182,6 +182,16 @@ Run `ctx plan export` when the user asks for the plan as Markdown, and before co
 file. It writes the plan's file, or stdout when the plan has none; `--to <file>` sets the file.
 Don't edit the exported file to record progress: the next export overwrites it.
 
+## What is next
+
+The app shows one next step at the top of the project, so keep it true and short: one action in
+at most 12 words that start with a verb. Put reasons and details in the plan or the journal.
+
+- With an active plan, the next step is the plan's current step. `ctx plan start <step>` takes up
+  another one, and `ctx next "<step>"` adds one to the plan.
+- Without a plan, set it with `ctx next "<step>"` when you finish what it says, or when the user
+  picks something else to do.
+
 ## Other commands
 
 Run these when the user asks for them or the task calls for them:

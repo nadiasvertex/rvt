@@ -19,7 +19,7 @@ use super::bridge::OpenWorkspace;
 use super::file::{FileEvent, FileView};
 use super::icons::{self, icon};
 use super::note::{NoteEvent, NoteView};
-use super::plan::{CONTINUE_PROMPT, PlanEvent, PlanView};
+use super::plan::{PlanEvent, PlanView};
 use super::pty::{GridSize, Launch, Pty};
 use super::review::{ReviewEvent, ReviewView};
 use super::tabs::{self, Restored, Saved};
@@ -279,8 +279,8 @@ impl Workspace {
     }
 
     /// Opens a Claude tab in the project directory that holds where the project stands, so the
-    /// user can say what to do without describing it. Claude opens with a short recap, which
-    /// shows the user what it was given.
+    /// user can find their place. Claude checks what is true now, says where the project stands
+    /// and offers what to do next.
     pub fn new_briefed_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let slug = self.slug.clone();
         let briefing = cx.background_spawn(async move {
@@ -294,7 +294,7 @@ impl Workspace {
                         "exec {} --append-system-prompt \"$1\" \"$2\"",
                         ws.claude.command
                     );
-                    let args = [text, ctx_core::prompt::RECAP.to_string()];
+                    let args = [text, ctx_core::prompt::CATCH_UP.to_string()];
                     let dir = ws.dir.clone();
                     let config_dir = ws.claude.config_dir.clone();
                     ws.claude_run(dir, &script, &args, config_dir.as_deref(), window, cx);
@@ -483,7 +483,7 @@ impl Workspace {
         let view = cx.new(|cx| PlanView::new(slug, window, cx));
         let events = cx.subscribe_in(&view, window, |ws, _, event, window, cx| match event {
             PlanEvent::OpenFile(path) => ws.open_file(path.clone(), window, cx),
-            PlanEvent::Continue => ws.ask_claude(CONTINUE_PROMPT.to_string(), window, cx),
+            PlanEvent::Continue => ws.ask_claude(ctx_core::prompt::plan_step(), window, cx),
         });
         self.tabs.push(Tab {
             id,
@@ -860,10 +860,10 @@ impl Workspace {
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
             )
             .child(
-                small_button("new-briefed-claude", "+ Claude with context")
+                small_button("new-briefed-claude", "Catch me up")
                     .my(px(6.0))
                     .tooltip(|window, cx| {
-                        Tooltip::new("New Claude tab that knows where the project stands  ⌘⇧C")
+                        Tooltip::new("Claude says where you are and what to do next  ⌘⇧C")
                             .build(window, cx)
                     })
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_briefed_claude(window, cx))),

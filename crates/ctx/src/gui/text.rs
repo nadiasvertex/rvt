@@ -90,6 +90,21 @@ pub fn one_paragraph(text: &str) -> String {
         .join(" · ")
 }
 
+/// The first sentence of a next step, for a view that shows only what to do. Someone coming back
+/// to a project reads one action faster than a paragraph of them.
+pub fn first_sentence(text: &str) -> String {
+    let text = one_paragraph(&plain(text));
+    let end = text
+        .match_indices(['.', ';', '·'])
+        .find(|(i, mark)| {
+            let mut after = text[i + mark.len()..].chars();
+            let ends = after.next().is_some_and(char::is_whitespace);
+            ends && (*mark != "." || after.next().is_some_and(char::is_uppercase))
+        })
+        .map_or(text.len(), |(i, _)| i);
+    text[..end].trim().trim_end_matches('.').to_string()
+}
+
 /// An item's state on one line for a list of items: its status, and who last commented and
 /// when, if anyone has.
 pub fn item_detail(state: Option<&ItemState>, now: DateTime<Utc>) -> String {
@@ -121,7 +136,7 @@ pub fn action(news: Option<&News>, next: Option<&str>) -> String {
         Some(News::Question { text, .. }) => format!("Answer Claude: {}", one_paragraph(text)),
         Some(News::Finished { .. }) => "See what Claude did".into(),
         Some(News::Cleared { .. }) | None => match next {
-            Some(next) => one_paragraph(&plain(next)),
+            Some(next) => first_sentence(next),
             None => "Choose the next step".into(),
         },
     }
@@ -267,6 +282,27 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_next_step_is_shown_by_its_first_sentence() {
+        use super::first_sentence;
+        for (next, shown) in [
+            ("close project", "close project"),
+            (
+                "Get PR 194725 reviewed and merged. When the prd1 stage runs, dry-run it.",
+                "Get PR 194725 reviewed and merged",
+            ),
+            (
+                "Deploy build 1.0.838, e.g. to stg, and check it.",
+                "Deploy build 1.0.838, e.g. to stg, and check it",
+            ),
+            ("Rebase the branch; then push it", "Rebase the branch"),
+            ("- Fix `parse`\n- Test it", "Fix parse"),
+            ("", ""),
+        ] {
+            assert_eq!(first_sentence(next), shown, "{next}");
+        }
+    }
+
     #[test]
     fn item_kinds_count_each_kind_once_in_first_seen_order() {
         use super::{item_kinds, kind_count};
