@@ -160,6 +160,8 @@ pub struct App {
     /// The item that waits for `y` before it is approved.
     pub confirm_approve: Option<String>,
     pub approval: Option<(String, Approval)>,
+    /// The head commit of each item approved here that its forge does not list as approved yet.
+    my_approvals: HashMap<String, Option<String>>,
     pub finding_cursor: usize,
     pub max_parallel: usize,
     /// The feeds the config names, in board order. Refreshes and the header cover only these.
@@ -217,6 +219,7 @@ impl App {
             confirm_post: None,
             confirm_approve: None,
             approval: None,
+            my_approvals: HashMap::new(),
             finding_cursor: 0,
             max_parallel: 2,
             feeds: default_feeds(),
@@ -246,6 +249,7 @@ impl App {
         };
         self.items.retain(|i| i.feed() != *feed);
         self.items.extend(items);
+        self.settle_approvals();
         self.apply_ado_ci();
         self.errors.remove(feed);
         self.loading.remove(feed);
@@ -256,6 +260,20 @@ impl App {
         if at_top {
             self.move_to_end(false);
         }
+    }
+
+    /// Keeps each approval made here only while its item is listed at the same commit without it. A
+    /// list that began before the vote leaves it out, so its absence alone settles nothing.
+    fn settle_approvals(&mut self) {
+        let (items, me) = (&self.items, &self.me);
+        self.my_approvals.retain(|key, head_sha| {
+            items.iter().find(|i| i.key() == *key).is_some_and(|item| {
+                item.head_sha == *head_sha
+                    && !me
+                        .get(&item.feed())
+                        .is_some_and(|me| item.is_approved_by(me))
+            })
+        });
     }
 
     /// Items whose threads are worth watching: ones you wrote or review, ones open for review,
@@ -332,6 +350,9 @@ impl App {
     /// Whether `item` moves to the top of the board to wait for your approval, once its threads
     /// have loaded.
     fn awaits_my_approval(&self, item: &Item) -> bool {
+        if self.my_approvals.contains_key(&item.key()) {
+            return false;
+        }
         match (self.me.get(&item.feed()), self.discussions.get(&item.key())) {
             (Some(me), Some(discussions)) => item.awaits_my_approval(me, discussions),
             _ => false,
@@ -580,15 +601,19 @@ impl App {
         self.confirm_approve = item.map(Item::key);
     }
 
+    /// Votes, and takes the item out of the review queue without waiting for the forge.
     fn start_approve(&mut self, key: String) -> Vec<Command> {
         let Some(item) = self.items.iter().find(|i| i.key() == key).cloned() else {
             return Vec::new();
         };
+        self.my_approvals.insert(key.clone(), item.head_sha.clone());
         self.approval = Some((key, Approval::Running));
+        self.rebuild();
         vec![Command::Approve(Box::new(item))]
     }
 
-    /// Records the vote and refreshes the board, so the item shows its new status.
+    /// Records the vote and refreshes the board, so the item shows its new status. A failed vote
+    /// puts the item back in the review queue.
     pub fn approve_finished(&mut self, key: String, result: Result<(), String>) -> Vec<Command> {
         match result {
             Ok(()) => {
@@ -596,7 +621,9 @@ impl App {
                 self.refresh()
             }
             Err(e) => {
+                self.my_approvals.remove(&key);
                 self.approval = Some((key, Approval::Failed(e)));
+                self.rebuild();
                 Vec::new()
             }
         }
@@ -641,9 +668,16 @@ impl App {
 
     /// Unknown threads keep an item in the review queue.
     fn awaits_my_review(&self, item: &Item) -> bool {
-        match (self.me.get(&item.feed()), self.discussions.get(&item.key())) {
-            (Some(me), Some(discussions)) => item.awaits_my_review(me, discussions),
-            _ => item.status.awaits_review(),
+        if self.my_approvals.contains_key(&item.key()) {
+            return false;
+        }
+        let discussions = self
+            .discussions
+            .get(&item.key())
+            .map_or(&[][..], Vec::as_slice);
+        match self.me.get(&item.feed()) {
+            Some(me) => item.awaits_my_review(me, discussions),
+            None => item.status.awaits_review(),
         }
     }
 
@@ -1790,6 +1824,77 @@ mod tests {
         let cmds = app.approve_finished(key.clone(), Err("denied".into()));
         assert!(cmds.is_empty());
         assert_eq!(app.approval, Some((key, Approval::Failed("denied".into()))));
+    }
+
+    /// The review queue with item 12, at commit `one`, selected and approved.
+    fn app_approving_in_the_queue() -> App {
+        let mut app = sample();
+        app.me.insert(Feed::single(Source::Ado), "pat".into());
+        for item in &mut app.items {
+            item.head_sha = Some("one".into());
+        }
+        press(&mut app, "w");
+        select(&mut app, 12);
+        assert_eq!(approved_key(&press(&mut app, "A")), None);
+        assert!(item_ids(&app).contains(&12), "it stays until y");
+        press(&mut app, "y");
+        app
+    }
+
+    fn relisted(app: &mut App, change: impl Fn(&mut Item)) {
+        let mut items: Vec<Item> = app
+            .items
+            .iter()
+            .filter(|i| i.source == Source::Ado)
+            .cloned()
+            .collect();
+        items.iter_mut().filter(|i| i.id == 12).for_each(change);
+        app.set_items(&Feed::single(Source::Ado), items);
+    }
+
+    #[test]
+    fn an_approved_item_leaves_the_review_queue_at_once_and_stays_out() {
+        let mut app = app_approving_in_the_queue();
+        assert!(!item_ids(&app).contains(&12));
+        assert_eq!(app.review_count(), 3);
+        assert_ne!(app.selected_item().map(|i| i.id), Some(12));
+
+        relisted(&mut app, |_| {});
+        assert!(
+            !item_ids(&app).contains(&12),
+            "a list begun before the vote does not bring it back"
+        );
+        app.approve_finished("ado-repo-12".into(), Ok(()));
+        relisted(&mut app, |i| i.approved_by = vec!["pat".into()]);
+        assert!(!item_ids(&app).contains(&12));
+        relisted(&mut app, |i| i.approved_by.clear());
+        assert!(
+            item_ids(&app).contains(&12),
+            "a vote the forge listed and then reset needs me again"
+        );
+    }
+
+    #[test]
+    fn new_commits_after_my_approval_put_the_item_back_in_the_queue() {
+        let mut app = app_approving_in_the_queue();
+        relisted(&mut app, |i| i.head_sha = Some("two".into()));
+        assert!(item_ids(&app).contains(&12));
+    }
+
+    #[test]
+    fn a_failed_approval_puts_the_item_back_in_the_queue() {
+        let mut app = app_approving_in_the_queue();
+        app.approve_finished("ado-repo-12".into(), Err("denied".into()));
+        assert!(item_ids(&app).contains(&12));
+    }
+
+    #[test]
+    fn approving_takes_an_item_out_of_to_approve_at_once() {
+        let mut app = app_with_categories();
+        select(&mut app, 12);
+        press(&mut app, "Ay");
+        assert!(!describe(&app).contains(&"- to approve 1".to_string()));
+        assert!(item_ids(&app).contains(&12), "it returns to its group");
     }
 
     #[test]

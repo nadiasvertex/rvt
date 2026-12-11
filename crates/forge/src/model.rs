@@ -228,10 +228,11 @@ impl Item {
             })
     }
 
-    /// Open for review, and not someone else's PR you already commented on, unless a thread you
-    /// took part in was answered or the author has cleared the way for your approval.
+    /// Open for review, not approved by you, and not someone else's PR you already commented on,
+    /// unless a thread you took part in was answered or the author has cleared the way for your
+    /// approval.
     pub fn awaits_my_review(&self, me: &str, discussions: &[Discussion]) -> bool {
-        if !self.status.awaits_review() {
+        if !self.status.awaits_review() || self.is_approved_by(me) {
             return false;
         }
         let commented =
@@ -611,7 +612,15 @@ mod tests {
                 .awaits_my_review("me", std::slice::from_ref(&mine_unanswered)),
             "my own PR stays while others review it"
         );
-        assert!(!item_by("bob", Status::Draft).awaits_my_review("me", &[answered]));
+        assert!(
+            !item_by("bob", Status::Draft).awaits_my_review("me", std::slice::from_ref(&answered))
+        );
+        let approved_by_me = Item {
+            approved_by: vec!["Me".into()],
+            ..item_by("bob", Status::CiRunning)
+        };
+        assert!(!approved_by_me.awaits_my_review("me", &[]));
+        assert!(!approved_by_me.awaits_my_review("me", &[answered]));
     }
 
     #[test]

@@ -121,8 +121,10 @@ items you posted findings to, and uses them to fill two sections at the top of t
   item you wrote where someone else spoke last, and any thread you joined on someone else's item
   where someone answered you.
 
-rvt treats an item as approved based on its overall status. In GitLab, an MR that needs more
-approvals than yours, or that has failing CI, stays in To approve after you approve it.
+An item you approve leaves To approve and the `w` view as soon as you confirm. It comes back if the
+vote fails, or if the forge drops your approval, as it may after new commits. rvt otherwise treats an
+item as approved based on its overall status. A GitLab MR that can merge but that nobody approved
+still counts as open for review.
 
 ## How ADO PRs get an area
 

@@ -47,9 +47,10 @@ pub struct Mr {
     /// `opened`, `merged`, `closed` or `locked`.
     #[serde(default)]
     pub state: Option<String>,
-    /// The merge request endpoints leave approvals out, so these come from `/approvals`.
+    /// The merge request endpoints leave approvals out, so these come from `/approvals`. `None`
+    /// when they were not fetched.
     #[serde(skip)]
-    pub approved_by: Vec<String>,
+    pub approved_by: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,7 +339,7 @@ fn with_details(cfg: &GitLabConfig, mrs: Vec<Mr>) -> Result<Vec<Mr>> {
                     scope.spawn(move || {
                         let approvals: Approvals = api(cfg, &format!("{path}/approvals"))?;
                         Ok(Mr {
-                            approved_by: approvers(approvals),
+                            approved_by: Some(approvers(approvals)),
                             ..api::<Mr>(cfg, &path)?
                         })
                     })
@@ -365,7 +366,8 @@ fn approvers(approvals: Approvals) -> Vec<String> {
 }
 
 /// `detailed_merge_status` can read `checking` or `mergeable` after a pipeline has failed, so
-/// the head pipeline decides the CI state.
+/// the head pipeline decides the CI state. A project that requires no approvals reports
+/// `mergeable` before anyone has reviewed, so an MR known to have none is still Active.
 pub fn status_of(mr: &Mr) -> Status {
     if mr.draft {
         return Status::Draft;
@@ -387,6 +389,7 @@ pub fn status_of(mr: &Mr) -> Status {
     }
     match mr.detailed_merge_status.as_deref() {
         Some("requested_changes") => Status::Waiting,
+        Some("mergeable") if mr.approved_by.as_ref().is_some_and(Vec::is_empty) => Status::Active,
         Some("mergeable") => Status::Ready,
         _ => Status::Active,
     }
@@ -466,7 +469,7 @@ pub fn item_from_mr(mr: Mr, group: &str) -> Item {
         author: mr.author.username,
         author_name: mr.author.name,
         reviewers: mr.reviewers.into_iter().map(|r| r.username).collect(),
-        approved_by: mr.approved_by,
+        approved_by: mr.approved_by.unwrap_or_default(),
         status,
         source_branch: mr.source_branch,
         target_branch: mr.target_branch,
@@ -659,6 +662,22 @@ mod tests {
             status_of(&mr(false, false, "not_approved", None)),
             Status::Active
         );
+    }
+
+    #[test]
+    fn a_mergeable_mr_nobody_approved_still_awaits_review() {
+        let with_approvals = |approved_by| Mr {
+            approved_by,
+            ..mr(false, false, "mergeable", Some("success"))
+        };
+        let unapproved = status_of(&with_approvals(Some(Vec::new())));
+        assert_eq!(unapproved, Status::Active);
+        assert!(unapproved.awaits_review());
+        assert_eq!(
+            status_of(&with_approvals(Some(vec!["ann".into()]))),
+            Status::Ready
+        );
+        assert_eq!(status_of(&with_approvals(None)), Status::Ready);
     }
 
     #[test]
