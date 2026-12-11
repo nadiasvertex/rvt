@@ -96,7 +96,6 @@ pub const SIZE_TITLE: f32 = 16.0;
 /// The title of a page: the greeting, a note or a PR.
 pub const SIZE_PAGE: f32 = 20.0;
 
-pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const PANEL_WIDTH: f32 = 340.0;
 pub const PANEL_MIN_WIDTH: f32 = 260.0;
 /// The narrowest the workspace gets when the panel is widened: room for a PR tab's toolbar and

@@ -1,4 +1,4 @@
-//! The order of projects in the sidebar, and the sections they show in.
+//! The user's order of projects, and the sections they show in.
 //!
 //! The order is one list of project slugs in the `order` file, one per line. Each section shows
 //! its projects in that list's order, so a project keeps its place among the others when it
@@ -33,7 +33,7 @@ pub fn save(order: &[String]) -> Result<()> {
     store::write_atomic(&path(), text.as_bytes())
 }
 
-/// The projects in sidebar order: those missing from `order` first, newest first, then the rest
+/// The projects in the user's order: those missing from `order` first, newest first, then the rest
 /// in `order`'s order.
 pub fn arrange<'a>(projects: &'a [Project], order: &[String]) -> Vec<&'a Project> {
     let rank = |p: &Project| order.iter().position(|s| *s == p.slug);
@@ -69,7 +69,7 @@ pub fn moved(mut order: Vec<String>, slug: &str, target: &str, above: bool) -> V
 }
 
 /// Moves a project just above or below another and saves the order. The saved list becomes the
-/// full sidebar order, so projects that were missing from it keep the places they showed in,
+/// full order, so projects that were missing from it keep the places they showed in,
 /// and projects that no longer exist drop out.
 pub fn place(projects: &[Project], slug: &str, target: &str, above: bool) -> Result<()> {
     let full: Vec<String> = arrange(projects, &load())
@@ -110,7 +110,7 @@ impl Group {
     }
 }
 
-/// A sidebar section: what you can work on, then what needs you to say what comes next, then
+/// A section of the app's home view: what you can work on, then what needs you to say what comes next, then
 /// what waits on something else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
@@ -153,8 +153,8 @@ impl Section {
 }
 
 /// The sections. Ready lists the projects with something new first, so the top of it is what to
-/// do next. Then each section lists its live projects before its frozen ones, all in sidebar
-/// order. Sections with no projects are left out, and so are done projects.
+/// do next. Then each section lists its live projects before its frozen ones, all in the
+/// user's order. Sections with no projects are left out, and so are done projects.
 pub fn sections<'a>(
     projects: &'a [Project],
     order: &[String],
@@ -304,7 +304,7 @@ mod tests {
             project("b", State::Live, 2),
             project("c", State::Live, 3),
         ];
-        // With no file, the sidebar shows c, b, a.
+        // With no file, the order is c, b, a.
         place(&ps, "a", "c", true).unwrap();
         assert_eq!(load(), ["a", "c", "b"]);
         add_to_top("new").unwrap();

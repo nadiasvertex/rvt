@@ -148,7 +148,15 @@ pub fn lasted(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     said.strip_suffix(" ago").unwrap_or("now").to_string()
 }
 
-/// The line under a project's name in the sidebar.
+/// What the button that goes home says, with how many other projects have something new.
+pub fn home_label(new: usize) -> String {
+    match new {
+        0 => "‹ Home".into(),
+        n => format!("‹ Home · {n} new"),
+    }
+}
+
+/// Where a project stands, on one line.
 pub fn status(snapshot: &Snapshot, project: &Project, now: DateTime<Utc>) -> String {
     if let Some(wait) = project.wait.as_ref().filter(|w| w.is_waiting()) {
         return snapshot
@@ -282,6 +290,13 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_home_button_counts_only_what_is_new() {
+        use super::home_label;
+        assert_eq!(home_label(0), "‹ Home");
+        assert_eq!(home_label(2), "‹ Home · 2 new");
+    }
+
     #[test]
     fn a_next_step_is_shown_by_its_first_sentence() {
         use super::first_sentence;

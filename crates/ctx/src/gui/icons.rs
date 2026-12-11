@@ -72,7 +72,7 @@ pub const NOTE: IconName = IconName::StickyNote;
 pub const FILE: IconName = IconName::FileText;
 pub const REVIEW: IconName = IconName::GitPullRequest;
 pub const PLAN: IconName = IconName::ListChecks;
-/// The Unfiled sections of the sidebar and the home view.
+/// The home view's Unfiled section.
 pub const UNFILED: IconName = IconName::Inbox;
 
 /// An icon at a size, in a color.
@@ -123,7 +123,7 @@ pub fn group(group: Group) -> (IconName, Color) {
     }
 }
 
-/// A sidebar section's icon and color, which the home view's matching section shares.
+/// The icon and color of a section of the home view.
 pub fn section(section: Section) -> (IconName, Color) {
     match section {
         Section::Ready => group(Group::Ready),

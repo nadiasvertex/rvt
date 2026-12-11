@@ -1,4 +1,4 @@
-//! The app's window: a header, the project sidebar, the home view or the selected project's
+//! The app's window: a header, the home view or the selected project's
 //! workspace, and the project panel.
 
 use std::collections::{BTreeSet, HashMap};
@@ -36,7 +36,7 @@ actions!(
     ctx,
     [
         TogglePanel,
-        ToggleSidebar,
+        GoHome,
         NewProject,
         OpenPalette,
         WaitOnTab,
@@ -65,7 +65,7 @@ type OnConfirm = Box<dyn FnOnce(&mut Root, &mut Window, &mut Context<Root>)>;
 /// What a pick dialog runs with the index of the option the user picked.
 type OnPick = Box<dyn FnOnce(&mut Root, usize, &mut Window, &mut Context<Root>)>;
 
-/// A project being dragged in the sidebar.
+/// A project being dragged on the home view.
 #[derive(Clone)]
 struct Dragged {
     slug: String,
@@ -121,29 +121,16 @@ fn load_panel_width() -> f32 {
         .map_or(PANEL_WIDTH, |w| w.max(PANEL_MIN_WIDTH))
 }
 
-/// Present while the project list is hidden, in the ctx home, so it stays hidden between runs.
-fn sidebar_hidden_path() -> std::path::PathBuf {
-    ctx_core::store::home().join("sidebar-hidden")
-}
-
-/// How much of the window's left side the sidebar takes.
-fn sidebar_width(sidebar_open: bool) -> f32 {
-    if sidebar_open { SIDEBAR_WIDTH } else { 0.0 }
-}
-
-/// The widest the panel gets in this window, leaving the sidebar, when it shows, and
-/// `MAIN_MIN_WIDTH` for the workspace.
-fn most_panel_width(window: &Window, sidebar_open: bool) -> f32 {
+/// The widest the panel gets in this window, leaving `MAIN_MIN_WIDTH` for the workspace.
+fn most_panel_width(window: &Window) -> f32 {
     let viewport = f32::from(window.viewport_size().width);
-    (viewport - sidebar_width(sidebar_open) - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
+    (viewport - MAIN_MIN_WIDTH).max(PANEL_MIN_WIDTH)
 }
 
 pub struct Root {
     snapshot: Snapshot,
     /// The selected project, or `None` for the home view.
     selected: Option<String>,
-    /// Whether the project list shows on the left.
-    sidebar_open: bool,
     panel_open: bool,
     /// The panel's width in pixels, set by dragging its right edge.
     panel_width: f32,
@@ -159,8 +146,6 @@ pub struct Root {
     since_open: bool,
     /// Labels of the "since you left" groups opened past their first few changes.
     since_groups_open: BTreeSet<String>,
-    /// Whether the sidebar lists the unfiled items, or folds them to one line.
-    unfiled_open: bool,
     /// Whether the home view lists the unfiled items.
     home_unfiled_open: bool,
     /// Whether the user hid the home view's warning about Claude hooks that need updating.
@@ -317,7 +302,6 @@ impl Root {
         Root {
             snapshot: Snapshot::default(),
             selected,
-            sidebar_open: !sidebar_hidden_path().exists(),
             panel_open: true,
             panel_width: load_panel_width(),
             journal_open,
@@ -327,7 +311,6 @@ impl Root {
             item_kind: None,
             since_open: false,
             since_groups_open: BTreeSet::new(),
-            unfiled_open: false,
             home_unfiled_open: false,
             hooks_hidden: false,
             skill_hidden: false,
@@ -680,7 +663,6 @@ impl Root {
             (Action::Settings, _) => self.settings(window, cx),
             (Action::NewProject, _) => self.new_project(window, cx),
             (Action::TogglePanel, _) => self.toggle_panel(cx),
-            (Action::ToggleSidebar, _) => self.toggle_sidebar(cx),
             (Action::Freeze, Some(s)) => self.freeze(&s, window, cx),
             (Action::Thaw, Some(s)) => self.thaw(&s, window, cx),
             (Action::Wait, Some(s)) => self.wait(&s, window, cx),
@@ -1306,7 +1288,7 @@ impl Root {
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.to_string()),
             )
-            // The layout controls, together: the project list and, with a project open, its panel.
+            // The way back home and, beside it, the project's panel.
             .child(
                 div()
                     .absolute()
@@ -1314,16 +1296,23 @@ impl Root {
                     .left(px(84.0))
                     .flex()
                     .gap(px(6.0))
-                    .child(
-                        header_toggle("sidebar-button", "Projects  ⌘B", self.sidebar_open)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|root, _, _, cx| {
-                                    cx.stop_propagation();
-                                    root.toggle_sidebar(cx);
-                                }),
-                            ),
-                    )
+                    .when(self.selected.is_some(), |d| {
+                        let new = self.snapshot.new_elsewhere(self.selected.as_deref());
+                        d.child(
+                            small_button("home-button", text::home_label(new))
+                                .when(new > 0, |b| b.text_color(themed(LIVE)))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("All your projects  ⌘B").build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|root, _, window, cx| {
+                                        cx.stop_propagation();
+                                        root.select(None, window, cx);
+                                    }),
+                                ),
+                        )
+                    })
                     .when(self.selected_project().is_some(), |d| {
                         d.child(
                             header_toggle("panel-button", "Panel  ⌘I", self.panel_open)
@@ -1352,184 +1341,41 @@ impl Root {
             )
     }
 
-    fn sidebar(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
-        let home = self.selected.is_none();
-        let mut list = div()
-            .id("projects")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .px(px(8.0))
-            .py(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .id("home-row")
-                    .px(px(8.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .when(home, |d| d.bg(themed(SELECTED)))
-                    .when(!home, |d| d.hover(|s| s.bg(themed(RAISED))))
-                    .on_click(cx.listener(|root, _, window, cx| root.select(None, window, cx)))
-                    .child("Home"),
-            )
-            .child(
-                div()
-                    .id("new-project")
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .text_color(themed(SECONDARY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(themed(RAISED)).text_color(themed(TEXT)))
-                    .on_click(cx.listener(|root, _, window, cx| root.new_project(window, cx)))
-                    .child("+ New project  ⌘N"),
-            );
-        for (part, projects) in self.snapshot.sections() {
-            let mut section = div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(section_heading(part, projects.len()));
-            for project in projects {
-                section = section.child(self.project_row(project, part, now, cx));
-            }
-            list = list.child(section);
-        }
-        if !self.snapshot.unfiled.is_empty() {
-            // Unfiled folds to its heading, so it never pushes the projects off screen. Home lists
-            // the items in full.
-            let open = self.unfiled_open;
-            let mut section = div().flex().flex_col().gap(px(2.0)).child(
-                div()
-                    .id("unfiled-toggle")
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(themed(RAISED)))
-                    .pt(px(4.0))
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.unfiled_open = !root.unfiled_open;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(8.0))
-                            .pb(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(disclosure(open))
-                                    .child(icon_heading(icons::UNFILED, MUTED, "Unfiled")),
-                            )
-                            .child(count_badge(self.snapshot.unfiled.len())),
-                    ),
-            );
-            if open {
-                for (i, item) in self.snapshot.unfiled.iter().enumerate() {
-                    section = section.child(self.unfiled_row(i, item, cx));
-                }
-            }
-            list = list.child(section);
-        }
-        div()
-            .w(px(SIDEBAR_WIDTH))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(themed(SURFACE))
-            .border_r_1()
-            .border_color(themed(BORDER))
-            .child(list)
-    }
-
-    fn project_row(
+    /// Lets the user drag a project on the home view to reorder it, and shows where a dragged one
+    /// would land.
+    fn reorderable(
         &self,
-        project: &Project,
+        row: Stateful<Div>,
+        p: &Project,
         section: Section,
-        now: DateTime<Utc>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let group = Group::of(project);
-        let selected = self.selected.as_deref() == Some(project.slug.as_str());
-        let marker = self
-            .drop_at
-            .as_ref()
-            .filter(|d| cx.has_active_drag() && d.target == project.slug)
-            .map(|d| d.above);
-        let slug = project.slug.clone();
-        let target = project.slug.clone();
+    ) -> Stateful<Div> {
+        let group = Group::of(p);
+        let target = p.slug.clone();
         // Only Ready puts the projects with something new first.
-        let news = section == Section::Ready && self.snapshot.news.contains_key(&project.slug);
+        let news = section == Section::Ready && self.snapshot.news.contains_key(&p.slug);
         let dragged = Dragged {
-            slug: project.slug.clone(),
-            name: project.name.clone(),
+            slug: p.slug.clone(),
+            name: p.name.clone(),
             section,
             group,
             news,
         };
-        div()
-            .id(SharedString::from(format!("project-{}", project.slug)))
-            .relative()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(8.0))
-            .py(px(7.0))
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .when(selected, |d| d.bg(themed(SELECTED)))
-            .when(!selected, |d| d.hover(|s| s.bg(themed(RAISED))))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(project_dot(project))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(project.name.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .pl(px(16.0))
-                    .text_size(px(SIZE_SM))
-                    .text_color(themed(SECONDARY))
-                    .truncate()
-                    .child(text::status(&self.snapshot, project, now)),
-            )
+        let marker = self
+            .drop_at
+            .as_ref()
+            .filter(|d| cx.has_active_drag() && d.target == p.slug)
+            .map(|d| d.above);
+        row.relative()
             .children(marker.map(|above| {
                 div()
                     .absolute()
-                    .left(px(4.0))
-                    .right(px(4.0))
+                    .left_0()
+                    .right_0()
                     .h(px(2.0))
-                    .rounded(px(1.0))
                     .bg(themed(ACCENT))
-                    .map(|d| {
-                        if above {
-                            d.top(px(-2.0))
-                        } else {
-                            d.bottom(px(-2.0))
-                        }
-                    })
+                    .map(|d| if above { d.top_0() } else { d.bottom_0() })
             }))
-            .on_click(
-                cx.listener(move |root, _, window, cx| root.select(Some(slug.clone()), window, cx)),
-            )
             .on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()))
             .on_drag_move(
                 cx.listener(move |root, event: &DragMoveEvent<Dragged>, _, cx| {
@@ -1556,74 +1402,6 @@ impl Root {
                 }),
             )
             .on_drop(cx.listener(|root, dragged: &Dragged, _, cx| root.drop_project(dragged, cx)))
-    }
-
-    fn unfiled_row(&self, i: usize, item: &ItemRef, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.snapshot.state(item);
-        let title = text::item_title(item, state.map(|s| s.title.as_str()), item.label());
-        // An item with a web page opens it; the sidebar has nothing else to show for it.
-        let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
-        let (status, tone) = self.item_status(item);
-        let filed = item.clone();
-        div()
-            .id(("unfiled", i))
-            .group("unfiled-row")
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .px(px(8.0))
-            .py(px(7.0))
-            .rounded(px(6.0))
-            .when_some(url.clone(), |d, url| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(themed(RAISED)))
-                    .on_click(cx.listener(move |root, _, _, cx| root.open_on_web(&url, cx)))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon(icons::item(item), 12.0, chip(tone).1))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id(("unfiled-add", i))
-                            .flex_none()
-                            .px(px(4.0))
-                            .rounded(px(4.0))
-                            .text_size(px(SIZE_SM))
-                            .text_color(themed(MUTED))
-                            .invisible()
-                            .group_hover("unfiled-row", |s| s.visible())
-                            .hover(|s| s.bg(themed(SELECTED)).text_color(themed(TEXT)))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Add to a project").build(window, cx)
-                            })
-                            .on_click(cx.listener(move |root, _, window, cx| {
-                                cx.stop_propagation();
-                                root.file_item(filed.clone(), window, cx);
-                            }))
-                            .child("+"),
-                    )
-                    .when(url.is_some(), |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(SIZE_SM))
-                                .text_color(themed(MUTED))
-                                .child("↗"),
-                        )
-                    }),
-            )
-            .child(div().pl(px(20.0)).flex().child(pill(status, chip(tone))))
     }
 
     /// Says which Claude settings files run older ctx hooks, so approved plans are not captured
@@ -1675,6 +1453,7 @@ impl Root {
         let mut page = div()
             .w_full()
             .max_w(px(HOME_WIDTH))
+            .mx_auto()
             .flex()
             .flex_col()
             .gap(px(28.0));
@@ -1686,10 +1465,29 @@ impl Root {
         {
             page = page.child(self.skill_warning(path, cx));
         }
-        page = page.child(match ready.first() {
-            Some(p) => self.up_next(p, now, cx),
-            None => nothing_ready(needs_step.len(), waiting.len()),
-        });
+        let first = ready.first();
+        let top = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(match first {
+                Some(_) => heading("Up next"),
+                None => nothing_ready(needs_step.len(), waiting.len()),
+            })
+            .child(
+                button("new-project", "+ New project")
+                    .text_size(px(SIZE_SM))
+                    .child(keys("⌘N"))
+                    .on_click(cx.listener(|root, _, window, cx| root.new_project(window, cx))),
+            );
+        page = page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(top)
+                .children(first.map(|p| self.up_next(p, now, cx))),
+        );
         let rest = ready.get(1..).unwrap_or_default();
         if !rest.is_empty() {
             let rows = rest.iter().map(|p| self.ready_row(p, now, cx)).collect();
@@ -1727,7 +1525,7 @@ impl Root {
     }
 
     /// The project to take up next: what to do in it, why, and a button that does it.
-    fn up_next(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
+    fn up_next(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Stateful<Div> {
         let news = self.snapshot.news.get(&p.slug);
         let next = self.snapshot.next_step(p);
         let plan = self.snapshot.plans.get(&p.slug);
@@ -1795,6 +1593,7 @@ impl Root {
                 _ => buttons.child(open("Open", true, cx)),
             };
         let card = div()
+            .id(SharedString::from(format!("up-next-{}", p.slug)))
             .p(px(20.0))
             .rounded(px(10.0))
             .bg(themed(CARD))
@@ -1848,12 +1647,7 @@ impl Root {
             }))
             .children(after.map(|next| field("Next", &text::first_sentence(next))))
             .child(buttons);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(heading("Up next"))
-            .child(card)
+        self.reorderable(card, p, Section::Ready, cx)
     }
 
     /// A project's row on the home view, which opens the project: its name, then what `middle`
@@ -1861,12 +1655,13 @@ impl Root {
     fn home_row(
         &self,
         p: &Project,
+        section: Section,
         middle: impl IntoElement,
         end: impl IntoElement,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let slug = p.slug.clone();
-        div()
+        let row = div()
             .id(SharedString::from(format!("home-{}", p.slug)))
             .flex()
             .items_center()
@@ -1902,7 +1697,8 @@ impl Root {
                     .text_size(px(SIZE_SM))
                     .text_color(themed(MUTED))
                     .child(end),
-            )
+            );
+        self.reorderable(row, p, section, cx)
     }
 
     fn ready_row(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1925,7 +1721,7 @@ impl Root {
             }
             (None, None) => div(),
         };
-        self.home_row(p, action, end, cx)
+        self.home_row(p, Section::Ready, action, end, cx)
     }
 
     fn needs_step_row(
@@ -1973,7 +1769,7 @@ impl Root {
                     root.done(&done, window, cx);
                 })),
             );
-        self.home_row(p, status, links, cx)
+        self.home_row(p, Section::NeedsStep, status, links, cx)
     }
 
     fn waiting_row(
@@ -1998,7 +1794,7 @@ impl Root {
                 wait.map_or_else(|| "Claude working".to_string(), |w| w.condition.describe()),
             ));
         let lasted = wait.map(|w| text::lasted(w.set, now)).unwrap_or_default();
-        self.home_row(p, on, lasted, cx)
+        self.home_row(p, Section::Waiting, on, lasted, cx)
     }
 
     /// Your items that no project holds, folded to one line until you open it.
@@ -2089,8 +1885,8 @@ impl Root {
 
     /// Sets the panel's width so its right edge sits at `x`.
     fn resize_panel(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let width = (f32::from(x) - sidebar_width(self.sidebar_open))
-            .clamp(PANEL_MIN_WIDTH, most_panel_width(window, self.sidebar_open))
+        let width = f32::from(x)
+            .clamp(PANEL_MIN_WIDTH, most_panel_width(window))
             .round();
         if width != self.panel_width {
             self.panel_width = width;
@@ -2103,23 +1899,6 @@ impl Root {
         if let Err(e) = ctx_core::store::write_atomic(&panel_width_path(), text.as_bytes()) {
             eprintln!("ctx: could not save the panel width: {e:#}");
         }
-    }
-
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_open = !self.sidebar_open;
-        let path = sidebar_hidden_path();
-        let saved = if self.sidebar_open {
-            std::fs::remove_file(&path).or_else(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => Ok(()),
-                _ => Err(e.into()),
-            })
-        } else {
-            ctx_core::store::write_atomic(&path, b"")
-        };
-        if let Err(e) = saved {
-            eprintln!("ctx: could not save whether the project list shows: {e:#}");
-        }
-        cx.notify();
     }
 
     fn toggle_panel(&mut self, cx: &mut Context<Self>) {
@@ -3244,9 +3023,7 @@ impl Render for Root {
             .selected_project()
             .filter(|_| self.panel_open)
             .map(|p| {
-                let width = self
-                    .panel_width
-                    .min(most_panel_width(window, self.sidebar_open));
+                let width = self.panel_width.min(most_panel_width(window));
                 self.panel(p, width, now, cx).into_any_element()
             });
         div()
@@ -3266,7 +3043,11 @@ impl Render for Root {
                     root.wait_on_tab(&slug, window, cx);
                 }
             }))
-            .on_action(cx.listener(|root, _: &ToggleSidebar, _, cx| root.toggle_sidebar(cx)))
+            .on_action(cx.listener(|root, _: &GoHome, window, cx| {
+                if root.dialog.is_none() && root.selected.is_some() {
+                    root.select(None, window, cx);
+                }
+            }))
             .on_action(cx.listener(|root, _: &Settings, window, cx| {
                 if root.dialog.is_none() {
                     root.settings(window, cx);
@@ -3329,7 +3110,6 @@ impl Render for Root {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .when(self.sidebar_open, |d| d.child(self.sidebar(now, cx)))
                     .children(panel)
                     .child(main),
             )
@@ -3460,19 +3240,6 @@ fn home_section(section: Section, label: &'static str, rows: Vec<Stateful<Div>>)
 
 fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
     small_button(id, label).when(on, |d| d.bg(themed(SELECTED)).text_color(themed(TEXT)))
-}
-
-fn section_heading(section: Section, count: usize) -> Div {
-    let (name, color) = icons::section(section);
-    let label = section.label();
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .px(px(8.0))
-        .pb(px(4.0))
-        .child(icon_heading(name, color, label.to_string()))
-        .child(count_badge(count))
 }
 
 /// How many items or plans "since you left" lists before folding the rest.

@@ -70,7 +70,6 @@ pub enum Action {
     RenameTab,
     CloseTab,
     TogglePanel,
-    ToggleSidebar,
     ShowJournal,
     EditHandoff,
     AddItem,
@@ -95,7 +94,6 @@ impl Action {
             Action::RenameTab => "Rename the tab",
             Action::CloseTab => "Close the tab",
             Action::TogglePanel => "Show or hide the panel",
-            Action::ToggleSidebar => "Show or hide the project list",
             Action::ShowJournal => "Show the journal",
             Action::EditHandoff => "Edit the handoff",
             Action::AddItem => "Add an item to the project",
@@ -115,7 +113,7 @@ impl Action {
             Action::CloseTab => "⌘W",
             Action::WaitOnTab => "⌘⇧W",
             Action::TogglePanel => "⌘I",
-            Action::ToggleSidebar => "⌘B",
+            Action::Home => "⌘B",
             _ => "",
         }
     }
@@ -124,7 +122,7 @@ impl Action {
 /// The actions that apply with the selected project in `state`, whose label has `query`.
 /// `has_plan` says whether the project has an active plan.
 pub fn actions(query: &str, state: Option<State>, has_plan: bool) -> Vec<Action> {
-    let mut all = vec![Action::NewProject, Action::ToggleSidebar, Action::Settings];
+    let mut all = vec![Action::NewProject, Action::Settings];
     if let Some(state) = state {
         all.push(Action::Home);
         match state {
@@ -523,7 +521,7 @@ mod tests {
     fn actions_follow_the_selected_project() {
         assert_eq!(
             actions("", None, false),
-            [Action::NewProject, Action::ToggleSidebar, Action::Settings]
+            [Action::NewProject, Action::Settings]
         );
         let live = actions("", Some(State::Live), false);
         assert!(live.contains(&Action::Freeze) && !live.contains(&Action::Thaw));

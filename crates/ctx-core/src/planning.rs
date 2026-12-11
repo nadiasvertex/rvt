@@ -779,7 +779,7 @@ pub fn waiting_line(plan: &Plan, condition: &Condition) -> Option<String> {
     ))
 }
 
-/// The plan on one line, as the sidebar shows it: `Plan 3/7 · s4 Wire the GUI`.
+/// The plan on one line, as the app shows it: `Plan 3/7 · s4 Wire the GUI`.
 /// A step blocked while another is ready is named after it: `· s4 waits on PR 4720`.
 pub fn status_line(plan: &Plan) -> String {
     let (finished, total) = plan.progress();

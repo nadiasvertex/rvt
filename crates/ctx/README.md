@@ -11,7 +11,7 @@ themselves, so projects that are ready to work on come to the top.
 Keep one project for each piece of work, let Claude keep its plan up to date, and always take the
 project that Home shows as Up next.
 
-1. **Make a project.** Press ⌘N and pick the directory you work in.
+1. **Make a project.** Choose + New project on Home, or press ⌘N, and pick the directory you work in.
 2. **Add what belongs to it.** Press ⌘⇧A to add its work items, PRs and MRs. Claude adds the ones
    it creates.
 3. **Plan it.** Press ⌘⇧T for a Claude tab and approve a plan in plan mode, which becomes the
@@ -22,7 +22,7 @@ project that Home shows as Up next.
 5. **Set a wait when you need something from someone else.** Press Wait… and pick the review, build
    or date. ctx watches for it. With a plan only the current step waits, and the project stays in
    Ready while another step can be done.
-6. **Take the next project.** Go home and do what Up next says. Since you left shows what changed.
+6. **Take the next project.** Press ⌘B to go home and do what Up next says. Since you left shows what changed.
 7. **Freeze a project you are leaving for a while.** Claude drafts the handoff and ctx closes the
    tabs. Thaw brings both back.
 8. **Mark it done** when the work is finished.
@@ -45,7 +45,7 @@ below work on the same store from any terminal. Elsewhere, ctx is the command li
 
 ## The app
 
-The sidebar groups the projects by whether they need you:
+The app opens on Home, which groups the projects by whether they need you:
 
 - **Ready** holds the projects you can work on, those with something new first. A project has
   something new when Claude finished, asked a question or needs your permission, or when what it
@@ -56,25 +56,23 @@ The sidebar groups the projects by whether they need you:
 
 Within these, live projects come before frozen ones. A live project's dot is filled and a frozen
 one's is a ring. Drag a project to reorder it; it keeps its place when it moves to another
-section. A project moves only among those its section sorts alike. Unfiled folds to one line with
-a count, and clicking it lists the items.
+section. A project moves only among those its section sorts alike.
 
-With no project selected, the app shows the home view. **Up next** is the first project in Ready,
+**Up next** is the first project in Ready,
 with what to do in it, why, and a button that does it. Under it, the other ready projects each
 show what to do, the ones that need a next step have links to write one or mark the project done,
 and the waiting ones show what they wait on and for how long. Unfiled, at the bottom, opens to
 your PRs, MRs and work items that no project holds. Clicking an item opens it in the browser.
-Add to project… on an unfiled item, or +
-beside it in the sidebar, adds it to a project you pick and shows that project.
+Add to project… on an unfiled item adds it to a project you pick and shows that project.
 
 In a project, + Add on the panel's Items heading, ⌘⇧A, or "Add an item to the project" in the
 palette adds an item. It takes what `ctx link` takes: a URL, a path, `pr 123`, `#456`,
 `project!78`, `!78`, `owner/repo#12`, `Codeberg:owner/repo#12`, `branch` or `branch:name`, with a
 branch read in the project's directory. It also lists your unfiled items to pick from.
 
-The sidebar is the project list on the left, which ⌘B or Projects in the title bar hides. A
-selected project shows the project panel next to it, which ⌘I or Panel in the title bar hides,
-and its workspace to the right. Drag the panel's right edge to resize it. The title bar names the
+A project fills the window. ‹ Home in the title bar, or ⌘B, goes back to Home, and shows how many
+other projects have something new. ⌘K goes straight to another project. The project panel is on
+the left, which ⌘I or Panel in the title bar hides, and the workspace is to the right. Drag the panel's right edge to resize it. The title bar names the
 active tab, and the project too while the panel is hidden. The workspace is a
 set of tabs that keep running when you switch projects. It opens with one tab per window of the
 project's saved layout, or one shell in the project directory. A frozen project opens with none
@@ -93,7 +91,7 @@ them without thawing. Notes and PRs still open in tabs, and the saved layout sta
 | ⌘⇧W | Wait on the current tab: a Claude tab waits for that session to stop or ask for input, and a PR or MR tab waits for any activity on it. A terminal or note tab opens the wait dialog. |
 | ⌘⇧[ and ⌘⇧] | Move between tabs |
 | ⌘I | Show or hide the panel |
-| ⌘B | Show or hide the project list |
+| ⌘B | Go home |
 
 A tab is named after its program and directory, such as `zsh · rvt`. A Claude tab's dot turns
 teal while Claude works, as the panel's Claude sessions do. Double-click a tab to rename
@@ -321,7 +319,7 @@ item, to each project the entry went to. `--message -` reads the summary from st
   cache.json          the latest state of every item
   inbox.json          your PRs, MRs and work items, for the app's Unfiled section
   index.db            the search index; ctx reindex rebuilds it
-  order               the sidebar order, one project slug per line
+  order               the order of your projects, one slug per line
   terminal-id         the last terminal number the app handed out
 ```
 

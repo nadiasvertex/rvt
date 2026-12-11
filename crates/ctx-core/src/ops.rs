@@ -858,7 +858,7 @@ pub fn create(name: &str, cwd: &Path) -> Result<Project> {
             }
         }
     }
-    // A new project goes to the top of the sidebar.
+    // A new project goes to the top of the order.
     let _ = order::add_to_top(&project.slug);
     store::commit(&format!("Create {}", project.slug));
     reindex_project(&project.slug);

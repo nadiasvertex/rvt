@@ -1,4 +1,4 @@
-//! The ctx app: one window with the project sidebar, the home view, each project's workspace of
+//! The ctx app: one window with the home view, each project's workspace of
 //! tabs and the project panel.
 
 mod bridge;
@@ -26,9 +26,7 @@ use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
-use root::{
-    AddItem, NewProject, OpenPalette, Root, Settings, TogglePanel, ToggleSidebar, WaitOnTab,
-};
+use root::{AddItem, GoHome, NewProject, OpenPalette, Root, Settings, TogglePanel, WaitOnTab};
 use workspace::{CloseTab, NewBriefedClaude, NewClaude, NewTerminal, NextTab, PreviousTab};
 
 actions!(ctx, [Quit]);
@@ -58,7 +56,7 @@ pub fn run() -> Result<i32> {
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-,", Settings, None),
                 KeyBinding::new("cmd-i", TogglePanel, None),
-                KeyBinding::new("cmd-b", ToggleSidebar, None),
+                KeyBinding::new("cmd-b", GoHome, None),
                 KeyBinding::new("cmd-n", NewProject, None),
                 KeyBinding::new("cmd-k", OpenPalette, None),
                 KeyBinding::new("cmd-t", NewTerminal, None),

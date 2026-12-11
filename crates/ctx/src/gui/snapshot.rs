@@ -149,7 +149,15 @@ impl Snapshot {
         })
     }
 
-    /// The projects in `section`, in sidebar order.
+    /// How many projects other than `current` are ready with something new.
+    pub fn new_elsewhere(&self, current: Option<&str>) -> usize {
+        self.section(Section::Ready)
+            .iter()
+            .filter(|p| self.news.contains_key(&p.slug) && current != Some(p.slug.as_str()))
+            .count()
+    }
+
+    /// The projects in `section`, in the user's order.
     pub fn section(&self, section: Section) -> Vec<&Project> {
         self.sections()
             .into_iter()
@@ -395,6 +403,25 @@ mod tests {
         let _ = fs::remove_dir_all(&config);
         assert!(kept);
         assert!(!gone);
+    }
+
+    #[test]
+    fn home_counts_the_other_projects_that_are_ready_with_something_new() {
+        let news = || News::Finished {
+            message: "Done.".into(),
+            at: Utc::now(),
+        };
+        let snapshot = Snapshot {
+            projects: ["here", "new", "quiet", "busy"]
+                .map(|slug| project(slug, State::Live, None))
+                .into(),
+            claude: HashMap::from([("busy".to_string(), vec![session(Status::Busy)])]),
+            news: HashMap::from(["here", "new", "busy"].map(|s| (s.to_string(), news()))),
+            ..Snapshot::default()
+        };
+        // A project where Claude works again has nothing for you yet.
+        assert_eq!(snapshot.new_elsewhere(Some("here")), 1);
+        assert_eq!(snapshot.new_elsewhere(None), 2);
     }
 
     #[test]
