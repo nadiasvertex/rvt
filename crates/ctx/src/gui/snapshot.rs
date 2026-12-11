@@ -51,6 +51,8 @@ pub struct Snapshot {
     pub plans: HashMap<String, Plan>,
     /// Claude settings files that run older ctx hooks and lack the newer ones.
     pub hooks_lacking: Vec<PathBuf>,
+    /// Claude's installed ctx skill, when it is not the one this ctx has.
+    pub old_skill: Option<PathBuf>,
 }
 
 impl Snapshot {
@@ -112,6 +114,9 @@ impl Snapshot {
             resumable,
             plans,
             hooks_lacking: watch::hooks_lacking(&config_dirs),
+            old_skill: cfg
+                .map(|c| c.claude.skill_path())
+                .filter(|path| skill_is_old(path)),
         }
     }
 
@@ -148,6 +153,11 @@ impl Snapshot {
     pub fn ready(&self) -> Vec<&Project> {
         self.section(Section::Ready)
     }
+}
+
+/// Whether a ctx skill is installed at `path` that is not the one this ctx has.
+fn skill_is_old(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text != crate::SKILL)
 }
 
 /// Journal entries from the text of `journal.md`, whose headings start with the local time.

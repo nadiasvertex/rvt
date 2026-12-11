@@ -6,6 +6,41 @@ files, URLs and research notes. Freezing a project writes a short handoff and sa
 coming back shows what changed since you left. Wait conditions on live or frozen projects clear
 themselves, so projects that are ready to work on come to the top.
 
+## How to use ctx
+
+Keep one project for each piece of work, let Claude keep its plan up to date, and always take the
+next project from the top of Ready.
+
+1. **Make a project.** Press ⌘N and pick the directory you work in.
+2. **Add what belongs to it.** Press ⌘⇧A to add its work items, PRs and MRs. Claude adds the ones
+   it creates.
+3. **Plan it.** Press ⌘⇧T for a Claude tab and approve a plan in plan mode, which becomes the
+   project's plan. For a small job, skip the plan and use Edit beside Handoff to write the next
+   step.
+4. **Work.** Choose Continue in Claude under the plan's next step. Claude marks steps finished and
+   writes the journal, so you don't keep notes on progress.
+5. **Set a wait when you need something from someone else.** Press Wait… and pick the review, build
+   or date. ctx watches for it. With a plan only the current step waits, and the project stays in
+   Ready while another step can be done.
+6. **Take the next project.** Go home and open the first one in Ready. Since you left shows what
+   changed.
+7. **Freeze a project you are leaving for a while.** Claude drafts the handoff and ctx closes the
+   tabs. Thaw brings both back.
+8. **Mark it done** when the work is finished.
+
+You don't set a wait for Claude while the app is open: a live project where Claude is working
+shows under Waiting, and comes back to Ready when Claude stops.
+
+| To | Use |
+| -- | --- |
+| Stop until something happens, and keep the tabs | Wait… |
+| Put the project away and close its tabs | Freeze… |
+| Do something before the plan's next step | Do something else first… |
+| Change what comes next in a project with no plan | Edit, beside Handoff |
+| Record something the plan doesn't say, such as work half done | Left off, in Edit or Freeze… |
+
+The rest of this page is reference.
+
 On macOS, `ctx` with no arguments opens the ctx app, a window with its own terminals. The commands
 below work on the same store from any terminal. Elsewhere, ctx is the command line alone.
 
@@ -145,7 +180,8 @@ hooks do nothing outside a terminal of the ctx app.
 To let Claude read your projects and record its finished work in their journals, run
 `ctx skill --write`. It installs the `ctx` skill under the Claude config directory set by
 `config_dir` in the `[claude]` section, or under `~/.claude` when that is empty. It removes the
-`ctx-update` skill that earlier versions installed.
+`ctx-update` skill that earlier versions installed. Run it again after you upgrade ctx; the home
+view says when the installed skill is from another version.
 
 ## Commands
 
@@ -168,13 +204,15 @@ default to that terminal's project, which the app names in `CTX_PROJECT`.
 
 ### Wait conditions
 
-A wait condition says what a project waits on. It can be:
+A wait condition says what a project waits on. With an active plan it blocks the plan's current
+step, and the project waits only while no other step is ready. A wait on Claude or on a command is
+the exception: it makes the project wait and leaves the plan alone. It can be:
 
-- Claude finishing or asking for input, in any terminal of the project or only in this one
+- Claude finishing, asking for input or exiting, in any terminal of the project or only in this one
 - a `ctx run` command exiting
 - any activity on a PR, MR or work item, whichever comes first: on a PR or MR an approval, a vote
   for changes, a comment or a close; on a work item a comment, a change of state or a close
-  (`ctx wait activity <item>`)
+  (`ctx wait activity <item>`, or just `ctx wait <item>`)
 - a PR or MR merged or closed, or its CI finishing
 - a work item reaching a state
 - a date passing
@@ -182,6 +220,14 @@ A wait condition says what a project waits on. It can be:
 
 `ctx wait claude` in a terminal of the ctx app waits on the Claude session in that terminal, and
 `--any` waits on any Claude session in the project.
+
+### Plans
+
+A plan holds a goal and steps, and a project has at most one active plan. Approving a plan in
+Claude's plan mode, in a terminal of the ctx app, makes it the active one. Its step in progress
+and its next step then take the place of Doing and Next in the handoff. Claude records progress
+with `ctx plan`, whose `--help` lists the commands, and the Plan tab shows the steps, the notes and
+the questions Claude has for you. Finishing the last step closes the plan.
 
 ### Notes
 
@@ -237,6 +283,8 @@ item, to each project the entry went to. `--message -` reads the summary from st
     brief.json        the last Claude brief
     responses/        Claude's responses to PR and MR threads, one file per item
     notes/<date>-<title>.md
+    plans/<plan>/     plan.toml, the plan, and log.jsonl, the changes to it
+    plans/active      the active plan's name
   cache.json          the latest state of every item
   inbox.json          your PRs, MRs and work items, for the app's Unfiled section
   index.db            the search index; ctx reindex rebuilds it

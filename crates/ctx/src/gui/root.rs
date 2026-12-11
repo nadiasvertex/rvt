@@ -153,6 +153,8 @@ pub struct Root {
     unfiled_open: bool,
     /// Whether the user hid the home view's warning about Claude hooks that need updating.
     hooks_hidden: bool,
+    /// Whether the user hid the warning that Claude has an older ctx skill.
+    skill_hidden: bool,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
     workspaces: HashMap<String, Entity<Workspace>>,
@@ -301,6 +303,7 @@ impl Root {
             since_groups_open: BTreeSet::new(),
             unfiled_open: false,
             hooks_hidden: false,
+            skill_hidden: false,
             drop_at: None,
             workspaces: HashMap::new(),
             claude,
@@ -771,9 +774,8 @@ impl Root {
         };
         let (s, bridge) = (slug.to_string(), self.bridge.clone());
         let task = cx.background_spawn(async move {
-            let project = ctx_core::store::load(&s)?;
-            ops::set_wait(&bridge, &s, Some(target.condition()))?;
-            anyhow::Ok(format!("{} waits on {}.", project.name, target.describe()))
+            let step = ops::wait_on(&bridge, &s, Some(target.condition()))?;
+            ops::wait_note(&s, &target.describe(), step.as_ref())
         });
         self.finish_wait(task, window, cx);
     }
@@ -1519,39 +1521,35 @@ impl Root {
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        div()
-            .flex()
-            .items_start()
-            .gap(px(12.0))
-            .px(px(16.0))
-            .py(px(12.0))
-            .rounded(px(10.0))
-            .bg(rgb(chip(Tone::Warn).0))
-            .child(icon(IconName::TriangleAlert, 16.0, WAIT))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("ctx's Claude hooks need updating"),
-                    )
-                    .child(div().text_color(rgb(SECONDARY)).child(format!(
-                        "{files} runs older ctx hooks. Until it has the new ones, plans you \
-                         approve in plan mode are not added to the project, and your answers \
-                         to a plan's questions do not reach Claude. Run ctx hooks and merge its \
-                         output into the file."
-                    ))),
-            )
-            .child(
-                link("hooks-hide", "Hide").on_click(cx.listener(|root, _, _, cx| {
-                    root.hooks_hidden = true;
-                    cx.notify();
-                })),
-            )
+        let text = format!(
+            "{files} runs older ctx hooks. Until it has the new ones, plans you approve in plan \
+             mode are not added to the project, and your answers to a plan's questions do not \
+             reach Claude. Run ctx hooks and merge its output into the file."
+        );
+        warning(
+            "ctx's Claude hooks need updating",
+            text,
+            link("hooks-hide", "Hide").on_click(cx.listener(|root, _, _, cx| {
+                root.hooks_hidden = true;
+                cx.notify();
+            })),
+        )
+    }
+
+    fn skill_warning(&self, path: &std::path::Path, cx: &mut Context<Self>) -> Div {
+        let text = format!(
+            "{} is from another version of ctx, so Claude may not follow your plans and waits \
+             as this one does. Run ctx skill --write to replace it.",
+            path.display()
+        );
+        warning(
+            "Claude's ctx skill needs updating",
+            text,
+            link("skill-hide", "Hide").on_click(cx.listener(|root, _, _, cx| {
+                root.skill_hidden = true;
+                cx.notify();
+            })),
+        )
     }
 
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1588,6 +1586,11 @@ impl Root {
             );
         if !self.snapshot.hooks_lacking.is_empty() && !self.hooks_hidden {
             page = page.child(self.hooks_warning(cx));
+        }
+        if let Some(path) = &self.snapshot.old_skill
+            && !self.skill_hidden
+        {
+            page = page.child(self.skill_warning(path, cx));
         }
         if !ready.is_empty() {
             let mut grid = div().flex().flex_col().gap(px(12.0));
@@ -2556,7 +2559,10 @@ impl Root {
                 None => {}
             }
             if doing.trim().is_empty() && next.trim().is_empty() && p.wait.is_none() {
-                fields = fields.child(div().text_color(rgb(SECONDARY)).child("No handoff yet."));
+                fields = fields.child(div().text_color(rgb(SECONDARY)).child(
+                    "No plan yet. Approve one in Claude's plan mode, or use Edit to write the next \
+                     step.",
+                ));
             }
             let s = p.slug.clone();
             let edit = link("handoff-edit", "Edit").on_click(
@@ -3179,6 +3185,29 @@ fn reviewable(item: &ctx_core::item::ItemRef) -> bool {
 
 /// A button in the title bar that shows or hides part of the window, highlighted while it shows.
 /// Its mouse down must stop there, so it does not start moving the window.
+/// A warning on the home view, with a link that hides it.
+fn warning(title: &'static str, text: String, hide: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(12.0))
+        .rounded(px(10.0))
+        .bg(rgb(chip(Tone::Warn).0))
+        .child(icon(IconName::TriangleAlert, 16.0, WAIT))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_color(rgb(SECONDARY)).child(text)),
+        )
+        .child(hide)
+}
+
 fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
     small_button(id, label).when(on, |d| d.bg(rgb(SELECTED)).text_color(rgb(TEXT)))
 }

@@ -20,38 +20,52 @@ use store::State;
 
 const USAGE: &str = "ctx: switch between projects without losing your place
 
-usage:
-  ctx done [project]      hide a finished project (it stays searchable)
-  ctx reopen <project>    make a done project live again
-  ctx list                projects and their state
-  ctx wait <condition>    set a wait condition; --clear removes it
-        claude | cmd [label] | activity <item> | closed <item> | ci <item>
-        state <item> <state> | until <30m|2h|3d|thu|2026-11-20> | <free text>
-  ctx note [title]        write a note in $EDITOR
-  ctx clip                save the clipboard (or stdin) as a note
-        [--title T] [--source teams|email|web|ai|local] [--link URL]
+Keep one project per piece of work. Add its items, plan it with Claude, set a wait when you
+need something from someone else, and take the next project from the top of Ready in the app.
+
+ctx with no arguments opens the ctx app.
+
+put things in a project:
   ctx link <item>         add a URL, path, `pr 123`, `#456`, `project!78`, `!78`,
                           `owner/repo#12`, `Codeberg:owner/repo#12` or `branch`
         [--title T]
+  ctx note [title]        write a note in $EDITOR
+  ctx clip                save the clipboard (or stdin) as a note
+        [--title T] [--source teams|email|web|ai|local] [--link URL]
+  ctx import <link|words> summarize a Teams thread or email into a note, through Claude
+
+do the work:
+  ctx plan <command>      plans in a project, step by step; ctx plan --help lists the commands
   ctx update <item>...    add a summary of finished work to the journal of each project that
-        [--add <item>]... holds the items; --add puts new items in those projects too
-        [--message T | --message -] [--project NAME]
+        [--add <item>]... holds the items; --add puts new items in those projects too, and
+        [--message T | --message -] [--project NAME] [--step <step>]
+                          --step also finishes a step of the active plan
   ctx respond post <item> post the checked replies to a PR's or MR's review threads, saved
                           in the project's responses for it, and resolve the threads marked
-  ctx import <link|words> summarize a Teams thread or email into a note, through Claude
-  ctx update <item>... --step <step>   the same, also finishing a step of the active plan
-  ctx plan <command>      plans in a project, step by step; ctx plan --help lists the commands
-  ctx search <words>      search notes, handoffs and items [--all]
+
+wait on something:
+  ctx wait <condition>    set a wait condition; --clear removes it
+        <item> | activity <item> | closed <item> | ci <item> | state <item> <state>
+        until <30m|2h|3d|thu|2026-11-20> | claude | cmd [label] | <free text>
   ctx run -- <command>    run a command and wait on it [--no-wait]
-  ctx refresh [project]   fetch items now
-  ctx reindex             rebuild the search index
-  ctx hooks               print the Claude Code hooks that report to ctx
-  ctx skill               print the Claude skill for reading and updating projects
-        [--write]         install it, replacing the ctx-update skill
+
+find your place:
+  ctx list                projects and their state
+  ctx search <words>      search notes, handoffs and items [--all]
   ctx summarize <project> ask Claude for a summary of the project's last handoff
   ctx brief <project>     ask Claude for a brief on picking the project back up
 
-ctx with no arguments opens the ctx app.
+finish:
+  ctx done [project]      hide a finished project (it stays searchable)
+  ctx reopen <project>    make a done project live again
+
+setup and upkeep:
+  ctx hooks               print the Claude Code hooks that report to ctx
+  ctx skill               print the Claude skill for reading and updating projects
+        [--write]         install it, replacing the ctx-update skill
+  ctx refresh [project]   fetch items now
+  ctx reindex             rebuild the search index
+
 Most commands take --project <name>; in a terminal of the ctx app they default to its project.";
 
 /// The front end for commands run from a shell. It has no workspaces of its own and refuses

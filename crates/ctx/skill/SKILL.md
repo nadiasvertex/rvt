@@ -141,8 +141,9 @@ ctx plan done s4 -m "<summary>"         # when the step is finished
   text. ctx watches every blocked step and unblocks it when the condition is met, and the
   project only counts as waiting while no other step is ready, so carry on with a ready step.
   `ctx plan unblock s4` undoes it. With an active plan, `ctx wait` blocks the current step,
-  unless a step already waits on the same kind of thing (a time, Claude, a command, or the same
-  kind of wait on one item); that step then waits on the new condition instead.
+  unless a step already waits on the same kind of thing (a time, or the same kind of wait on one
+  item); that step then waits on the new condition instead. `ctx wait claude`
+  and `ctx run` are about what runs now, so they make the project wait and leave the plan alone.
 
 Finishing or skipping the last open step finishes the plan. Don't run `ctx plan finish` or
 `--abandon`, and don't make another plan active, unless the user asks.

@@ -388,33 +388,27 @@ impl WaitDialog {
         self.busy = true;
         let bridge = self.bridge.clone();
         let slug = self.project.slug.clone();
-        let note = condition
-            .as_ref()
-            .map(|c| format!("{} waits on {}.", self.project.name, c.describe()));
+        let what = condition.as_ref().map(Condition::describe);
         let task = run(cx, move || {
-            ops::set_wait(&bridge, &slug, condition)?;
-            Ok(None)
+            let step = ops::wait_on(&bridge, &slug, condition)?;
+            what.map(|what| ops::wait_note(&slug, &what, step.as_ref()))
+                .transpose()
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |d, cx| d.finish(result, note, cx));
+            let _ = this.update(cx, |d, cx| d.finish(result, cx));
         })
         .detach();
         cx.notify();
     }
 
     /// Setting a wait goes home, so the project is seen moving to Waiting; clearing one stays.
-    fn finish(
-        &mut self,
-        result: Result<Option<String>>,
-        note: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish(&mut self, result: Result<Option<String>>, cx: &mut Context<Self>) {
         self.busy = false;
-        match (result, note) {
-            (Ok(_), Some(note)) => cx.emit(DialogEvent::Home(note)),
-            (Ok(_), None) => cx.emit(DialogEvent::Close),
-            (Err(e), _) => self.error = Some(format!("{e:#}")),
+        match result {
+            Ok(Some(note)) => cx.emit(DialogEvent::Home(note)),
+            Ok(None) => cx.emit(DialogEvent::Close),
+            Err(e) => self.error = Some(format!("{e:#}")),
         }
         cx.notify();
     }

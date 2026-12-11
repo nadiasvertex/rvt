@@ -452,15 +452,25 @@ pub fn set_wait(terminals: &dyn Terminals, slug: &str, condition: Option<Conditi
 /// Sets or removes a wait, and returns the step it blocked or unblocked. With an active plan a
 /// wait blocks the current step, unless a step is already blocked on a wait of the same kind,
 /// which then waits on the new one instead; removing the wait unblocks the step the plan is
-/// stalled on. The project's own wait then follows the plan. Without one the project waits as
-/// such.
+/// stalled on. The project's own wait then follows the plan. Without a plan, or when the wait is
+/// on a Claude session or a command, the project waits as such.
 pub fn wait_on(
     terminals: &dyn Terminals,
     slug: &str,
     condition: Option<Condition>,
 ) -> Result<Option<StepId>> {
-    if let Some(plan) = crate::planning::active(slug) {
+    let on_session = condition.as_ref().is_some_and(Condition::is_session);
+    if let Some(plan) = crate::planning::active(slug).filter(|_| !on_session) {
         let project = store::load(slug)?;
+        if project.wait.as_ref().is_some_and(Wait::is_session) {
+            store::update(slug, |p| p.wait = None)?;
+            if condition.is_none() {
+                store::append_journal(slug, "wait removed", "")?;
+                crate::planning::sync_wait(slug)?;
+                store::commit(&format!("Wait in {slug}"));
+                return Ok(None);
+            }
+        }
         let stamp = Stamp {
             time: Utc::now(),
             author: crate::planning::author(&project),
@@ -509,6 +519,20 @@ pub fn wait_on(
     Ok(None)
 }
 
+/// What to tell the user once a wait on `what` is set: that the project waits, or that only the
+/// step does because another step is ready.
+pub fn wait_note(slug: &str, what: &str, step: Option<&StepId>) -> Result<String> {
+    let project = store::load(slug)?;
+    let ready = crate::planning::active(slug).and_then(|p| p.current().map(|s| s.id.clone()));
+    Ok(match (step, ready) {
+        (Some(step), Some(ready)) if !project.waiting() => format!(
+            "Step {step} waits on {what}. {} is still ready, at step {ready}.",
+            project.name
+        ),
+        _ => format!("{} waits on {what}.", project.name),
+    })
+}
+
 /// Clears what the project waits on when it is met, and tells the user. Returns the reason.
 /// With an active plan every blocked step is watched: a met condition puts its step back to do,
 /// and the project's wait, when the plan was stalled, is cleared with the reason.
@@ -517,6 +541,12 @@ pub fn evaluate(terminals: &dyn Terminals, slug: &str) -> Option<String> {
     if let Some(plan) = crate::planning::active(slug) {
         return evaluate_plan(terminals, &project, &plan);
     }
+    clear_met_wait(terminals, &project)
+}
+
+/// Clears the project's own wait when it is met, and tells the user. Returns the reason.
+fn clear_met_wait(terminals: &dyn Terminals, project: &Project) -> Option<String> {
+    let slug = project.slug.as_str();
     let wait = project.wait.as_ref().filter(|w| w.is_waiting())?;
     let reason = wait::check(wait, &cache::load().items, &store::events(slug), Utc::now())?;
     let cleared = Cleared {
@@ -537,6 +567,15 @@ pub fn evaluate(terminals: &dyn Terminals, slug: &str) -> Option<String> {
 
 fn evaluate_plan(terminals: &dyn Terminals, project: &Project, plan: &Plan) -> Option<String> {
     let slug = project.slug.as_str();
+    let mut session_reason = None;
+    if project.wait.as_ref().is_some_and(Wait::is_session) {
+        session_reason = clear_met_wait(terminals, project);
+        if session_reason.is_some() {
+            // A plan stalled meanwhile shows what it waits on again.
+            let _ = crate::planning::sync_wait(slug);
+        }
+    }
+    let project = &store::load(slug).ok()?;
     let items = cache::load().items;
     let events = store::events(slug);
     let now = Utc::now();
@@ -548,10 +587,13 @@ fn evaluate_plan(terminals: &dyn Terminals, project: &Project, plan: &Plan) -> O
             Some((step.id.clone(), step.title.clone(), reason))
         })
         .collect();
-    let (_, _, first) = met.first()?.clone();
+    let Some((_, _, first)) = met.first().cloned() else {
+        return session_reason;
+    };
     let stalled = plan.stalled_on().map(|s| s.id.clone());
     let frees_stall = met.iter().any(|(id, _, _)| Some(id) == stalled.as_ref());
-    if frees_stall && project.waiting() {
+    let plan_waits = project.wait.as_ref().is_some_and(|w| !w.is_session());
+    if frees_stall && project.waiting() && plan_waits {
         let cleared = Cleared {
             at: now,
             reason: first.clone(),
@@ -1191,6 +1233,96 @@ mod tests {
         assert_eq!(step.unwrap().as_str(), "s2");
         assert!(matches!(step_status("work", 1), StepStatus::Blocked { .. }));
         assert!(!store::load("work").unwrap().waiting(), "s1 is still ready");
+    }
+
+    #[test]
+    fn waiting_on_claude_or_a_command_leaves_the_plan_alone() {
+        let _home = TempHome::new("ops-wait-session");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        crate::planning::change("work", &plan.slug, &user(), |p| {
+            Ok(((), p.start(&p.find_step("s1")?)?))
+        })
+        .unwrap();
+        assert_eq!(
+            wait_on(&terminals, "work", Some(make_test())).unwrap(),
+            None
+        );
+        assert_eq!(step_status("work", 0), StepStatus::Doing);
+        assert!(store::load("work").unwrap().waiting());
+
+        // Claude changes the plan while it works, which keeps the wait.
+        crate::planning::change("work", &plan.slug, &user(), |p| {
+            Ok(((), p.note(&p.find_step("s1")?, "a dead end", &user())?))
+        })
+        .unwrap();
+        assert!(store::load("work").unwrap().waiting());
+
+        command_ran("work");
+        assert!(evaluate(&terminals, "work").is_some());
+        assert!(!store::load("work").unwrap().waiting());
+        assert_eq!(step_status("work", 0), StepStatus::Doing);
+    }
+
+    #[test]
+    fn a_wait_on_claude_does_not_block_the_first_step_of_the_plan_it_writes() {
+        let _home = TempHome::new("ops-wait-session-plan");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let claude = Condition::Claude { terminal: None };
+        set_wait(&terminals, "work", Some(claude)).unwrap();
+        crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        assert_eq!(step_status("work", 0), StepStatus::Todo);
+    }
+
+    #[test]
+    fn a_stalled_plan_waits_on_its_step_again_once_the_command_exits() {
+        let _home = TempHome::new("ops-wait-session-stalled");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        let plan = crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        for (step, on) in [("s1", "jdoe"), ("s2", "kim")] {
+            block_step(&terminals, "work", &plan.slug, step, manual(on), &user()).unwrap();
+        }
+        wait_on(&terminals, "work", Some(make_test())).unwrap();
+        assert_eq!(wait_step("work"), None);
+        command_ran("work");
+        assert!(evaluate(&terminals, "work").is_some());
+        assert_eq!(wait_step("work").as_deref(), Some("s1"));
+
+        // Removing the wait on a command leaves the steps blocked.
+        wait_on(&terminals, "work", Some(claude_stops())).unwrap();
+        assert_eq!(wait_on(&terminals, "work", None).unwrap(), None);
+        assert_eq!(wait_step("work").as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn the_note_for_a_wait_says_when_another_step_is_ready() {
+        let _home = TempHome::new("ops-wait-note");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let note = || {
+            let step = wait_on(&terminals, "work", Some(manual("jdoe"))).unwrap();
+            wait_note("work", "jdoe", step.as_ref()).unwrap()
+        };
+        assert_eq!(
+            note(),
+            "Step s1 waits on jdoe. Work is still ready, at step s2."
+        );
+        crate::planning::change("work", "ship", &user(), |p| {
+            Ok(((), p.block(&p.find_step("s2")?, manual("kim"))?))
+        })
+        .unwrap();
+        assert_eq!(
+            wait_note("work", "kim", None).unwrap(),
+            "Work waits on kim."
+        );
+    }
+
+    fn claude_stops() -> Condition {
+        Condition::Claude { terminal: None }
     }
 
     #[test]

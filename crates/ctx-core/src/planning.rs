@@ -151,12 +151,16 @@ pub fn change<T>(
 /// Makes the project's wait follow its active plan. When no step is ready, the project waits on
 /// the condition of the step the plan is stalled on; once a step is ready, a wait the plan set
 /// goes, while a cleared one stays to say why the project is ready. A wait set before the plan
-/// kept waits on its steps moves onto the current step first, so it is still watched.
+/// kept waits on its steps moves onto the current step first, so it is still watched. A wait on
+/// a Claude session or a command is not about the plan, so it stays as it is until it clears.
 pub fn sync_wait(project: &str) -> Result<()> {
     let Some(slug) = active_slug(project) else {
         return drop_plan_wait(project);
     };
     let waiting = store::load(project)?.wait.filter(Wait::is_waiting);
+    if waiting.as_ref().is_some_and(Wait::is_session) {
+        return Ok(());
+    }
     if let Some(wait) = &waiting {
         adopt_wait(project, &slug, wait)?;
     }

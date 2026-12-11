@@ -74,6 +74,13 @@ impl Condition {
         }
     }
 
+    /// Whether the condition is about something running in a terminal now, a Claude session or a
+    /// command, rather than about the work. It belongs to the project even when a plan is active:
+    /// Claude working on a step does not block the step.
+    pub fn is_session(&self) -> bool {
+        matches!(self, Condition::Claude { .. } | Condition::Command { .. })
+    }
+
     /// Whether a project waiting on both would wait on the same thing twice: two times, two
     /// Claude or command waits, the same kind of wait on one item, or the same free text. A new
     /// wait replaces one of the same kind.
@@ -143,6 +150,13 @@ impl Condition {
     }
 }
 
+/// Whether an item's key names a PR, an MR or a work item, which ctx can watch for activity.
+fn has_activity(key: &str) -> bool {
+    ["pr-", "mr-", "gh-", "fj-", "wi-"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
 fn is_review(item: &str) -> bool {
     item.starts_with("pr-") || item.starts_with("mr-")
 }
@@ -186,6 +200,11 @@ impl Wait {
 
     pub fn is_waiting(&self) -> bool {
         self.cleared.is_none()
+    }
+
+    /// Whether the project itself still waits on a Claude session or a command.
+    pub fn is_session(&self) -> bool {
+        self.is_waiting() && self.step.is_none() && self.condition.is_session()
     }
 }
 
@@ -283,13 +302,14 @@ pub fn check(
             .filter(|e| {
                 matches!(
                     e.kind,
-                    EventKind::ClaudeStop | EventKind::ClaudeNotification
+                    EventKind::ClaudeStop | EventKind::ClaudeNotification | EventKind::ClaudeEnd
                 )
             })
             .filter(|e| terminal.is_none() || e.terminal == *terminal)
             .next_back()
             .map(|e| match e.kind {
                 EventKind::ClaudeNotification => "Claude needs input".to_string(),
+                EventKind::ClaudeEnd => "Claude exited".to_string(),
                 _ => "Claude finished".to_string(),
             }),
         Condition::Command { label } => events
@@ -307,7 +327,7 @@ pub fn check(
 /// Parses the shell form of a wait condition, as `ctx wait` takes it: `claude`, `cmd`,
 /// `activity <item>`, `closed <item>`, `ci <item>`, `state <item> <state>`, `until <date or
 /// duration>`, or any other text as a manual wait. `review`, `approved`, `comment` and `reply`
-/// are other names for `activity`.
+/// are other names for `activity`, and an item of the project on its own means `activity` on it.
 pub fn parse_shell(
     args: &[String],
     resolve: impl Fn(&str) -> Option<(String, String)>,
@@ -348,9 +368,18 @@ pub fn parse_shell(
             .ok_or_else(|| {
                 "use a duration such as 30m, 2h or 3d, or a date such as 2026-11-20".into()
             }),
-        Some(_) => Ok(Condition::Manual {
-            text: words.join(" "),
-        }),
+        Some(_) => {
+            let text = words.join(" ");
+            Ok(match resolve(&text).filter(|(key, _)| has_activity(key)) {
+                Some((item, label)) => Condition::Review {
+                    item,
+                    label,
+                    after: None,
+                    status: None,
+                },
+                None => Condition::Manual { text },
+            })
+        }
     }
 }
 
@@ -854,6 +883,12 @@ mod tests {
             Some("Claude needs input")
         );
 
+        let ended = [event(EventKind::ClaudeEnd, after, Some("%3"))];
+        assert_eq!(
+            check(&in_terminal, &BTreeMap::new(), &ended, after).as_deref(),
+            Some("Claude exited")
+        );
+
         let cmd = wait(
             Condition::Command {
                 label: "just test".into(),
@@ -961,5 +996,16 @@ mod tests {
             })
         );
         assert!(parse_shell(&words("until whenever"), resolve).is_err());
+        assert_eq!(
+            parse_shell(&words("!1"), resolve),
+            parse_shell(&words("activity !1"), resolve),
+            "an item alone is a wait for activity on it"
+        );
+        let branch = |_: &str| Some(("branch-/src@x".to_string(), "x".to_string()));
+        assert_eq!(
+            parse_shell(&words("x"), branch),
+            Ok(Condition::Manual { text: "x".into() }),
+            "ctx cannot watch a branch"
+        );
     }
 }
