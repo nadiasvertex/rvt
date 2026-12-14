@@ -988,12 +988,16 @@ fn shell_command(script: &str, args: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob brings its own `test` attribute.
-    use super::{ClaudeLaunch, TABS_HEIGHT, TabWait, Workspace, shell_command};
+    use super::{
+        ClaudeLaunch, Content, GridSize, Kind, Launch, Pty, TABS_HEIGHT, Tab, TabWait,
+        TerminalView, Workspace, shell_command,
+    };
     use ctx_core::item::ItemRef;
     use ctx_core::store::{self, testing::TempHome};
     use ctx_core::wait::Condition;
     use gpui_kit::{
-        Entity, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext, point, px,
+        AppContext, Context, Entity, MouseButton, MouseDownEvent, TestAppContext,
+        VisualTestContext, Window, point, px,
     };
 
     #[test]
@@ -1023,7 +1027,31 @@ mod tests {
         assert_eq!(pr.describe(), "activity on PR 4711");
     }
 
-    /// Opens a workspace with two shells, the second active, and presses on the first one's tab.
+    /// Adds a terminal tab whose view hears nothing from its program. The terminal's reader
+    /// thread would otherwise wake the view, and GPUI fails a test that another thread wakes.
+    fn add_quiet_terminal(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+        let launch = Launch {
+            command: vec!["/bin/cat".into()],
+            ..Launch::default()
+        };
+        let size = GridSize {
+            columns: 100,
+            lines: 30,
+        };
+        let (pty, _) = Pty::spawn(&launch, size, (8, 17)).unwrap();
+        let (_, quiet) = async_channel::unbounded();
+        let view = cx.new(|cx| TerminalView::new(pty, quiet, window, cx));
+        ws.tabs.push(Tab {
+            id: format!("gui:{}", ws.tabs.len()),
+            _events: cx.subscribe(&view, |_, _, _, _| {}),
+            content: Content::Terminal(Kind::Shell, view),
+            name: None,
+        });
+        ws.activate(ws.tabs.len() - 1, window, cx);
+    }
+
+    /// Opens a workspace with two terminals, the second active, and presses on the first one's
+    /// tab.
     fn press_first_tab(
         cx: &mut TestAppContext,
         click_count: usize,
@@ -1031,8 +1059,9 @@ mod tests {
         let project = store::create("Tabs", None).unwrap();
         let claude = ClaudeLaunch::from_config(None);
         let (ws, cx) = cx.add_window_view(|window, cx| {
-            let mut ws = Workspace::new(&project, claude, window, cx);
-            ws.new_shell(window, cx);
+            let mut ws = Workspace::held(&project, claude, cx);
+            add_quiet_terminal(&mut ws, window, cx);
+            add_quiet_terminal(&mut ws, window, cx);
             ws
         });
         cx.run_until_parked();
