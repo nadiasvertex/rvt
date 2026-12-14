@@ -30,3 +30,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["N
 [dev-dependencies]
 ctx-core = { workspace = true, features = ["testing"] }
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }

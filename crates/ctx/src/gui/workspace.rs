@@ -790,6 +790,8 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |ws, event: &MouseDownEvent, window, cx| {
+                    // Otherwise the workspace around the tab takes the focus given here.
+                    window.prevent_default();
                     if event.click_count == 2 {
                         ws.start_rename(index, window, cx);
                     } else if ws
@@ -986,9 +988,13 @@ fn shell_command(script: &str, args: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's glob brings its own `test` attribute.
-    use super::{TabWait, shell_command};
+    use super::{ClaudeLaunch, TABS_HEIGHT, TabWait, Workspace, shell_command};
     use ctx_core::item::ItemRef;
+    use ctx_core::store::{self, testing::TempHome};
     use ctx_core::wait::Condition;
+    use gpui_kit::{
+        Entity, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext, point, px,
+    };
 
     #[test]
     fn a_claude_tab_waits_on_its_own_session_and_a_pr_tab_on_any_activity() {
@@ -1015,6 +1021,57 @@ mod tests {
             }
         );
         assert_eq!(pr.describe(), "activity on PR 4711");
+    }
+
+    /// Opens a workspace with two shells, the second active, and presses on the first one's tab.
+    fn press_first_tab(
+        cx: &mut TestAppContext,
+        click_count: usize,
+    ) -> (Entity<Workspace>, &mut VisualTestContext) {
+        let project = store::create("Tabs", None).unwrap();
+        let claude = ClaudeLaunch::from_config(None);
+        let (ws, cx) = cx.add_window_view(|window, cx| {
+            let mut ws = Workspace::new(&project, claude, window, cx);
+            ws.new_shell(window, cx);
+            ws
+        });
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| {
+            assert_eq!((ws.tabs.len(), ws.active), (2, 1));
+        });
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(20.0), px(TABS_HEIGHT / 2.0)),
+            click_count,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        ws.read_with(cx, |ws, _| assert_eq!(ws.active, 0));
+        (ws, cx)
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_terminal_tab_gives_its_terminal_the_keyboard(cx: &mut TestAppContext) {
+        let _home = TempHome::new("tab-click");
+        let (ws, cx) = press_first_tab(cx, 1);
+        ws.update_in(cx, |ws, window, cx| {
+            assert!(
+                ws.focus_target(cx).is_focused(window),
+                "the clicked tab's terminal has focus"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn double_clicking_a_tab_gives_its_name_the_keyboard(cx: &mut TestAppContext) {
+        let _home = TempHome::new("tab-double-click");
+        let (ws, cx) = press_first_tab(cx, 2);
+        ws.update_in(cx, |ws, window, _| {
+            assert!(
+                ws.rename_focus.is_focused(window),
+                "the name being edited has focus"
+            );
+        });
     }
 
     #[test]
