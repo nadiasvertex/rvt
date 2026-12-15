@@ -2359,7 +2359,7 @@ impl Root {
         let mut block = match plan {
             Some(plan) => {
                 let (finished, total) = plan.progress();
-                let progress = link("plan-open", format!("{finished} of {total} done"))
+                let progress = link("plan-open", format!("Plan: {finished} of {total} done"))
                     .tooltip(|window, cx| Tooltip::new("Open the plan").build(window, cx))
                     .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx)));
                 section_with(title, progress)
@@ -2436,6 +2436,12 @@ impl Root {
                 })
                 .on_click(cx.listener(move |root, _, window, cx| root.catch_up(&s, window, cx))),
         );
+        if plan.is_some() {
+            buttons = buttons.child(
+                button("next-view-plan", "View plan")
+                    .on_click(cx.listener(|root, _, window, cx| root.open_plan(window, cx))),
+            );
+        }
         block.child(buttons).children(self.waits(p, plan, now, cx))
     }
 
