@@ -111,7 +111,7 @@ impl Group {
 }
 
 /// A section of the app's home view: what you can work on, what needs you to say what comes next,
-/// what waits on something else, and frozen projects with none of these.
+/// what waits on something else while live, and frozen projects with nothing to do now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Section {
     Ready,
@@ -142,11 +142,11 @@ impl Section {
     }
 
     /// The section a project shows in, or `None` for a done one. A live project where Claude is
-    /// busy waits on Claude.
+    /// busy waits on Claude. A frozen project that waits stays in Frozen until its wait clears.
     pub fn of(project: &Project, standing: Standing) -> Option<Section> {
         match Group::of(project) {
             Group::Done => None,
-            Group::Waiting => Some(Section::Waiting),
+            Group::Waiting => Some(Section::Frozen),
             Group::Live if project.waiting() || standing.busy => Some(Section::Waiting),
             _ if standing.news || standing.next => Some(Section::Ready),
             Group::Ready => Some(Section::Frozen),
@@ -274,13 +274,25 @@ mod tests {
                     owned(&["frozen-news", "live-ready", "frozen-ready"])
                 ),
                 (Section::NeedsStep, owned(&["live-idle"])),
-                (
-                    Section::Waiting,
-                    owned(&["live-waiting", "live-busy", "frozen-waiting"])
-                ),
-                (Section::Frozen, owned(&["frozen-idle"])),
+                (Section::Waiting, owned(&["live-waiting", "live-busy"])),
+                (Section::Frozen, owned(&["frozen-idle", "frozen-waiting"])),
             ]
         );
+    }
+
+    #[test]
+    fn a_frozen_project_that_waits_shows_in_frozen_until_its_wait_clears() {
+        let _home = TempHome::new("order-frozen-wait");
+        let mut ps = vec![project("a", State::Frozen, 1)];
+        ps[0].wait = Some(Wait::new(Condition::Manual { text: "x".into() }));
+        let news = |_: &Project| Standing {
+            news: true,
+            next: true,
+            ..Standing::default()
+        };
+        assert_eq!(sections(&ps, &[], news)[0].0, Section::Frozen);
+        ps[0].wait = None;
+        assert_eq!(sections(&ps, &[], news)[0].0, Section::Ready);
     }
 
     #[test]
@@ -300,7 +312,7 @@ mod tests {
         let grouped = sections(&ps, &order, none);
         assert_eq!(slugs(&grouped[0].1), ["c", "a"]);
         assert_eq!(slugs(&grouped[1].1), ["b"]);
-        // b's wait clears, so it moves to Ready, between c and a as in the order.
+        // b's wait clears, so it moves from Frozen to Ready, between c and a as in the order.
         ps[1].wait = None;
         let grouped = sections(&ps, &order, none);
         assert_eq!(slugs(&grouped[0].1), ["c", "b", "a"]);

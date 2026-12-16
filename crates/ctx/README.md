@@ -52,8 +52,9 @@ The app opens on Home, which groups the projects by whether they need you:
   waited on happened. It is new until you open the project and leave it, or quit the app.
 - **Needs a next step** holds the live projects with nothing new, no plan step you can take and
   no next step you wrote.
-- **Waiting** holds the projects that wait on something and the live ones where Claude is working.
-- **Frozen**, folded at the bottom, holds the frozen projects that are in none of the above.
+- **Waiting** holds the live projects that wait on something or where Claude is working.
+- **Frozen**, folded at the bottom, holds the frozen projects with nothing to do now, including
+  the ones that wait on something. One moves up to Ready when its wait clears.
 
 Within these, live projects come before frozen ones. A live project's dot is filled and a frozen
 one's is a ring; hovering over a dot says which. Drag a project to reorder it; it keeps its place when it moves to another
@@ -132,7 +133,7 @@ The wait dialog lists what ctx can watch: any activity, CI or a merge on each op
 activity on or the end of each open work item, a Claude session stopping, and a few times. The
 last row takes any text in the form `ctx wait` takes. When ctx cannot check what you typed, the
 dialog warns that no alarm will be set, and you remove the wait yourself. Setting a wait returns to the home view, where the
-project now shows under Waiting, and a note names what it waits on.
+project now shows under Waiting (Frozen, for a frozen project), and a note names what it waits on.
 
 Mark done… asks first, since it closes the project's tabs and ends what runs in them. In any
 dialog, Escape cancels and ⌘↩ runs the main button, which shows ⌘↩.
