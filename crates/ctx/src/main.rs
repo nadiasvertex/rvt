@@ -29,6 +29,7 @@ put things in a project:
   ctx link <item>         add a URL, path, `pr 123`, `#456`, `project!78`, `!78`,
                           `owner/repo#12`, `Codeberg:owner/repo#12` or `branch`
         [--title T]
+  ctx unlink <item>       remove an item, named as for ctx link or by its title or file path
   ctx note [title]        write a note in $EDITOR
   ctx clip                save the clipboard (or stdin) as a note
         [--title T] [--source teams|email|web|ai|local] [--link URL]
@@ -53,6 +54,8 @@ wait on something:
 find your place:
   ctx list                projects and their state
   ctx search <words>      search notes, handoffs and items [--all]
+  ctx path [project]      print the folder that holds a project's data; outside a project, or
+        [--all]           with --all, the folder that holds all of ctx's data
   ctx summarize <project> ask Claude for a summary of the project's last handoff
   ctx brief <project>     ask Claude for a brief on picking the project back up
 
@@ -185,6 +188,9 @@ fn run(mut args: Vec<String>) -> Result<i32> {
         let _ = watch::event(&Cli, args.first().map(String::as_str).unwrap_or_default());
         return Ok(0);
     }
+    if command.as_deref() == Some("path") {
+        return cmd_path(args);
+    }
     let cfg = config::load()?;
     match command.as_deref() {
         #[cfg(target_os = "macos")]
@@ -224,6 +230,7 @@ fn run(mut args: Vec<String>) -> Result<i32> {
         }
         Some("clip") => cmd_clip(args),
         Some("link") => cmd_link(&cfg, args),
+        Some("unlink") => cmd_unlink(&cfg, args),
         Some("update") => cmd_update(&cfg, args),
         Some("skill") => cmd_skill(&cfg, args),
         Some("respond") => cmd_respond(&cfg, args),
@@ -543,6 +550,38 @@ fn cmd_link(cfg: &Config, mut args: Vec<String>) -> Result<i32> {
         ),
         _ => println!("added {} to {slug}", item.label()),
     }
+    Ok(0)
+}
+
+fn cmd_unlink(cfg: &Config, mut args: Vec<String>) -> Result<i32> {
+    let slug = flag_project(&mut args)?;
+    let input = args.join(" ");
+    if input.trim().is_empty() {
+        bail!("usage: ctx unlink <item> [--project NAME]");
+    }
+    let cwd = std::env::current_dir()?;
+    // What does not parse may still be an item's label, or a file that is gone.
+    let parsed = item::parse(&input, &parse_context(cfg, &cwd)).unwrap_or_else(|_| ItemRef::File {
+        path: cwd.join(&input),
+    });
+    let held = ops::held_item(&store::load(&slug)?, Some(&parsed), &input)?;
+    let removed = ops::remove_item(&slug, &held.key())?;
+    println!("removed {} from {slug}", removed.describe());
+    Ok(0)
+}
+
+fn cmd_path(mut args: Vec<String>) -> Result<i32> {
+    let all = take_flag(&mut args, "--all");
+    let named = !args.is_empty();
+    let slug = if all {
+        None
+    } else if named {
+        Some(project_arg(&mut args)?)
+    } else {
+        ops::current_project(&Cli, &store::list())
+    };
+    let dir = slug.map_or_else(store::home, |slug| store::project_dir(&slug));
+    println!("{}", dir.display());
     Ok(0)
 }
 

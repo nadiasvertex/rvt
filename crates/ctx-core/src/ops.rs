@@ -758,10 +758,71 @@ pub fn add_item(slug: &str, item: ItemRef) -> Result<bool> {
     Ok(true)
 }
 
-pub fn remove_item(slug: &str, key: &str) -> Result<()> {
-    store::update(slug, |p| p.items.retain(|e| e.item.key() != key))?;
+/// Takes the item with `key` off the project and returns it. ctx no longer suggests it or adds it
+/// by itself; `add_item` puts it back. An item the project waits on stays, because ctx fetches
+/// only the items projects hold, so the wait would never be met.
+pub fn remove_item(slug: &str, key: &str) -> Result<ItemRef> {
+    let project = store::load(slug)?;
+    let Some(item) = project.refs().find(|r| r.key() == key).cloned() else {
+        bail!("{slug} does not hold {key}");
+    };
+    let on_item = |c: &Condition| c.item() == Some(key);
+    if let Some(plan) = crate::planning::active(slug)
+        && let Some((step, _, _)) = plan.blocked().find(|(_, on, _)| on_item(on))
+    {
+        bail!(
+            "step {} of {slug}'s plan waits on {}; unblock the step first",
+            step.id,
+            item.describe()
+        );
+    }
+    if project
+        .wait
+        .as_ref()
+        .is_some_and(|w| w.is_waiting() && on_item(&w.condition))
+    {
+        bail!("{slug} waits on {}; remove the wait first", item.describe());
+    }
+    store::append_journal(slug, &format!("removed {}", item.describe()), "")?;
+    let turned_down = std::iter::once(key.to_string())
+        .chain(tracked_branch(&item).map(|b| b.key()))
+        .collect::<std::collections::BTreeSet<_>>();
+    store::update(slug, |p| {
+        p.items.retain(|e| e.item.key() != key);
+        p.dismissed.retain(|k| !turned_down.contains(k));
+        p.dismissed.extend(turned_down);
+    })?;
+    store::commit(&format!("Remove {} from {slug}", item.label()));
     reindex_project(slug);
-    Ok(())
+    Ok(item)
+}
+
+/// The project's item that `input` names: the one `parsed` stands for, or the only one with that
+/// label or key. Unlike `find_item` it never matches part of a number, so a removal cannot take
+/// the wrong item.
+pub fn held_item(project: &Project, parsed: Option<&ItemRef>, input: &str) -> Result<ItemRef> {
+    if let Some(parsed) = parsed
+        && let Some(held) = project.refs().find(|r| same_item(r, parsed))
+    {
+        return Ok(held.clone());
+    }
+    let input = input.trim();
+    let named: Vec<&ItemRef> = project
+        .refs()
+        .filter(|r| r.key() == input || r.label().eq_ignore_ascii_case(input))
+        .collect();
+    match named[..] {
+        [item] => Ok(item.clone()),
+        [] => bail!("{} does not hold {input}", project.slug),
+        _ => {
+            let keys: Vec<String> = named.iter().map(|r| r.key()).collect();
+            bail!(
+                "{} holds several items named {input}; give one of {}",
+                project.slug,
+                keys.join(", ")
+            )
+        }
+    }
 }
 
 pub fn dismiss(slug: &str, key: &str) -> Result<()> {
@@ -963,6 +1024,28 @@ pub fn record_update(
     Ok(added)
 }
 
+/// The main checkout of the repository that has `trees`, or `tree` itself when the repository is
+/// bare.
+fn main_checkout(trees: &[forge::git::Worktree], tree: &Path) -> PathBuf {
+    trees
+        .first()
+        .map(|main| main.path.clone())
+        .filter(|main| main.join(".git").exists())
+        .unwrap_or_else(|| tree.to_path_buf())
+}
+
+/// The form in which `track_worktree` would add this branch.
+fn tracked_branch(item: &ItemRef) -> Option<ItemRef> {
+    let ItemRef::Branch { repo, branch } = item else {
+        return None;
+    };
+    let trees = forge::git::worktrees(repo).ok()?;
+    Some(ItemRef::Branch {
+        repo: main_checkout(&trees, repo),
+        branch: branch.clone(),
+    })
+}
+
 /// The branch checked out in `dir` when `dir` is in a linked worktree, stored against the
 /// repository's main checkout so that it outlives the worktree. None for a main checkout, a
 /// detached HEAD, or a directory outside git.
@@ -970,23 +1053,19 @@ pub fn worktree_branch(dir: &Path) -> Option<ItemRef> {
     let here = forge::git::repo_root(dir).ok()?;
     let here = here.canonicalize().unwrap_or(here);
     let trees = forge::git::worktrees(&here).ok()?;
-    let (main, linked) = trees.split_first()?;
+    let (_, linked) = trees.split_first()?;
     let tree = linked
         .iter()
         .find(|w| w.path.canonicalize().unwrap_or_else(|_| w.path.clone()) == here)?;
-    let repo = if main.path.join(".git").exists() {
-        main.path.clone()
-    } else {
-        tree.path.clone()
-    };
     Some(ItemRef::Branch {
-        repo,
+        repo: main_checkout(&trees, &tree.path),
         branch: tree.branch.clone()?,
     })
 }
 
 /// Adds the branch of the worktree Claude works in at `dir` to the project, unless the
-/// project is done or already holds that branch. Returns the branch when it was added.
+/// project is done, already holds that branch, or had it removed by the user. Returns the branch
+/// when it was added.
 pub fn track_worktree(slug: &str, dir: &Path) -> Result<Option<ItemRef>> {
     let project = store::load(slug)?;
     if project.state == State::Done {
@@ -995,7 +1074,9 @@ pub fn track_worktree(slug: &str, dir: &Path) -> Result<Option<ItemRef>> {
     let Some(branch) = worktree_branch(dir) else {
         return Ok(None);
     };
-    if project.refs().any(|item| same_item(item, &branch)) {
+    if project.dismissed.contains(&branch.key())
+        || project.refs().any(|item| same_item(item, &branch))
+    {
         return Ok(None);
     }
     add_item(slug, branch.clone())?;
@@ -1867,6 +1948,77 @@ mod tests {
         assert_eq!(track_worktree(&done, &tree).unwrap(), None);
         assert_eq!(store::load(&done).unwrap().refs().count(), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_removed_worktree_branch_stays_removed_until_the_user_adds_it() {
+        let _home = TempHome::new("remove-worktree");
+        let (root, main, tree) = repo_with_worktree("remove-worktree");
+        for (name, held) in [("Main", &main), ("Tree", &tree)] {
+            let slug = store::create(name, None).unwrap().slug;
+            let item = branch(held, "feature/x");
+            add_item(&slug, item.clone()).unwrap();
+            assert_eq!(remove_item(&slug, &item.key()).unwrap(), item);
+            assert_eq!(track_worktree(&slug, &tree).unwrap(), None, "{name}");
+            assert_eq!(store::load(&slug).unwrap().refs().count(), 0, "{name}");
+            assert!(add_item(&slug, item).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removing_an_item_keeps_the_others_and_is_journaled() {
+        let _home = TempHome::new("remove-item");
+        let slug = store::create("Tables", None).unwrap().slug;
+        add_item(&slug, pr(12)).unwrap();
+        add_item(&slug, pr(13)).unwrap();
+        assert_eq!(remove_item(&slug, "pr-12").unwrap(), pr(12));
+        let project = store::load(&slug).unwrap();
+        assert_eq!(project.refs().cloned().collect::<Vec<_>>(), [pr(13)]);
+        assert_eq!(project.dismissed, ["pr-12"]);
+        let journal =
+            std::fs::read_to_string(store::project_dir(&slug).join("journal.md")).unwrap();
+        assert!(journal.contains("removed PR 12"), "{journal}");
+        assert!(remove_item(&slug, "pr-12").is_err());
+    }
+
+    #[test]
+    fn an_item_waited_on_cannot_be_removed() {
+        let _home = TempHome::new("remove-waited");
+        let on_pr = || Condition::Closed {
+            item: "pr-12".into(),
+            label: "PR 12".into(),
+        };
+        let slug = store::create("Tables", None).unwrap().slug;
+        add_item(&slug, pr(12)).unwrap();
+        store::update(&slug, |p| p.wait = Some(Wait::new(on_pr()))).unwrap();
+        let refused = remove_item(&slug, "pr-12").unwrap_err().to_string();
+        assert!(refused.contains("remove the wait first"), "{refused}");
+        store::update(&slug, |p| p.wait = None).unwrap();
+
+        let mut plan = plan_of_two();
+        let step = plan.steps[0].id.clone();
+        plan.block(&step, on_pr()).unwrap();
+        crate::planning::create(&slug, plan, &user()).unwrap();
+        let refused = remove_item(&slug, "pr-12").unwrap_err().to_string();
+        assert!(refused.contains("unblock the step first"), "{refused}");
+        assert!(store::load(&slug).unwrap().has(&pr(12)));
+    }
+
+    #[test]
+    fn an_item_to_remove_is_named_exactly() {
+        let link = |url: &str| ItemRef::Url {
+            url: url.into(),
+            title: "Design".into(),
+        };
+        let (a, b) = (link("https://a.example"), link("https://b.example"));
+        let p = project("p", State::Live, &[pr(4711), a.clone(), b]);
+        assert_eq!(held_item(&p, Some(&pr(4711)), "pr:4711").unwrap(), pr(4711));
+        assert_eq!(held_item(&p, None, "pr 4711").unwrap(), pr(4711));
+        assert_eq!(held_item(&p, None, &a.key()).unwrap(), a);
+        assert!(held_item(&p, None, "11").is_err());
+        let ambiguous = held_item(&p, None, "design").unwrap_err().to_string();
+        assert!(ambiguous.contains("url-https://b.example"), "{ambiguous}");
     }
 
     #[test]

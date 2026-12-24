@@ -580,6 +580,56 @@ impl Root {
         self.select(Some(slug), window, cx);
     }
 
+    /// Takes an item off the project. Adding it again undoes that, so it asks nothing first.
+    fn remove_item(&mut self, slug: String, key: String, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { ops::remove_item(&slug, &key) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let note = match task.await {
+                Ok(item) => format!("Removed {}. + Add puts it back.", item.describe()),
+                Err(e) => format!("Could not remove the item: {e:#}"),
+            };
+            let _ = this.update(cx, |root, cx| root.toast(note, cx));
+        })
+        .detach();
+    }
+
+    /// The × that removes the item in its row, shown on hover.
+    fn remove_item_button(
+        &self,
+        slug: &str,
+        item: &ItemRef,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (slug, key) = (slug.to_string(), item.key());
+        div()
+            .id(SharedString::from(format!("item-remove-{key}")))
+            .flex_none()
+            .size(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .text_color(themed(MUTED))
+            .cursor_pointer()
+            .invisible()
+            .group_hover("item-row", |s| s.visible())
+            .hover(|s| s.bg(themed(SELECTED)).text_color(themed(BAD)))
+            .tooltip(|window, cx| Tooltip::new("Remove from the project").build(window, cx))
+            .on_click(cx.listener(move |root, _, _, cx| {
+                cx.stop_propagation();
+                root.remove_item(slug.clone(), key.clone(), cx);
+            }))
+            .child("×")
+    }
+
+    /// Opens the folder that holds the project's data in Finder.
+    fn show_files(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let dir = ctx_core::store::project_dir(slug);
+        if let Err(e) = std::process::Command::new("open").arg(&dir).spawn() {
+            self.toast(format!("Could not open {}: {e}", dir.display()), cx);
+        }
+    }
+
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Utc::now();
         let mut projects = Vec::new();
@@ -671,6 +721,7 @@ impl Root {
             (Action::WaitOnTab, Some(s)) => self.wait_on_tab(&s, window, cx),
             (Action::Done, Some(s)) => self.done(&s, window, cx),
             (Action::AddItem, Some(s)) => self.add_to_project(&s, window, cx),
+            (Action::ShowFiles, Some(s)) => self.show_files(&s, cx),
             (Action::EditHandoff, Some(s)) => self.edit_handoff(&s, window, cx),
             (Action::OpenPlan, Some(_)) => self.open_plan(window, cx),
             (Action::ContinuePlan, Some(s)) => self.start_plan(&s, window, cx),
@@ -2170,7 +2221,15 @@ impl Root {
                                     .child(title),
                             ),
                     )
-                    .child(pill(status, chip(tone))),
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(self.remove_item_button(&p.slug, item, cx))
+                            .child(pill(status, chip(tone))),
+                    ),
             )
             .child(
                 div()
@@ -2255,6 +2314,7 @@ impl Root {
     /// A merged or closed item on one line, dimmed: its label, title and state.
     fn closed_item_row(
         &self,
+        p: &Project,
         entry: &ctx_core::store::Entry,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -2262,6 +2322,7 @@ impl Root {
         let state = self.snapshot.state(item);
         let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
         self.item_base(item, cx)
+            .group("item-row")
             .items_center()
             .gap(px(8.0))
             .py(px(4.0))
@@ -2269,6 +2330,7 @@ impl Root {
             .text_color(themed(SECONDARY))
             .child(icon(icons::item(item), 12.0, MUTED))
             .child(div().flex_1().min_w(px(0.0)).truncate().child(title))
+            .child(self.remove_item_button(&p.slug, item, cx))
             .child(
                 div()
                     .flex_none()
@@ -2752,7 +2814,7 @@ impl Root {
             }
             if !fold || self.closed_items_open {
                 for entry in finished {
-                    items = items.child(self.closed_item_row(entry, cx));
+                    items = items.child(self.closed_item_row(p, entry, cx));
                 }
             }
             body = body.child(items);
@@ -2965,7 +3027,19 @@ impl Root {
                     .child(latest),
             );
         }
-        body
+
+        let slug = p.slug.clone();
+        let show = link("show-files", "Show in Finder")
+            .on_click(cx.listener(move |root, _, _, cx| root.show_files(&slug, cx)));
+        let dir = ctx_core::paths::tilde(&ctx_core::store::project_dir(&p.slug));
+        body.child(
+            section_with("Project data", show).child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(themed(SECONDARY))
+                    .child(dir),
+            ),
+        )
     }
 
     /// What a Claude session is called in the panel: the name Claude showed for it, the title

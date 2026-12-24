@@ -73,6 +73,7 @@ pub enum Action {
     ShowJournal,
     EditHandoff,
     AddItem,
+    ShowFiles,
     OpenPlan,
     ContinuePlan,
 }
@@ -97,6 +98,7 @@ impl Action {
             Action::ShowJournal => "Show the journal",
             Action::EditHandoff => "Edit the handoff",
             Action::AddItem => "Add an item to the project",
+            Action::ShowFiles => "Show the project's data in Finder",
             Action::OpenPlan => "Open the plan",
             Action::ContinuePlan => "Start the plan's next step in Claude",
         }
@@ -142,6 +144,7 @@ pub fn actions(query: &str, state: Option<State>, has_plan: bool) -> Vec<Action>
             Action::ShowJournal,
             Action::EditHandoff,
             Action::AddItem,
+            Action::ShowFiles,
         ]);
         if has_plan {
             all.push(Action::OpenPlan);

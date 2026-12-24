@@ -233,6 +233,31 @@ impl SettingsDialog {
                     d.set("claude", "summarize_on_freeze", !summarize, cx)
                 })),
             )
+            .child(heading("Project data").mt(px(8.0)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .child(ctx_core::paths::tilde(&store::home())),
+                    )
+                    .child(
+                        link("settings-data", "Show in Finder")
+                            .on_click(cx.listener(|d, _, _, cx| d.show_data(cx))),
+                    ),
+            )
+    }
+
+    fn show_data(&mut self, cx: &mut Context<Self>) {
+        let dir = store::home();
+        if let Err(e) = std::process::Command::new("open").arg(&dir).spawn() {
+            self.error = Some(format!("Could not open {}: {e}", dir.display()));
+            cx.notify();
+        }
     }
 
     fn open_file(&mut self, cx: &mut Context<Self>) {

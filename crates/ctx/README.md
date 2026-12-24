@@ -73,6 +73,14 @@ palette adds an item. It takes what `ctx link` takes: a URL, a path, `pr 123`, `
 `project!78`, `!78`, `owner/repo#12`, `Codeberg:owner/repo#12`, `branch` or `branch:name`, with a
 branch read in the project's directory. It also lists your unfiled items to pick from.
 
+The × on an item, shown on hover, removes it from the project. Only the project's link goes: the
+PR, work item, branch or file itself stays as it is. ctx does not add a removed branch again by
+itself, and adding the item puts it back. An item the project or a step of its plan waits on
+stays until you remove that wait.
+
+Project data, at the bottom of the panel, shows the folder that holds the project's files, and
+Show in Finder opens it. Settings shows the folder that holds all of ctx's data.
+
 A project fills the window. ‹ Home in the title bar, or ⌘B, goes back to Home, and shows how many
 other projects have something new. ⌘K goes straight to another project. The project panel is on
 the left, which ⌘I or Panel in the title bar hides, and the workspace is to the right. Drag the panel's right edge to resize it. The title bar names the
@@ -226,6 +234,11 @@ default to that terminal's project, which the app names in `CTX_PROJECT`.
   `ctx reopen` makes it live again.
 - `ctx wait <condition>` sets what a project waits on, and `ctx wait --clear` removes it.
 - `ctx note`, `ctx clip`, `ctx import` and `ctx link` add notes, files and items.
+- `ctx unlink <item>` removes an item. It takes what `ctx link` takes, and also the item's title
+  or label, such as a link's `--title`.
+- `ctx path [project]` prints the folder that holds a project's data, such as for
+  `cd "$(ctx path tables)"`. With `--all`, or outside a project's terminal, it prints the folder
+  that holds all of ctx's data.
 - `ctx search <words>` searches notes, handoffs, the journal and item text in the current
   project, or in all projects with `--all`.
 - `ctx refresh` fetches the items of every project, or of one, and clears the waits that are met.
@@ -282,7 +295,7 @@ from.
 
 When Claude works in a linked git worktree, the hooks add the worktree's branch to the project,
 stored against the repository's main checkout. ctx checks at the start of each session and at the
-end of each turn, and skips a branch the project already holds and a detached HEAD.
+end of each turn, and skips a branch the project already holds, one you removed from it, and a detached HEAD.
 
 ### Updates from Claude
 
