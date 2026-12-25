@@ -232,6 +232,10 @@ default to that terminal's project, which the app names in `CTX_PROJECT`.
 
 - `ctx list` shows the projects and their state, `ctx done` hides a finished project and
   `ctx reopen` makes it live again.
+- `ctx reviews` lists the PRs and MRs with comment threads that wait on you, with their project,
+  id and title. It covers every project that is not done, and first fetches PRs and MRs that the
+  app's background refresh has missed, such as while the app was closed. Run `ctx refresh` first
+  for the state right now.
 - `ctx wait <condition>` sets what a project waits on, and `ctx wait --clear` removes it.
 - `ctx note`, `ctx clip`, `ctx import` and `ctx link` add notes, files and items.
 - `ctx unlink <item>` removes an item. It takes what `ctx link` takes, and also the item's title

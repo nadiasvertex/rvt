@@ -83,6 +83,12 @@ pub fn run(cfg: &Config, terminals: &dyn Terminals, daemon: bool, once: bool) ->
     Ok(())
 }
 
+/// The age past which the watcher has missed an item. Quiet items wait `QUIET_EVERY` rounds, and
+/// twice that allows for the time the rounds themselves take.
+pub fn overdue_secs(cfg: &Config) -> i64 {
+    (cfg.watch.interval_minutes.max(1) * 60 * u64::from(QUIET_EVERY) * 2) as i64
+}
+
 fn refresh_round(cfg: &Config, round: u32, quiet: &mut HashMap<String, u32>) {
     let interval = (cfg.watch.interval_minutes.max(1) * 60) as i64;
     crate::inbox::refresh(cfg, interval);

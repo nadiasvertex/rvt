@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use ctx_core::store::{Project, Window};
 use ctx_core::terminals::Terminals;
 use ctx_core::{
-    brief, cache, config, inbox, item, ops, refresh, respond, search, store, wait, watch,
+    brief, cache, config, inbox, item, ops, refresh, respond, reviews, search, store, wait, watch,
 };
 
 use config::Config;
@@ -53,6 +53,7 @@ wait on something:
 
 find your place:
   ctx list                projects and their state
+  ctx reviews             PRs and MRs with comment threads that wait on you, by project
   ctx search <words>      search notes, handoffs and items [--all]
   ctx path [project]      print the folder that holds a project's data; outside a project, or
         [--all]           with --all, the folder that holds all of ctx's data
@@ -213,6 +214,7 @@ fn run(mut args: Vec<String>) -> Result<i32> {
             Ok(0)
         }
         Some("list" | "ls") => cmd_list(),
+        Some("reviews") => cmd_reviews(&cfg, &args),
         Some("next") => {
             let slug = flag_project(&mut args)?;
             let stamp = ctx_core::planning::stamp(&store::load(&slug)?);
@@ -464,6 +466,55 @@ fn cmd_list() -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Lists the PRs and MRs whose threads wait on you, after fetching those that the ctx app's
+/// background refresh has missed.
+fn cmd_reviews(cfg: &Config, args: &[String]) -> Result<i32> {
+    if !args.is_empty() {
+        bail!("usage: ctx reviews");
+    }
+    let projects = store::list();
+    let cached = cache::load();
+    let candidates = reviews::candidates(&projects, &cached);
+    let stale = refresh::stale(candidates.clone(), &cached, watch::overdue_secs(cfg));
+    if !stale.is_empty() {
+        eprintln!("fetching {} PRs and MRs…", stale.len());
+        refresh::fetch(cfg, &stale, &|_| {});
+    }
+    let cache = cache::load();
+    for item in &candidates {
+        if let Some(e) = cache.errors.get(&item.key()) {
+            eprintln!("could not refresh {}: {e}", item.label());
+        }
+    }
+    let waiting = reviews::waiting(&projects, &cache);
+    if waiting.is_empty() {
+        eprintln!("no comment threads wait on you");
+    }
+    print!("{}", review_lines(&waiting));
+    Ok(0)
+}
+
+/// One line for each PR or MR: its project, its id and its title, in columns.
+fn review_lines(waiting: &[reviews::Waiting]) -> String {
+    let columns = |w: &reviews::Waiting| {
+        (
+            w.project.slug.chars().count(),
+            w.item.label().chars().count(),
+        )
+    };
+    let (slugs, labels) = waiting
+        .iter()
+        .map(columns)
+        .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+    waiting
+        .iter()
+        .map(|w| {
+            let (slug, label, title) = (&w.project.slug, w.item.label(), &w.state.title);
+            format!("{slug:<slugs$}  {label:<labels$}  {title}\n")
+        })
+        .collect()
 }
 
 fn clipboard() -> String {
@@ -851,7 +902,53 @@ mod update_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::wants_help;
+    use super::{review_lines, wants_help};
+    use ctx_core::item::{ItemRef, ItemState};
+    use ctx_core::reviews::Waiting;
+    use ctx_core::store::Project;
+
+    #[test]
+    fn review_lines_name_the_project_the_id_and_the_title_in_columns() {
+        let project = |slug: &str| -> Project {
+            let mut project: Project = serde_json::from_value(serde_json::json!({
+                "name": slug, "state": "live", "created": "2026-12-01T00:00:00Z", "session": slug,
+            }))
+            .unwrap();
+            project.slug = slug.into();
+            project
+        };
+        let state = |title: &str| -> ItemState {
+            serde_json::from_value(serde_json::json!({
+                "title": title, "status": "Active", "open": true, "fetched": "2026-12-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let (tables, zip) = (project("tables"), project("zip"));
+        let (pr, mr) = (
+            ItemRef::AdoPr { id: 12 },
+            ItemRef::GitlabMr {
+                project: "group/parser".into(),
+                iid: 7,
+            },
+        );
+        let (first, second) = (state("Fix rows"), state("Read headers"));
+        let lines = review_lines(&[
+            Waiting {
+                project: &tables,
+                item: &pr,
+                state: &first,
+            },
+            Waiting {
+                project: &zip,
+                item: &mr,
+                state: &second,
+            },
+        ]);
+        assert_eq!(
+            lines,
+            "tables  PR 12     Fix rows\nzip     parser!7  Read headers\n"
+        );
+    }
 
     #[test]
     fn the_skill_names_only_plan_commands_that_exist() {

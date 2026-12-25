@@ -199,6 +199,8 @@ Run these when the user asks for them or the task calls for them:
 - `ctx link <item>` adds a PR, work item, MR, branch, path or URL to the project.
 - `ctx unlink <item>` removes one from the project, only when the user asks for it.
 - `ctx path [project]` prints the folder that holds the project's data.
+- `ctx reviews` lists the PRs and MRs of every open project with comment threads that wait on the
+  user.
 - `ctx clip --title T --source ai` saves stdin as a note, such as findings worth keeping.
 - `ctx wait <condition>` sets what the project waits on, or with an active plan what its current
   step waits on: `activity <item>` (any comment, vote or

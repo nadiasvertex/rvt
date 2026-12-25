@@ -18,6 +18,7 @@ pub mod planning;
 pub mod prompt;
 pub mod refresh;
 pub mod respond;
+pub mod reviews;
 pub mod search;
 pub mod store;
 pub mod terminals;
