@@ -49,7 +49,9 @@ The app opens on Home, which groups the projects by whether they need you:
 
 - **Ready** holds the projects you can work on, those with something new first. A project has
   something new when Claude finished, asked a question or needs your permission, or when what it
-  waited on happened. It is new until you open the project and leave it, or quit the app.
+  waited on happened. It is new until you open the project and leave it, or quit the app. When
+  Claude finished, the project shows the first line of Claude's last message, which the ctx skill
+  asks Claude to write as a recap of where the project stands.
 - **Needs a next step** holds the live projects with nothing new, no plan step you can take and
   no next step you wrote.
 - **Waiting** holds the live projects that wait on something or where Claude is working.

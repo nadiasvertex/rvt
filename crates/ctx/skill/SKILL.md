@@ -1,6 +1,6 @@
 ---
 name: ctx
-description: Read and update the user's ctx projects. Use when a prompt says to use the ctx skill, when you need background on the project you are working in (its PRs, MRs, work items, branches, notes, handoff and journal), and after finishing a unit of work tied to a pull request, merge request, work item (ticket) or git branch, such as pushing commits, addressing review threads, finishing a review, or filing or updating a ticket, to record it in the project's journal. Also use when the session starts with an active ctx plan, when the user asks to follow, track, change or export a plan, and before and after each step of a plan, to record progress in ctx instead of editing a Markdown plan file. Skip the journal entry for questions and reading that change nothing.
+description: Read and update the user's ctx projects. Use when a prompt says to use the ctx skill, when you need background on the project you are working in (its PRs, MRs, work items, branches, notes, handoff and journal), and after finishing a unit of work tied to a pull request, merge request, work item (ticket) or git branch, such as pushing commits, addressing review threads, finishing a review, or filing or updating a ticket, to record it in the project's journal. Also use when the session starts with an active ctx plan, when the user asks to follow, track, change or export a plan, and before and after each step of a plan, to record progress in ctx instead of editing a Markdown plan file. Also use before the message that ends a turn of work in a terminal of the ctx app (CTX_PROJECT is set), because the app shows that message's first line as the project's recap. Skip the journal entry for questions and reading that change nothing.
 ---
 
 # ctx projects
@@ -191,6 +191,27 @@ at most 12 words that start with a verb. Put reasons and details in the plan or 
   another one, and `ctx next "<step>"` adds one to the plan.
 - Without a plan, set it with `ctx next "<step>"` when you finish what it says, or when the user
   picks something else to do.
+
+## Your last message
+
+When you stop, the app shows the first line of your last message on its home view, beside the
+project and cut at 200 characters. The user reads it to decide which project to pick up, often
+hours later and with none of the conversation in mind.
+
+In a terminal of the ctx app, where `CTX_PROJECT` is set, start the message that ends your turn
+with a one-line recap of where the project stands: what is done, and what is left or what the
+work waits on.
+
+- Recap the project, not the last thing you did. "PR 4711 has both parser fixes and CI is green;
+  it waits on Dana's review" tells the user where they are. "Both are done:" does not.
+- Write one or two plain sentences on one line, under 200 characters, that make sense without
+  the conversation. Name the PR, work item or step rather than "it" or "the fix".
+- Put nothing before it: no heading, list, table or lead-in such as "Summary:". ctx takes the
+  first line that is not blank and drops the rest.
+- Give the details after it, as you otherwise would.
+
+When the turn only answered a question and changed nothing, start with the answer in one line
+instead.
 
 ## Other commands
 
