@@ -86,7 +86,8 @@ Show in Finder opens it. Settings shows the folder that holds all of ctx's data.
 A project fills the window. ‹ Home in the title bar, or ⌘B, goes back to Home, and shows how many
 other projects have something new. ⌘K goes straight to another project. The project panel is on
 the left, which ⌘I or Panel in the title bar hides, and the workspace is to the right. Drag the panel's right edge to resize it. The title bar names the
-active tab, and the project too while the panel is hidden. The workspace is a
+project and the active tab. Beside the project's name, the panel says where the project stands
+on Home: Ready, Needs a next step, Waiting or Frozen. The workspace is a
 set of tabs that keep running when you switch projects. It opens with one tab per window of the
 project's saved layout, or one shell in the project directory. A frozen project opens with none
 of them running, so looking at it starts nothing: Thaw starts them, and Open its terminals starts
@@ -126,7 +127,8 @@ of the project that isn't frozen. Deleting moves Claude's transcript to the Tras
 session off the list.
 
 Next, at the top of the panel, shows one thing to do: the plan's current step, or the first
-sentence of the next step you wrote. It reads Now while a step is in progress.
+sentence of the next step you wrote. It reads Now while a step is in progress. While what Claude
+last finished is still new, its last message shows above Next.
 
 - **Start in Claude** opens a Claude tab that takes the step, after checking that it still makes
   sense. It reads Go to Claude while a Claude session runs in a tab of the project, and shows
@@ -156,6 +158,10 @@ description and comment threads. Resolved threads are folded away, and Open on t
 PR in the browser. You can reply to any open thread, resolve it, or add a comment on the PR.
 Forgejo's API cannot resolve threads, so ctx posts the reply and asks you to resolve a Forgejo
 thread on the PR's page.
+
+The panel lists a project's first eight open items and folds the rest and the merged or closed
+ones away. An item's second line shows only what needs you, such as replies that are due, and a
+PR or MR with conflicts says so beside its state. Hovering over an item says when it was added.
 
 Hovering over an open PR, MR or work item in the panel shows a Wait button. It opens the wait
 dialog with only what ctx can watch on that item: any activity, CI finishing on a PR or MR, and

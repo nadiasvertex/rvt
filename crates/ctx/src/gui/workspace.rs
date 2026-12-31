@@ -860,15 +860,6 @@ impl Workspace {
                     .my(px(6.0))
                     .tooltip(|window, cx| Tooltip::new("New Claude tab  ⌘⇧T").build(window, cx))
                     .on_click(cx.listener(|ws, _, window, cx| ws.new_claude(window, cx))),
-            )
-            .child(
-                small_button("new-briefed-claude", "Catch me up")
-                    .my(px(6.0))
-                    .tooltip(|window, cx| {
-                        Tooltip::new("Claude says where you are and what to do next  ⌘⇧C")
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(|ws, _, window, cx| ws.new_briefed_claude(window, cx))),
             );
         div()
             .h(px(TABS_HEIGHT))

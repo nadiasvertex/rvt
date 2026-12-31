@@ -149,6 +149,14 @@ impl Snapshot {
         })
     }
 
+    /// The home view's section that holds `project`, or `None` for a done one.
+    pub fn section_of(&self, project: &Project) -> Option<Section> {
+        self.sections()
+            .into_iter()
+            .find(|(_, projects)| projects.iter().any(|p| p.slug == project.slug))
+            .map(|(section, _)| section)
+    }
+
     /// How many projects other than `current` are ready with something new.
     pub fn new_elsewhere(&self, current: Option<&str>) -> usize {
         self.section(Section::Ready)

@@ -137,6 +137,8 @@ pub struct Root {
     journal_open: bool,
     /// Whether the panel shows the project's merged and closed items, which it folds away.
     closed_items_open: bool,
+    /// Whether the panel lists every open item of a project with many.
+    all_items_open: bool,
     /// Whether the panel folds its items away under their heading.
     items_folded: bool,
     /// Whether the panel shows the notes from the last time the user worked on the project.
@@ -307,6 +309,7 @@ impl Root {
             panel_width: load_panel_width(),
             journal_open,
             closed_items_open: false,
+            all_items_open: false,
             items_folded: false,
             notes_open: false,
             item_kind: None,
@@ -339,6 +342,7 @@ impl Root {
     fn select(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.journal_open = false;
         self.closed_items_open = false;
+        self.all_items_open = false;
         self.item_kind = None;
         self.since_open = false;
         self.notes_open = false;
@@ -1786,7 +1790,7 @@ impl Root {
             }
             (None, Some(plan)) => {
                 let (finished, total) = plan.progress();
-                div().child(format!("{finished}/{total}"))
+                div().child(format!("{finished} of {total} steps"))
             }
             (None, None) => div(),
         };
@@ -2020,12 +2024,15 @@ impl Root {
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let group = Group::of(p);
-        let colors = match group {
-            Group::Live => chip(Tone::Good),
-            Group::Ready => chip(Tone::Busy),
-            Group::Waiting => chip(Tone::Warn),
-            Group::Done => chip(Tone::Muted),
+        // The badge says whether the project needs you, as its section on the home view does.
+        // Whether its terminals run is the Freeze or Thaw button's to say.
+        let (standing, tone) = match self.snapshot.section_of(p) {
+            Some(Section::Ready) => (Section::Ready.label(), Tone::Good),
+            Some(Section::NeedsStep) => (Section::NeedsStep.label(), Tone::Busy),
+            Some(Section::Waiting) => (Section::Waiting.label(), Tone::Warn),
+            Some(Section::Frozen) if p.waiting() => ("Frozen, waiting", Tone::Muted),
+            Some(Section::Frozen) => (Section::Frozen.label(), Tone::Muted),
+            None => (Group::Done.label(), Tone::Muted),
         };
         let header = div()
             .px(px(18.0))
@@ -2044,7 +2051,7 @@ impl Root {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(p.name.clone()),
             )
-            .child(pill(group.label(), colors));
+            .child(pill(standing, chip(tone)));
         let body = if self.journal_open {
             self.journal(p, cx).into_any_element()
         } else {
@@ -2146,7 +2153,7 @@ impl Root {
         group
     }
 
-    /// An item in the panel: its label and title, its state, and when it was added. A PR or MR
+    /// An item in the panel: its label and title and its state. A PR or MR
     /// opens its review tab when clicked. A PR, MR or work item has a Wait button, shown on hover,
     /// and always while the project waits on the item.
     fn item_row(
@@ -2160,21 +2167,21 @@ impl Root {
         let state = self.snapshot.state(item);
         let title = text::item_title(item, state.map(|s| s.title.as_str()), panel_name(item));
         let (status, tone) = self.item_status(item);
-        let mut meta = vec![format!("added {}", text::ago(entry.added, now))];
+        // The second line holds only what the user may act on. When the item was added is in
+        // its tooltip.
+        let mut meta = Vec::new();
         // A file's name is its title, so the folder tells two files apart.
         if let ItemRef::File { path } = item
             && let Some(dir) = path.parent()
         {
-            meta.insert(0, ctx_core::paths::tilde(dir));
+            meta.push(ctx_core::paths::tilde(dir));
         }
-        if let Some(s) = state {
-            if s.replies_due > 0 {
-                meta.insert(0, format!("{} to reply to", s.replies_due));
-            }
-            if s.conflicts {
-                meta.insert(0, "conflicts".into());
-            }
+        let replies = state.map_or(0, |s| s.replies_due);
+        if replies > 0 {
+            meta.insert(0, format!("{replies} to reply to"));
         }
+        let conflicts = state.is_some_and(|s| s.conflicts);
+        let added = format!("Added {}", text::ago(entry.added, now));
         let watchable = item.is_remote();
         let waited_on = p
             .wait
@@ -2188,8 +2195,14 @@ impl Root {
                 if waited_on { "Waiting…" } else { "Wait…" },
             )
             .py(px(0.0))
+            // Shown on hover over the state chip, so it takes no room from the title.
             .when(!waited_on, |b| {
-                b.invisible().group_hover("item-row", |s| s.visible())
+                b.absolute()
+                    .top(px(8.0))
+                    .right(px(10.0))
+                    .bg(themed(SURFACE))
+                    .invisible()
+                    .group_hover("item-row", |s| s.visible())
             })
             .on_click(cx.listener(move |root, _, window, cx| {
                 cx.stop_propagation();
@@ -2198,6 +2211,7 @@ impl Root {
         });
         self.item_base(item, cx)
             .group("item-row")
+            .relative()
             .flex_col()
             .gap(px(2.0))
             .py(px(8.0))
@@ -2228,21 +2242,21 @@ impl Root {
                             .items_center()
                             .gap(px(4.0))
                             .child(self.remove_item_button(&p.slug, item, cx))
-                            .child(pill(status, chip(tone))),
+                            .when(conflicts, |d| d.child(pill("Conflicts", chip(Tone::Bad))))
+                            .child(pill(status, chip(tone)))
+                            .children(wait),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .pl(px(22.0))
-                    .text_size(px(SIZE_SM))
-                    .text_color(themed(SECONDARY))
-                    .child(div().min_w(px(0.0)).child(meta.join(" · ")))
-                    .children(wait),
-            )
+            .when(!meta.is_empty(), |row| {
+                row.child(
+                    div()
+                        .pl(px(22.0))
+                        .text_size(px(SIZE_SM))
+                        .text_color(themed(if replies > 0 { WAIT } else { SECONDARY }))
+                        .child(meta.join(" · ")),
+                )
+            })
+            .tooltip(move |window, cx| Tooltip::new(added.clone()).build(window, cx))
     }
 
     /// A chip for each kind of item the project holds, which lists only items of that kind, and
@@ -2409,6 +2423,25 @@ impl Root {
             .map(|(_, tab)| tab)
     }
 
+    /// What Claude last said when it finished, while that is still new: the home view sends the
+    /// user here to see it.
+    fn claude_said(&self, p: &Project, now: DateTime<Utc>) -> Option<Div> {
+        let Some(News::Finished { message, at }) = self.snapshot.news.get(&p.slug) else {
+            return None;
+        };
+        let said = text::one_paragraph(&text::plain(&text::without_links(message)));
+        Some(
+            section(&format!("Claude finished {}", text::ago(*at, now))).child(
+                div()
+                    .pl(px(12.0))
+                    .border_l_2()
+                    .border_color(themed(CLAUDE))
+                    .text_color(themed(SECONDARY))
+                    .child(said),
+            ),
+        )
+    }
+
     /// What to do in the project now: one step, what holds it up, and the two ways to go on.
     /// Someone who knows what to do starts it, and someone who does not asks to be caught up.
     fn next_block(&self, p: &Project, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
@@ -2479,9 +2512,15 @@ impl Root {
         let starts = live && next.is_some();
         if starts {
             let s = p.slug.clone();
+            let label = start_label(self.claude_tab(p, cx).is_some());
+            // A project that waits has nothing pressing to start.
+            let start = if p.waiting() {
+                button("next-start", label)
+            } else {
+                primary("next-start", label)
+            };
             buttons = buttons.child(
-                primary("next-start", start_label(self.claude_tab(p, cx).is_some()))
-                    .on_click(cx.listener(move |root, _, window, cx| root.start(&s, window, cx))),
+                start.on_click(cx.listener(move |root, _, window, cx| root.start(&s, window, cx))),
             );
         }
         let s = p.slug.clone();
@@ -2519,13 +2558,13 @@ impl Root {
         for (step, on, since) in plan.into_iter().flat_map(Plan::blocked) {
             let plan = plan.map(|p| p.slug.clone()).unwrap_or_default();
             let when = since
-                .map(|t| format!(", since {}", text::ago(t, now)))
+                .map(|t| format!(" for {}", text::lasted(t, now)))
                 .unwrap_or_default();
             let (s, id) = (p.slug.clone(), step.id.clone());
             let clear = link(SharedString::from(format!("clear-wait-{id}")), "Clear").on_click(
                 cx.listener(move |root, _, _, cx| root.clear_step_wait(&s, &plan, &id, cx)),
             );
-            let what = format!("{} for {}{when}", on.describe(), step.id);
+            let what = format!("{} · holds up {}{when}", on.describe(), step.id);
             lines.push(
                 colored_field("Waiting on", &what, WAIT)
                     .child(clear)
@@ -2636,6 +2675,9 @@ impl Root {
             .flex_col()
             .gap(px(20.0));
 
+        if let Some(said) = self.claude_said(p, now) {
+            body = body.child(said);
+        }
         body = body.child(self.next_block(p, now, cx));
         if let Some(notes) = self.last_time(p, cx) {
             body = body.child(notes);
@@ -2768,8 +2810,41 @@ impl Root {
                 .partition(closed);
             // With nothing open, the finished items are all there is, so they show unfolded.
             let fold = !open.is_empty() && !finished.is_empty();
-            for entry in open {
+            let more = open.len().saturating_sub(ITEMS_SHOWN);
+            // One hidden item is not worth a row that says so.
+            let shown = if more > 1 && !self.all_items_open {
+                ITEMS_SHOWN
+            } else {
+                open.len()
+            };
+            for entry in &open[..shown] {
                 items = items.child(self.item_row(p, entry, now, cx));
+            }
+            if more > 1 {
+                items = items.child(
+                    div()
+                        .id("more-items")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .text_size(px(SIZE_SM))
+                        .text_color(themed(SECONDARY))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(themed(RAISED)).text_color(themed(TEXT)))
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.all_items_open = !root.all_items_open;
+                            cx.notify();
+                        }))
+                        .child(disclosure(self.all_items_open))
+                        .child(if self.all_items_open {
+                            "Show fewer".to_string()
+                        } else {
+                            format!("{more} more open items")
+                        }),
+                );
             }
             if fold {
                 let shown = self.closed_items_open;
@@ -3139,8 +3214,7 @@ impl Render for Root {
         let title = match (self.selected_project(), tab) {
             (None, _) => "Home".to_string(),
             (Some(p), None) => p.name.clone(),
-            (Some(_), Some(tab)) if self.panel_open => tab,
-            (Some(p), Some(tab)) => format!("{tab} — {}", p.name),
+            (Some(p), Some(tab)) => format!("{} — {tab}", p.name),
         };
         if self.shown_title != title {
             window.set_window_title(&title);
@@ -3394,6 +3468,8 @@ fn header_toggle(id: &'static str, label: &'static str, on: bool) -> Stateful<Di
 
 /// How many items or plans "since you left" lists before folding the rest.
 const SINCE_GROUPS_SHOWN: usize = 4;
+/// How many open items the panel lists before it folds the rest.
+const ITEMS_SHOWN: usize = 8;
 /// How many changes a "since you left" group lists before folding the rest.
 const SINCE_CHANGES_SHOWN: usize = 3;
 

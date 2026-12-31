@@ -1525,6 +1525,17 @@ impl FreezeDialog {
         let wait = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Nothing, or review PR 4711, until 2h, …")
         });
+        // The project's own wait starts in the field, so freezing keeps it unless the user
+        // changes it. A plan step's wait stays with the step.
+        let standing = project
+            .wait
+            .as_ref()
+            .filter(|w| w.is_waiting() && w.step.is_none() && !w.is_session())
+            .map(|w| (choice_title(&w.condition), w.condition.clone()));
+        if let Some((text, _)) = &standing {
+            wait.update(cx, |w, cx| w.set_value(text.clone(), window, cx));
+        }
+        let kept = standing.is_some();
         let events = vec![
             cx.subscribe_in(&doing, window, |d, _, e, _, _| d.touch(0, e)),
             cx.subscribe_in(&next, window, |d, _, e, _, _| d.touch(1, e)),
@@ -1544,8 +1555,8 @@ impl FreezeDialog {
             wait,
             choices,
             choosing: false,
-            chosen: None,
-            touched: [false; 3],
+            chosen: standing,
+            touched: [false, false, kept],
             filling: false,
             draft: DraftState::Running(Stage::ReadingClaude),
             progress: Stage::ReadingClaude.progress(),

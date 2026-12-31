@@ -872,6 +872,10 @@ impl Render for ReviewView {
                 )
             })
             .unwrap_or((0, 0));
+        let quiet = self
+            .pr
+            .as_ref()
+            .is_some_and(|view| view.threads.iter().all(|d| d.status.is_resolved()));
         let status = match (&self.busy, &self.evaluation) {
             (Some(step), _) => format!("{}…", capitalize(step)),
             (None, Some(e)) => format!(
@@ -880,6 +884,8 @@ impl Render for ReviewView {
                 text::ago(e.created, Utc::now()),
                 e.local_head.get(..10).unwrap_or(&e.local_head),
             ),
+            // With no open thread there is nothing for Claude to read.
+            (None, None) if quiet => String::new(),
             (None, None) => "Claude has not read the threads yet.".into(),
         };
         // In a narrow tab the buttons wrap below the status rather than squeezing it away.
@@ -947,7 +953,7 @@ impl Render for ReviewView {
                 .child(m)
         });
         let intro =
-            (self.evaluation.is_none() && !busy).then(|| {
+            (self.evaluation.is_none() && !busy && !quiet).then(|| {
                 div().text_size(px(SIZE_SM)).text_color(themed(SECONDARY)).child(
                 "Ask Claude to read the open threads that wait on you. It judges each comment \
                  against the code in a checkout of the branch, plans a fix and drafts a reply. \

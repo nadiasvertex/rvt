@@ -2,7 +2,7 @@
 //! the decisions and the questions for the user. The tab reads the plan again when it changes, so
 //! it follows Claude's progress. Answering a question is the only change it makes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -53,9 +53,16 @@ pub struct PlanView {
     answers: HashMap<QuestionId, Entity<InputState>>,
     busy: bool,
     error: Option<String>,
+    scroll: ScrollHandle,
+    /// Whether the view has scrolled to the current step, which it does once when it opens.
+    placed: Rc<Cell<bool>>,
     _events: Vec<Subscription>,
     _watch: Task<()>,
 }
+
+/// How far below the top of the view the current step sits when the plan opens, so the steps
+/// just before it show too.
+const CURRENT_STEP_LEAD: f32 = 120.0;
 
 impl EventEmitter<PlanEvent> for PlanView {}
 
@@ -81,6 +88,8 @@ impl PlanView {
             answers: HashMap::new(),
             busy: false,
             error: None,
+            scroll: ScrollHandle::new(),
+            placed: Rc::default(),
             _events: Vec::new(),
             _watch: watch,
         }
@@ -599,14 +608,33 @@ impl Render for PlanView {
                     list = list.child(self.step(&plan, step, cx));
                 }
                 let graph = Graph::of(&plan);
+                let rows: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::default();
+                let seen = rows.clone();
+                let current = plan
+                    .current()
+                    .and_then(|c| plan.steps.iter().position(|s| s.id == c.id));
+                let (scroll, placed) = (self.scroll.clone(), self.placed.clone());
+                let list = list.on_children_prepainted(move |bounds, window, _| {
+                    // A long plan opens on the step to work on, not on its finished ones.
+                    let view = scroll.bounds();
+                    if !placed.get()
+                        && view.size.height > px(0.0)
+                        && let Some(row) = current.and_then(|i| bounds.get(i))
+                    {
+                        placed.set(true);
+                        let down = row.origin.y - view.origin.y - px(CURRENT_STEP_LEAD);
+                        if down > px(0.0) {
+                            let mut offset = scroll.offset();
+                            offset.y -= down;
+                            scroll.set_offset(offset);
+                            window.refresh();
+                        }
+                    }
+                    *seen.borrow_mut() = bounds;
+                });
                 let steps = if graph.lanes.is_empty() && graph.current.is_none() {
                     list
                 } else {
-                    let rows: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::default();
-                    let seen = rows.clone();
-                    let list = list.on_children_prepainted(move |bounds, _, _| {
-                        *seen.borrow_mut() = bounds;
-                    });
                     let width = graph.width();
                     div()
                         .flex()
@@ -640,6 +668,7 @@ impl Render for PlanView {
                 .id("plan-body")
                 .size_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.scroll)
                 .child(page),
         )
     }

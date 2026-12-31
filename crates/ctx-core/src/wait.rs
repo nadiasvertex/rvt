@@ -145,7 +145,7 @@ impl Condition {
     /// A short description for the home screen, such as `Claude` or `activity on !1422`.
     pub fn describe(&self) -> String {
         match self {
-            Condition::Manual { text } => text.clone(),
+            Condition::Manual { text } => waited_for(text).to_string(),
             Condition::Review { label, .. } => format!("activity on {label}"),
             Condition::Closed { label, .. } => format!("{label} to close"),
             Condition::CiDone { label, .. } => format!("CI on {label}"),
@@ -175,10 +175,15 @@ impl Condition {
                     .collect();
                 let activity =
                     (!reviewed.is_empty()).then(|| format!("activity on {}", one_of(&reviewed)));
-                let rest = of
-                    .iter()
-                    .filter(|c| !matches!(c, Condition::Review { .. }))
-                    .map(Condition::describe);
+                // A wait saved before activity took in a close may hold both for one item.
+                let covered = |c: &&Condition| match c {
+                    Condition::Review { .. } => true,
+                    Condition::Closed { item, .. } | Condition::Comment { item, .. } => of
+                        .iter()
+                        .any(|o| matches!(o, Condition::Review { item: i, .. } if i == item)),
+                    _ => false,
+                };
+                let rest = of.iter().filter(|c| !covered(c)).map(Condition::describe);
                 activity
                     .into_iter()
                     .chain(rest)
@@ -187,6 +192,22 @@ impl Condition {
             }
         }
     }
+}
+
+/// Free text of a wait without a lead-in such as `waits on`, which every place that shows a wait
+/// already says.
+fn waited_for(text: &str) -> &str {
+    let text = text.trim();
+    ["waits on ", "waiting on ", "waiting for ", "blocked on "]
+        .iter()
+        .find_map(|lead| {
+            let start = text.get(..lead.len())?;
+            start
+                .eq_ignore_ascii_case(lead)
+                .then(|| text[lead.len()..].trim_start())
+        })
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(text)
 }
 
 /// The most labels `one_of` names before it counts the rest.
@@ -223,6 +244,18 @@ pub fn any_of(conditions: impl IntoIterator<Item = Condition>) -> Option<Conditi
     }
     let mut of = Vec::new();
     conditions.into_iter().for_each(|c| flat(c, &mut of));
+    // Any activity on an item includes a comment on it and its close.
+    let active: Vec<String> = of
+        .iter()
+        .filter_map(|c| match c {
+            Condition::Review { item, .. } => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    of.retain(|c| match c {
+        Condition::Closed { item, .. } | Condition::Comment { item, .. } => !active.contains(item),
+        _ => true,
+    });
     match of.len() {
         0 => None,
         1 => of.pop(),
@@ -952,6 +985,42 @@ mod tests {
                 of: vec![one, two, claude]
             }),
             "a wait on several is taken apart"
+        );
+    }
+
+    #[test]
+    fn free_text_is_described_without_a_lead_in_that_repeats_the_label() {
+        let said = |text: &str| Condition::Manual { text: text.into() }.describe();
+        assert_eq!(said("waits on phases 1-3"), "phases 1-3");
+        assert_eq!(said("Waiting on  the review"), "the review");
+        assert_eq!(said("blocked on CI"), "CI");
+        assert_eq!(said("answer from jdoe"), "answer from jdoe");
+        assert_eq!(said("waits on "), "waits on");
+        assert_eq!(said("waitress on shift"), "waitress on shift");
+    }
+
+    #[test]
+    fn activity_on_an_item_takes_in_its_close_and_its_comments() {
+        let closed = |item: &str| Condition::Closed {
+            item: item.into(),
+            label: item.into(),
+        };
+        let comment = Condition::Comment {
+            item: "pr-1".into(),
+            label: "PR 1".into(),
+            after: 0,
+        };
+        assert_eq!(
+            any_of([closed("pr-1"), activity("pr-1", "PR 1"), comment]),
+            Some(activity("pr-1", "PR 1")),
+            "activity already clears on both"
+        );
+        assert_eq!(
+            any_of([activity("pr-1", "PR 1"), closed("pr-2")]),
+            Some(Condition::Any {
+                of: vec![activity("pr-1", "PR 1"), closed("pr-2")]
+            }),
+            "the close of another item stays"
         );
     }
 
