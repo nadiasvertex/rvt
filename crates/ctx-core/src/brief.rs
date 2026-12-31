@@ -609,6 +609,7 @@ mod tests {
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
+            waits_checked: None,
             layout: Vec::new(),
             items: vec![Entry {
                 added: Utc::now(),

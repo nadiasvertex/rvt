@@ -23,8 +23,8 @@ project that Home shows as Up next.
    or date. ctx watches for it. With a plan only the current step waits, and the project stays in
    Ready while another step can be done.
 6. **Take the next project.** Press ⌘B to go home and do what Up next says. Since you left shows what changed.
-7. **Freeze a project you are leaving for a while.** Claude drafts the handoff and ctx closes the
-   tabs. Thaw brings both back.
+7. **Freeze a project you are leaving for a while.** Write the handoff, or have Claude draft it,
+   and ctx closes the tabs. Thaw brings both back.
 8. **Mark it done** when the work is finished.
 
 You don't set a wait for Claude while the app is open: a live project where Claude is working
@@ -55,6 +55,10 @@ The app opens on Home, which groups the projects by whether they need you:
 - **Needs a next step** holds the live projects with nothing new, no plan step you can take and
   no next step you wrote.
 - **Waiting** holds the live projects that wait on something or where Claude is working.
+- **Check on these** lists the waits that have lasted seven days or more, of a project or of a
+  step of its plan, since nothing may ever end them. A wait with a date is left out. Still
+  waiting keeps the project's waits and asks again in a week, and Clear removes the wait. The
+  project stays in its own section too.
 - **Frozen**, folded at the bottom, holds the frozen projects with nothing to do now, including
   the ones that wait on something. One moves up to Ready when its wait clears.
 
@@ -68,7 +72,11 @@ show what to do, the ones that need a next step have a Catch me up link, and on 
 next step or mark the project done,
 and the waiting ones show what they wait on and for how long. Unfiled, at the bottom, opens to
 your PRs, MRs and work items that no project holds. Clicking an item opens it in the browser.
-Add to project… on an unfiled item adds it to a project you pick and shows that project.
+When exactly one project points at an unfiled item, the item's button names it: Add to and the
+project's name adds it there and stays on Home, and Other… picks another project. A project
+points at an item when one of its items links to it, or when its work items, branches or item
+titles name the same work item number. With several such items, one button adds them all.
+Add to project… on any other unfiled item adds it to a project you pick and shows that project.
 
 In a project, + Add on the panel's Items heading, ⌘⇧A, or "Add an item to the project" in the
 palette adds an item. It takes what `ctx link` takes: a URL, a path, `pr 123`, `#456`,
@@ -102,7 +110,7 @@ them without thawing. Notes and PRs still open in tabs, and the saved layout sta
 | ⌘⇧T | Open a Claude tab in the project directory |
 | ⌘⇧C | Have Claude catch you up in a new tab |
 | ⌘W | Close the tab |
-| ⌘⇧W | Wait on the current tab: a Claude tab waits for that session to stop or ask for input, and a PR or MR tab waits for any activity on it. A terminal or note tab opens the wait dialog. |
+| ⌘⇧W | Wait on the current tab: a Claude tab waits for that session to stop or ask for input, and a PR or MR tab waits for any activity on it. This adds to what the project waits on now. A terminal or note tab opens the wait dialog. |
 | ⌘⇧[ and ⌘⇧] | Move between tabs |
 | ⌘I | Show or hide the panel |
 | ⌘B | Go home |
@@ -141,14 +149,15 @@ last finished is still new, its last message shows above Next.
 Notes from last time, under it, unfolds to what you or Claude wrote when you last left the
 project. Edit the handoff in the palette changes it without freezing the project.
 
-The wait dialog lists what ctx can watch: any activity on any open PR or MR when the project has
-several, any activity, CI or a merge on each open PR or MR, any activity on or the end of each
+The wait dialog lists what ctx can watch: any activity on any open PR or MR, which takes in the
+ones you add to the project later, any activity, CI or a merge on each open PR or MR, any activity on or the end of each
 open work item, a Claude session stopping, and a few times. Pick one or more: with several, the
 first to happen ends the wait, and the project shows what happened. What the project waits on now
 is already picked, so you add to a wait by picking more. The last row takes any text in the form
 `ctx wait` takes. When ctx cannot check what you typed, the
 dialog warns that no alarm will be set, and you remove the wait yourself. Setting a wait returns to the home view, where the
 project now shows under Waiting (Frozen, for a frozen project), and a note names what it waits on.
+When a wait ends while the app is in the background, ctx also posts a notification on macOS.
 
 Mark done… asks first, since it closes the project's tabs and ends what runs in them. In any
 dialog, Escape cancels and ⌘↩ runs the main button, which shows ⌘↩.
@@ -175,9 +184,10 @@ build and tests, commits and pushes, and then posts the checked replies with `ct
 The tab shows the replies as posted once Claude has sent them. Nothing reaches the PR until you
 post it or hand it to Claude.
 
-Freezing opens a dialog where Claude drafts Doing, Next and what the project waits on, from the
-journal, the items and the project's running Claude sessions. You can change all three, write them
-yourself, or freeze without waiting for the draft, and choose whether to close the project's tabs.
+Freezing opens a dialog with Doing, Next and what the project waits on as the project has them.
+Draft with Claude has Claude write all three from the journal, the items and the project's
+running Claude sessions, and leaves the fields you typed in alone. You can change all three,
+freeze without waiting for a draft, and choose whether to close the project's tabs.
 Choose from a list, beside Waits on, offers the same waits as the wait dialog.
 Freezing returns to the home view, with a note that names the project and what it waits on.
 
@@ -278,9 +288,12 @@ the exception: it makes the project wait and leaves the plan alone. It can be:
 - a PR or MR merged or closed, or its CI finishing
 - a work item reaching a state
 - a date passing
-- free text that ctx shows but cannot check
+- free text that ctx shows but cannot check. Text that reads as one of the other forms and
+  names an item of the project, such as `closed PR 4711`, is watched as that form. This also
+  holds for the `Status: blocked on …` line of a step in a plan imported from Markdown, and it
+  takes effect once the project holds the item
 - any activity on any open PR or MR of the project (`ctx wait prs`). ctx watches the PRs and MRs
-  that are open when you set the wait; set it again after you add one
+  the project holds: one you add later is watched from then on, and you can remove one
 - several of these at once, with `or` between them, such as
   `ctx wait ci pr:4711 or closed wi:99 or until 2d`. The first one met ends the wait, and the
   project moves to Ready with what happened. `ctx wait --also <condition>` keeps what the project

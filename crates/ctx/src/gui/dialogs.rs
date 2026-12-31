@@ -345,6 +345,7 @@ pub fn choice_title(condition: &Condition) -> String {
         Condition::Claude { .. } => "Claude to stop or ask for input".into(),
         Condition::Command { .. } => "A command started with ctx run to finish".into(),
         Condition::Any { .. } => format!("Any {}", condition.describe()),
+        Condition::OpenReviews { .. } => "Any activity on any open PR or MR".into(),
     }
 }
 
@@ -356,13 +357,11 @@ pub fn wait_choices(
     now: DateTime<Utc>,
 ) -> Vec<Choice> {
     let mut choices = Vec::new();
-    // Offered only with several to watch: with one, its own activity choice says the same.
-    if let Some(condition @ Condition::Any { .. }) =
-        wait::any_activity(ops::open_reviews(project, items))
-    {
+    let reviews = ops::open_reviews(project, items);
+    if !reviews.is_empty() {
         choices.push(Choice {
-            condition,
-            detail: "Whichever open PR or MR moves first.".into(),
+            condition: wait::open_reviews(reviews),
+            detail: "Whichever moves first, and the ones you add to the project later.".into(),
         });
     }
     for item in project.refs() {
@@ -504,7 +503,7 @@ fn marked_row(id: ElementId, mark: Div, on: bool, title: String, detail: &str) -
 /// Which of `choices` the project waits on now. What it waits on that the list lacks is added
 /// to the list, so saving the dialog keeps it unless the user takes it out.
 fn standing_choices(choices: &mut Vec<Choice>, standing: Option<&Condition>) -> BTreeSet<usize> {
-    let parts = standing.map(Condition::parts).unwrap_or_default();
+    let parts = standing.map(Condition::alternatives).unwrap_or_default();
     parts
         .into_iter()
         .map(|part| {
@@ -1454,6 +1453,8 @@ impl Render for NextStepDialog {
 /// Where the freeze dialog's draft stands.
 #[derive(Clone, PartialEq)]
 enum DraftState {
+    /// The user has not asked Claude for a draft.
+    Idle,
     Running(Stage),
     Arrived,
     /// The user chose to write the handoff, so a later draft is dropped.
@@ -1467,7 +1468,7 @@ enum DraftMessage {
     Done(Result<Draft>),
 }
 
-/// Freezes a project with a handoff that Claude drafts and the user checks.
+/// Freezes a project with a handoff the user writes, or has Claude draft and then checks.
 pub struct FreezeDialog {
     project: Project,
     /// With an active plan, its steps stand in for Doing and Next, and `doing` holds Left off.
@@ -1536,6 +1537,12 @@ impl FreezeDialog {
             wait.update(cx, |w, cx| w.set_value(text.clone(), window, cx));
         }
         let kept = standing.is_some();
+        // Doing and Next start as the project has them, so freezing without a draft keeps them.
+        if steps.is_none() {
+            let (was_doing, was_next) = (project.written_doing(), project.written_next());
+            doing.update(cx, |i, cx| i.set_value(was_doing, window, cx));
+            next.update(cx, |i, cx| i.set_value(was_next, window, cx));
+        }
         let events = vec![
             cx.subscribe_in(&doing, window, |d, _, e, _, _| d.touch(0, e)),
             cx.subscribe_in(&next, window, |d, _, e, _, _| d.touch(1, e)),
@@ -1545,7 +1552,7 @@ impl FreezeDialog {
             .as_ref()
             .as_ref()
             .is_some_and(|c| c.workspace.close_on_freeze);
-        let mut dialog = FreezeDialog {
+        FreezeDialog {
             project,
             steps,
             config,
@@ -1558,16 +1565,14 @@ impl FreezeDialog {
             chosen: standing,
             touched: [false, false, kept],
             filling: false,
-            draft: DraftState::Running(Stage::ReadingClaude),
-            progress: Stage::ReadingClaude.progress(),
+            draft: DraftState::Idle,
+            progress: 0.0,
             close_tabs,
             error: None,
             busy: false,
             _events: events,
             _draft: None,
-        };
-        dialog.start_draft(window, cx);
-        dialog
+        }
     }
 
     fn touch(&mut self, field: usize, event: &InputEvent) {
@@ -1600,11 +1605,17 @@ impl FreezeDialog {
         }
     }
 
+    /// Asks Claude to draft the handoff. It runs only when the user asks, since it takes a while
+    /// and a dialog opened for a look, or to freeze with what is there, has no use for it.
     fn start_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = self.config.as_ref().clone() else {
             self.draft = DraftState::Failed("ctx has no config, so Claude cannot draft.".into());
+            cx.notify();
             return;
         };
+        self.draft = DraftState::Running(Stage::ReadingClaude);
+        self.progress = Stage::ReadingClaude.progress();
+        cx.notify();
         let (tx, rx) = async_channel::unbounded();
         let slug = self.project.slug.clone();
         cx.background_spawn(async move {
@@ -1791,6 +1802,28 @@ impl FreezeDialog {
         let DraftState::Running(stage) = self.draft else {
             return match &self.draft {
                 DraftState::Failed(e) => Some(label(e).text_color(themed(WAIT)).into_any_element()),
+                DraftState::Idle => {
+                    Some(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(themed(RAISED))
+                            .child(div().text_color(themed(SECONDARY)).child(
+                                "Claude can draft this from the project's sessions and items.",
+                            ))
+                            .child(
+                                button("draft-start", "Draft with Claude")
+                                    .text_size(px(SIZE_SM))
+                                    .on_click(
+                                        cx.listener(|d, _, window, cx| d.start_draft(window, cx)),
+                                    ),
+                            )
+                            .into_any_element(),
+                    )
+                }
                 _ => None,
             };
         };
@@ -1988,6 +2021,7 @@ mod tests {
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
+            waits_checked: None,
             layout: Vec::new(),
             items: vec![Entry {
                 added: chrono::Utc::now(),
@@ -2028,6 +2062,7 @@ mod tests {
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
+            waits_checked: None,
             layout: Vec::new(),
             items: vec![
                 item(ItemRef::AdoPr { id: 4711 }),
@@ -2049,8 +2084,9 @@ mod tests {
         let choices = wait_choices(&project, &items, chrono::Utc::now());
         let titles: Vec<String> = choices.iter().map(|c| choice_title(&c.condition)).collect();
         assert_eq!(
-            &titles[..6],
+            &titles[..7],
             [
+                "Any activity on any open PR or MR",
                 "Any activity on PR 4711",
                 "CI to finish on PR 4711",
                 "PR 4711 to merge or close",
@@ -2059,9 +2095,9 @@ mod tests {
                 "Claude to stop or ask for input",
             ]
         );
-        assert_eq!(choices[0].detail, "Fix the parser");
-        assert_eq!(choices.len(), 9);
-        assert!(titles[6..].iter().all(|t| t.starts_with("Until ")));
+        assert_eq!(choices[1].detail, "Fix the parser");
+        assert_eq!(choices.len(), 10);
+        assert!(titles[7..].iter().all(|t| t.starts_with("Until ")));
 
         let titles = |item: ItemRef| -> Vec<String> {
             item_wait_choices(&item, &items)
@@ -2095,9 +2131,15 @@ mod tests {
         let mut choices = wait_choices(&project, &BTreeMap::new(), chrono::Utc::now());
         assert_eq!(
             choice_title(&choices[0].condition),
-            "Any activity on PR 1 or PR 2"
+            "Any activity on any open PR or MR"
         );
         assert_eq!(choice_title(&choices[1].condition), "Any activity on PR 1");
+        // A standing wait on any open PR is the one choice, not a choice for each PR it holds.
+        let following = choices[0].condition.clone();
+        assert_eq!(
+            standing_choices(&mut choices, Some(&following)),
+            std::collections::BTreeSet::from([0])
+        );
 
         let title = |c: &Choice| choice_title(&c.condition);
         let ci = choices

@@ -1,7 +1,7 @@
 //! Actions shared by the TUI and the command line. Each loads what it needs from disk, so any
 //! number of ctx processes can run side by side.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -594,11 +594,291 @@ pub fn wait_note(slug: &str, what: &str, step: Option<&StepId>) -> Result<String
 /// With an active plan every blocked step is watched: a met condition puts its step back to do,
 /// and the project's wait, when the plan was stalled, is cleared with the reason.
 pub fn evaluate(terminals: &dyn Terminals, slug: &str) -> Option<String> {
+    let _ = tend_waits(slug);
     let project = store::load(slug).ok()?;
     if let Some(plan) = crate::planning::active(slug) {
         return evaluate_plan(terminals, &project, &plan);
     }
     clear_met_wait(terminals, &project)
+}
+
+/// What `condition` should be now, when that differs: free text that names something ctx can
+/// watch becomes that, and a wait on any open PR takes in the PRs the project holds now.
+fn tended(
+    condition: &Condition,
+    project: &Project,
+    items: &dyn Fn() -> BTreeMap<String, ItemState>,
+) -> Option<Condition> {
+    let new = match condition {
+        Condition::Manual { text } => watched(project, text)?.starting_now(&items()),
+        Condition::OpenReviews { .. } => {
+            let items = items();
+            let mut new = condition.clone();
+            let held = |key: &str| project.refs().any(|r| r.key() == key);
+            new.follow(&held, &open_reviews(project, &items), &items);
+            new
+        }
+        Condition::Any { of } => {
+            let parts: Vec<Option<Condition>> =
+                of.iter().map(|c| tended(c, project, items)).collect();
+            if parts.iter().all(Option::is_none) {
+                return None;
+            }
+            let parts = of
+                .iter()
+                .zip(parts)
+                .map(|(old, new)| new.unwrap_or(old.clone()));
+            wait::any_of(parts)?
+        }
+        _ => return None,
+    };
+    (new != *condition).then_some(new)
+}
+
+/// What ctx can watch in place of the free text of a wait: the text, without a lead-in such as
+/// `waits on`, read as `ctx wait` reads it, when every part of it names an item of the project.
+/// `None` for text that says anything else, which stays as the user wrote it.
+pub fn watched(project: &Project, text: &str) -> Option<Condition> {
+    let words: Vec<String> = wait::waited_for(text)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let condition = parse_wait_as_typed(project, &words).ok()?;
+    condition
+        .parts()
+        .iter()
+        .all(|c| c.item().is_some())
+        .then_some(condition)
+}
+
+/// Keeps what the project and the steps of its plan wait on current before it is checked: see
+/// `tended`. A wait typed as free text, in a plan imported from Markdown for one, is watched
+/// from now once it names an item of the project.
+fn tend_waits(slug: &str) -> Result<()> {
+    let project = store::load(slug)?;
+    let cached = std::cell::OnceCell::new();
+    let items = || cached.get_or_init(|| cache::load().items).clone();
+    let tend = |c: &Condition| tended(c, &project, &items);
+    let mut noted = Vec::new();
+    let mut note = |old: &Condition, new: &Condition| {
+        if matches!(old, Condition::Manual { .. }) {
+            noted.push(format!("watching for {}", new.describe()));
+        }
+    };
+    let mut saved = false;
+    if let Some(plan) = crate::planning::active(slug) {
+        let changed: Vec<(StepId, Condition)> = plan
+            .blocked()
+            .filter_map(|(step, on, _)| {
+                let new = tend(on)?;
+                note(on, &new);
+                Some((step.id.clone(), new))
+            })
+            .collect();
+        if !changed.is_empty() {
+            let stamp = Stamp {
+                time: Utc::now(),
+                author: crate::plan::Author::Ctx,
+            };
+            crate::plan::storage::update(slug, &plan.slug, &stamp, |p| {
+                let mut changes = Vec::new();
+                for (id, new) in &changed {
+                    if let Some(step) = p.steps.iter_mut().find(|s| s.id == *id)
+                        && let crate::plan::StepStatus::Blocked { on, .. } = &mut step.status
+                    {
+                        *on = new.clone();
+                        changes.push(crate::plan::Change::StepBlocked {
+                            step: id.clone(),
+                            on: new.clone(),
+                        });
+                    }
+                }
+                Ok(((), changes))
+            })?;
+            saved = true;
+        }
+    }
+    let standing = project.wait.as_ref().filter(|w| w.is_waiting());
+    if let Some((wait, new)) = standing.and_then(|w| Some((w, tend(&w.condition)?))) {
+        // A wait that shows a step's block was noted with the step.
+        if wait.step.is_none() {
+            note(&wait.condition, &new);
+        }
+        store::update(slug, |p| {
+            if let Some(w) = p.wait.as_mut() {
+                w.condition = new;
+            }
+        })?;
+        saved = true;
+    }
+    for heading in &noted {
+        store::append_journal(slug, heading, "")?;
+    }
+    if saved {
+        store::commit(&format!("Wait in {slug}"));
+    }
+    Ok(())
+}
+
+/// How long a wait lasts before ctx asks the user to check on it.
+pub const STALE_AFTER_DAYS: i64 = 7;
+
+/// A wait that has lasted long enough that the user should check on it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaleWait {
+    /// The step of the active plan that waits, or `None` for the project's own wait.
+    pub step: Option<StepId>,
+    pub condition: Condition,
+    /// When the wait was set, or `None` when the plan did not record it.
+    pub since: Option<DateTime<Utc>>,
+}
+
+/// The waits of a project that have lasted `STALE_AFTER_DAYS` since they were set, or since the
+/// user last said they still stand. A wait with a date ends by itself, and one on a Claude
+/// session or a command is about now, so neither is listed. Nothing is for a done project.
+pub fn stale_waits(project: &Project, plan: Option<&Plan>, now: DateTime<Utc>) -> Vec<StaleWait> {
+    if project.state == State::Done {
+        return Vec::new();
+    }
+    let old = |condition: &Condition, since: Option<DateTime<Utc>>| {
+        let from = since.max(project.waits_checked);
+        !condition.has_date()
+            && !condition.is_session()
+            && from.is_none_or(|t| (now - t).num_days() >= STALE_AFTER_DAYS)
+    };
+    let steps = plan
+        .into_iter()
+        .flat_map(Plan::blocked)
+        .map(|(step, on, since)| StaleWait {
+            step: Some(step.id.clone()),
+            condition: on.clone(),
+            since,
+        });
+    let own = project
+        .wait
+        .as_ref()
+        .filter(|w| w.is_waiting() && w.step.is_none())
+        .map(|w| StaleWait {
+            step: None,
+            condition: w.condition.clone(),
+            since: Some(w.set),
+        });
+    own.into_iter()
+        .chain(steps)
+        .filter(|w| old(&w.condition, w.since))
+        .collect()
+}
+
+/// Records that the user looked at the project's long waits and they still stand, so ctx asks
+/// again only after another `STALE_AFTER_DAYS`.
+pub fn keep_waiting(slug: &str) -> Result<()> {
+    store::update(slug, |p| p.waits_checked = Some(Utc::now()))?;
+    store::commit(&format!("Wait in {slug}"));
+    Ok(())
+}
+
+/// Adds `condition` to what the project waits on now, so the first of them to be met ends the
+/// wait. Returns the step `wait_on` blocked and the whole condition.
+pub fn wait_also(
+    terminals: &dyn Terminals,
+    slug: &str,
+    condition: Condition,
+) -> Result<(Option<StepId>, Condition)> {
+    let standing = store::load(slug)?
+        .wait
+        .filter(Wait::is_waiting)
+        .map(|w| w.condition);
+    let all = wait::any_of(standing.into_iter().chain([condition]))
+        .ok_or_else(|| anyhow::anyhow!("say what to wait on"))?;
+    let step = wait_on(terminals, slug, Some(all.clone()))?;
+    Ok((step, all))
+}
+
+/// The project each of `items` most likely belongs to, by item key, for the items with exactly
+/// one such project: one that holds an item linked to it, or else one whose work items, branches
+/// or item titles name the same work item number as it does. Done projects are left out.
+pub fn suggest_projects(
+    items: &[ItemRef],
+    projects: &[Project],
+    cache: &BTreeMap<String, ItemState>,
+) -> HashMap<String, String> {
+    type Slugs<'a> = BTreeSet<&'a str>;
+    let state = |i: &ItemRef| cache.get(&i.key());
+    let named = |i: &ItemRef| -> Vec<u64> {
+        let own = match i {
+            ItemRef::WorkItem { id } => Some(*id),
+            _ => None,
+        };
+        let branch = match i {
+            ItemRef::Branch { branch, .. } => branch.as_str(),
+            _ => "",
+        };
+        let title = state(i).map_or("", |s| s.title.as_str());
+        let found = work_item_numbers(branch).chain(work_item_numbers(title));
+        own.into_iter().chain(found).collect()
+    };
+    let mut holders: HashMap<String, Slugs> = HashMap::new();
+    let mut linked: HashMap<String, Slugs> = HashMap::new();
+    let mut numbers: HashMap<u64, Slugs> = HashMap::new();
+    for p in projects.iter().filter(|p| p.state != State::Done) {
+        let slug = p.slug.as_str();
+        for r in p.refs() {
+            holders.entry(r.key()).or_default().insert(slug);
+            for related in state(r).into_iter().flat_map(|s| &s.related) {
+                linked.entry(related.key()).or_default().insert(slug);
+            }
+            for n in named(r) {
+                numbers.entry(n).or_default().insert(slug);
+            }
+        }
+    }
+    let suggest = |item: &ItemRef| -> Option<String> {
+        let mut found: Slugs = linked.get(&item.key()).cloned().unwrap_or_default();
+        for related in state(item).into_iter().flat_map(|s| &s.related) {
+            found.extend(holders.get(&related.key()).into_iter().flatten());
+        }
+        if found.is_empty() {
+            let by_number = named(item).into_iter().filter_map(|n| numbers.get(&n));
+            found = by_number.flatten().copied().collect();
+        }
+        let mut found = found.into_iter();
+        match (found.next(), found.next()) {
+            (Some(only), None) => Some(only.to_string()),
+            _ => None,
+        }
+    };
+    items
+        .iter()
+        .filter_map(|item| Some((item.key(), suggest(item)?)))
+        .collect()
+}
+
+/// The project `suggest_projects` finds for one item.
+pub fn suggest_project(
+    item: &ItemRef,
+    projects: &[Project],
+    cache: &BTreeMap<String, ItemState>,
+) -> Option<String> {
+    suggest_projects(std::slice::from_ref(item), projects, cache).remove(&item.key())
+}
+
+/// Adds each of `filed`, an item and the slug of a project, to its project, and returns how
+/// many were added.
+pub fn add_items(filed: Vec<(String, ItemRef)>) -> Result<usize> {
+    let mut added = 0;
+    for (slug, item) in filed {
+        if add_item(&slug, item)? {
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
+/// The numbers in `text` long enough to be work item numbers: five digits or more.
+fn work_item_numbers(text: &str) -> impl Iterator<Item = u64> + '_ {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|run| run.len() >= 5)
+        .filter_map(|run| run.parse().ok())
 }
 
 /// Clears the project's own wait when it is met, and tells the user. Returns the reason.
@@ -766,7 +1046,7 @@ pub fn remove_item(slug: &str, key: &str) -> Result<ItemRef> {
     let Some(item) = project.refs().find(|r| r.key() == key).cloned() else {
         bail!("{slug} does not hold {key}");
     };
-    let on_item = |c: &Condition| c.watches(key);
+    let on_item = |c: &Condition| c.requires(key);
     if let Some(plan) = crate::planning::active(slug)
         && let Some((step, _, _)) = plan.blocked().find(|(_, on, _)| on_item(on))
     {
@@ -1124,8 +1404,17 @@ pub fn open_reviews(
 /// Reads the shell form of a wait for `project`: one or more conditions with `or` between them,
 /// the first of which to be met clears the wait. Each is what `wait::parse_shell` takes, with
 /// items named as `find_item` takes them, or `prs` for activity on any open PR or MR of the
-/// project. Free text keeps its `or`.
+/// project. Free text keeps its `or`, unless after a lead-in such as `waits on` it reads as
+/// something ctx can watch: see `watched`.
 pub fn parse_wait(project: &Project, args: &[String]) -> Result<Condition, String> {
+    let parsed = parse_wait_as_typed(project, args)?;
+    Ok(match &parsed {
+        Condition::Manual { text } => watched(project, text).unwrap_or(parsed),
+        _ => parsed,
+    })
+}
+
+fn parse_wait_as_typed(project: &Project, args: &[String]) -> Result<Condition, String> {
     let alternatives: Vec<&[String]> = args.split(|word| word.eq_ignore_ascii_case("or")).collect();
     if alternatives.len() < 2 || alternatives.iter().any(|words| words.is_empty()) {
         return parse_one_wait(project, args);
@@ -1147,8 +1436,11 @@ pub fn parse_wait(project: &Project, args: &[String]) -> Result<Condition, Strin
 
 fn parse_one_wait(project: &Project, args: &[String]) -> Result<Condition, String> {
     if wait::asks_any_review(args) {
-        return wait::any_activity(open_reviews(project, &cache::load().items))
-            .ok_or_else(|| format!("{} has no open PR or MR to watch", project.name));
+        let reviews = open_reviews(project, &cache::load().items);
+        if reviews.is_empty() {
+            return Err(format!("{} has no open PR or MR to watch", project.name));
+        }
+        return Ok(wait::open_reviews(reviews));
     }
     wait::parse_shell(args, |arg| find_item(project, arg))
 }
@@ -1812,6 +2104,7 @@ mod tests {
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
+            waits_checked: None,
             layout: Vec::new(),
             items: items
                 .iter()
@@ -2083,18 +2376,22 @@ mod tests {
             let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
             parse_wait(&project, &words).map(|c| c.describe())
         };
-        assert_eq!(
-            parse("prs").as_deref(),
-            Ok("activity on PR 12 or PR 13"),
-            "the merged PR is left out"
-        );
+        assert_eq!(parse("prs").as_deref(), Ok("activity on any open PR"));
+        let words = ["prs".to_string()];
+        let watched: Vec<String> = parse_wait(&project, &words)
+            .unwrap()
+            .parts()
+            .iter()
+            .filter_map(|c| c.item().map(str::to_string))
+            .collect();
+        assert_eq!(watched, ["pr-12", "pr-13"], "the merged PR is left out");
         assert_eq!(
             parse("ci 12 or closed 13 or answer from jdoe").as_deref(),
             Ok("CI on PR 12 or PR 13 to close or answer from jdoe")
         );
         assert_eq!(
             parse("prs or ci 12").as_deref(),
-            Ok("activity on PR 12 or PR 13 or CI on PR 12")
+            Ok("activity on any open PR or CI on PR 12")
         );
         assert_eq!(
             parse_wait(&project, &["jdoe".into(), "or".into(), "bob".into()]),
@@ -2102,11 +2399,216 @@ mod tests {
             "free text keeps its or"
         );
         assert!(parse("ci 12 or closed 99").is_err());
+    }
 
+    fn watched_items(slug: &str) -> Vec<String> {
+        let wait = store::load(slug).unwrap().wait.unwrap();
+        let parts = wait.condition.parts();
+        parts
+            .iter()
+            .filter_map(|c| c.item().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn a_wait_on_any_open_pr_follows_the_prs_the_project_holds() {
+        let _home = TempHome::new("wait-follows-prs");
+        let terminals = Quiet::default();
+        let slug = store::create("Tables", None).unwrap().slug;
+        add_item(&slug, pr(12)).unwrap();
+        add_item(&slug, pr(13)).unwrap();
+        let project = store::load(&slug).unwrap();
         let any = parse_wait(&project, &["prs".to_string()]).unwrap();
-        store::update(&slug, |p| p.wait = Some(Wait::new(any))).unwrap();
-        let refused = remove_item(&slug, "pr-13").unwrap_err().to_string();
-        assert!(refused.contains("remove the wait first"), "{refused}");
+        wait_on(&terminals, &slug, Some(any)).unwrap();
+        assert_eq!(watched_items(&slug), ["pr-12", "pr-13"]);
+
+        add_item(&slug, pr(14)).unwrap();
+        remove_item(&slug, "pr-13").expect("the wait does not hold the project to one PR");
+        assert_eq!(evaluate(&terminals, &slug), None);
+        assert_eq!(watched_items(&slug), ["pr-12", "pr-14"]);
+        let set = store::load(&slug).unwrap().wait.unwrap().set;
+
+        let mut commented = ItemState::new("t", "Active", Tone::Neutral);
+        commented.comments = 1;
+        commented.fetched = Utc::now();
+        cache::merge(vec![("pr-14".into(), Ok(commented))]).unwrap();
+        assert_eq!(
+            evaluate(&terminals, &slug).as_deref(),
+            Some("new comment on PR 14"),
+            "a PR added after the wait was set ends it"
+        );
+        assert_eq!(store::load(&slug).unwrap().wait.unwrap().set, set);
+    }
+
+    #[test]
+    fn free_text_that_names_an_item_of_the_project_is_watched() {
+        let _home = TempHome::new("wait-typed-watched");
+        let terminals = Quiet::default();
+        let slug = store::create("Tables", None).unwrap().slug;
+        add_item(&slug, pr(12)).unwrap();
+        let project = store::load(&slug).unwrap();
+        let said = |text: &str| watched(&project, text).map(|c| c.describe());
+        assert_eq!(
+            said("waits on closed PR 12").as_deref(),
+            Some("PR 12 to close")
+        );
+        assert_eq!(said("pr 12").as_deref(), Some("activity on PR 12"));
+        assert_eq!(
+            said("ci 12 or closed 12").as_deref(),
+            Some("CI on PR 12 or PR 12 to close")
+        );
+        assert_eq!(said("closed PR 99"), None, "the project has no PR 99");
+        assert_eq!(said("answer from jdoe about PR 12"), None);
+        assert_eq!(
+            said("until fri"),
+            None,
+            "a date read later would start later"
+        );
+        assert_eq!(said("ci 12 or jdoe"), None, "part of it stays free text");
+        let typed: Vec<String> = "blocked on closed PR 12"
+            .split(' ')
+            .map(str::to_string)
+            .collect();
+        let parsed = parse_wait(&project, &typed).map(|c| c.describe());
+        assert_eq!(
+            parsed.as_deref(),
+            Ok("PR 12 to close"),
+            "typed with a lead-in"
+        );
+
+        let mut plan = plan_of_two();
+        let step = plan.steps[0].id.clone();
+        plan.block(&step, manual("closed PR 12")).unwrap();
+        let since = match &plan.steps[0].status {
+            StepStatus::Blocked { since, .. } => *since,
+            _ => unreachable!(),
+        };
+        crate::planning::create(&slug, plan, &user()).unwrap();
+        store::update(&slug, |p| p.wait = Some(Wait::new(manual("jdoe")))).unwrap();
+        evaluate(&terminals, &slug);
+        let closed = Condition::Closed {
+            item: "pr-12".into(),
+            label: "PR 12".into(),
+        };
+        assert_eq!(
+            step_status(&slug, 0),
+            StepStatus::Blocked { on: closed, since }
+        );
+        let journal = store::journal(&slug);
+        assert!(journal.contains("watching for PR 12 to close"), "{journal}");
+    }
+
+    #[test]
+    fn a_wait_is_stale_after_a_week_unless_it_has_a_date_or_was_checked() {
+        let now = Utc::now();
+        let days = |n: i64| now - chrono::Duration::days(n);
+        let waiting = |condition: Condition, set: DateTime<Utc>| {
+            let mut p = project("p", State::Live, &[]);
+            p.wait = Some(Wait {
+                set,
+                ..Wait::new(condition)
+            });
+            p
+        };
+        let stale = |p: &Project, plan: Option<&Plan>| -> Vec<String> {
+            stale_waits(p, plan, now)
+                .iter()
+                .map(|w| match &w.step {
+                    Some(step) => format!("{step}: {}", w.condition.describe()),
+                    None => w.condition.describe(),
+                })
+                .collect()
+        };
+        assert_eq!(stale(&waiting(manual("jdoe"), days(8)), None), ["jdoe"]);
+        assert!(stale(&waiting(manual("jdoe"), days(6)), None).is_empty());
+        let dated = Condition::Until {
+            at: now + chrono::Duration::days(30),
+        };
+        assert!(stale(&waiting(dated, days(8)), None).is_empty());
+        assert!(stale(&waiting(claude_stops(), days(8)), None).is_empty());
+
+        let mut checked = waiting(manual("jdoe"), days(30));
+        checked.waits_checked = Some(days(2));
+        assert!(
+            stale(&checked, None).is_empty(),
+            "the user said it still stands"
+        );
+        checked.waits_checked = Some(days(9));
+        assert_eq!(stale(&checked, None), ["jdoe"]);
+        checked.state = State::Done;
+        assert!(stale(&checked, None).is_empty());
+
+        // A ready project still lists the old block of a step, and the project's wait that only
+        // shows a step's block is listed once, with the step.
+        let mut plan = plan_of_two();
+        let step = plan.steps[1].id.clone();
+        plan.block(&step, manual("the review")).unwrap();
+        if let StepStatus::Blocked { since, .. } = &mut plan.steps[1].status {
+            *since = Some(days(15));
+        }
+        let mut ready = project("p", State::Live, &[]);
+        assert_eq!(stale(&ready, Some(&plan)), ["s2: the review"]);
+        ready.wait = Some(Wait::on_step(step, manual("the review"), Some(days(15))));
+        assert_eq!(stale(&ready, Some(&plan)), ["s2: the review"]);
+    }
+
+    #[test]
+    fn adding_to_a_wait_keeps_what_the_project_waits_on() {
+        let _home = TempHome::new("wait-also");
+        let terminals = Quiet::default();
+        let slug = store::create("Tables", None).unwrap().slug;
+        let (_, all) = wait_also(&terminals, &slug, manual("jdoe")).unwrap();
+        assert_eq!(all, manual("jdoe"), "with no wait it is the whole wait");
+        let (_, all) = wait_also(&terminals, &slug, claude_stops()).unwrap();
+        assert_eq!(all.describe(), "jdoe or Claude");
+        assert_eq!(store::load(&slug).unwrap().wait.unwrap().condition, all);
+    }
+
+    #[test]
+    fn an_unfiled_item_is_suggested_the_one_project_it_points_at() {
+        let branch = |name: &str| ItemRef::Branch {
+            repo: "/repo".into(),
+            branch: name.into(),
+        };
+        let projects = [
+            project("sync", State::Live, &[wi(792348), pr(1)]),
+            project("scale", State::Live, &[branch("CN/801200-scale-out")]),
+            project("old", State::Done, &[wi(700001)]),
+        ];
+        let titled = |pairs: &[(ItemRef, &str)]| -> BTreeMap<String, ItemState> {
+            pairs
+                .iter()
+                .map(|(item, title)| (item.key(), ItemState::new(*title, "Active", Tone::Neutral)))
+                .collect()
+        };
+        let cache = titled(&[
+            (pr(50), "Bug #792348: Log every snapshot"),
+            (pr(51), "Item #801200: Scale out"),
+            (pr(52), "Item #700001: Old work"),
+            (pr(53), "Bump version 10 to 11"),
+            (pr(54), "Item #792348 and #801200"),
+        ]);
+        let suggest = |item: ItemRef| suggest_project(&item, &projects, &cache);
+        assert_eq!(suggest(pr(50)).as_deref(), Some("sync"));
+        assert_eq!(
+            suggest(pr(51)).as_deref(),
+            Some("scale"),
+            "a branch names its work item"
+        );
+        assert_eq!(suggest(pr(52)), None, "done projects take nothing");
+        assert_eq!(suggest(pr(53)), None, "short numbers are not work items");
+        assert_eq!(
+            suggest(pr(54)),
+            None,
+            "two projects fit, so neither is suggested"
+        );
+        assert_eq!(suggest(wi(801200)).as_deref(), Some("scale"));
+
+        let cache = linked(&[(pr(1), vec![pr(60)])]);
+        assert_eq!(
+            suggest_project(&pr(60), &projects, &cache).as_deref(),
+            Some("sync")
+        );
     }
 
     #[test]

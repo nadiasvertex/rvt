@@ -148,6 +148,15 @@ pub fn lasted(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
     said.strip_suffix(" ago").unwrap_or("now").to_string()
 }
 
+/// `text` cut to `max` characters, the last an ellipsis, when it is longer.
+pub fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
 /// What the button that goes home says, with how many other projects have something new.
 pub fn home_label(new: usize) -> String {
     match new {
@@ -299,6 +308,15 @@ fn count(n: usize, one: &str, many: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_long_name_is_cut_to_fit_with_an_ellipsis() {
+        use super::shortened;
+        assert_eq!(shortened("rdo-scale", 12), "rdo-scale");
+        assert_eq!(shortened("exactly-12ch", 12), "exactly-12ch");
+        assert_eq!(shortened("remove-file-service-node", 12), "remove-file…");
+        assert_eq!(shortened("añb cdé fgh ijk", 8), "añb cdé…");
+    }
+
     #[test]
     fn the_home_button_counts_only_what_is_new() {
         use super::home_label;

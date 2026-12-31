@@ -72,6 +72,9 @@ pub const NOTE: IconName = IconName::StickyNote;
 pub const FILE: IconName = IconName::FileText;
 pub const REVIEW: IconName = IconName::GitPullRequest;
 pub const PLAN: IconName = IconName::ListChecks;
+/// The home view's group of waits to check on.
+pub const STALE: IconName = IconName::Hourglass;
+
 /// The home view's Unfiled section.
 pub const UNFILED: IconName = IconName::Inbox;
 
@@ -111,6 +114,7 @@ pub fn wait(condition: &Condition) -> IconName {
         Condition::Claude { .. } => IconName::Bot,
         Condition::Command { .. } => IconName::SquareTerminal,
         Condition::Any { of } => of.first().map_or(IconName::Hourglass, wait),
+        Condition::OpenReviews { .. } => IconName::MessageSquare,
     }
 }
 

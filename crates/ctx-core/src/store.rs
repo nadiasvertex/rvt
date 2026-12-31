@@ -188,6 +188,9 @@ pub struct Project {
     /// Suggestion keys the user turned down.
     #[serde(default)]
     pub dismissed: Vec<String>,
+    /// When the user last said the project's long waits still stand: see `ops::stale_waits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_checked: Option<DateTime<Utc>>,
     #[serde(default)]
     pub layout: Vec<Window>,
     #[serde(default)]
@@ -401,6 +404,7 @@ pub fn create(name: &str, dir: Option<PathBuf>) -> Result<Project> {
         wait: None,
         claude_sessions: Vec::new(),
         dismissed: Vec::new(),
+        waits_checked: None,
         layout: Vec::new(),
         items: Vec::new(),
     };
@@ -899,6 +903,7 @@ mod tests {
             wait: None,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
+            waits_checked: None,
             layout: Vec::new(),
             items: Vec::new(),
         };

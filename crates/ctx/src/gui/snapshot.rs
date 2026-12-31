@@ -14,7 +14,7 @@ use ctx_core::inbox;
 use ctx_core::item::{ItemRef, ItemState};
 use ctx_core::live::{self, LiveSession, Status};
 use ctx_core::next::{self, News};
-use ctx_core::ops::{self, Since};
+use ctx_core::ops::{self, Since, StaleWait};
 use ctx_core::order::{self, Section, Standing};
 use ctx_core::plan::Plan;
 use ctx_core::planning;
@@ -30,11 +30,18 @@ pub struct JournalEntry {
 
 #[derive(Default)]
 pub struct Snapshot {
+    /// False until the store has been read once, so the window can tell "not read yet" from
+    /// "no projects".
+    pub loaded: bool,
     pub projects: Vec<Project>,
     pub order: Vec<String>,
     pub cache: Cache,
     /// Your open items that no project holds.
     pub unfiled: Vec<ItemRef>,
+    /// The project each unfiled item most likely belongs to, by item key.
+    pub suggested: HashMap<String, String>,
+    /// Waits that have lasted long enough to check on, each with its project's slug.
+    pub stale: Vec<(String, StaleWait)>,
     pub since: HashMap<String, Since>,
     /// Each project's journal, newest last.
     pub journals: HashMap<String, Vec<JournalEntry>>,
@@ -65,6 +72,9 @@ impl Snapshot {
         let projects = store::list();
         let cache = cache::load();
         let unfiled = inbox::unfiled(&inbox::load(), &projects, &cache.items);
+        let suggested = ops::suggest_projects(&unfiled, &projects, &cache.items);
+        let now = chrono::Utc::now();
+        let mut stale = Vec::new();
         let default_config = cfg.and_then(|c| c.claude.config_path());
         let config_dirs = ops::claude_config_dirs(default_config.clone(), &projects);
         let running = live::sessions(&config_dirs);
@@ -112,16 +122,21 @@ impl Snapshot {
                 .iter()
                 .any(|(s, l)| l.status == Status::Other && next::asks_permission(&events, &s.id));
             let plan = plans.get(&p.slug);
+            let old = ops::stale_waits(p, plan, now);
+            stale.extend(old.into_iter().map(|w| (p.slug.clone(), w)));
             if let Some(found) = next::news(p, plan, &events, asking, seen) {
                 news.insert(p.slug.clone(), found);
             }
             claude.insert(p.slug.clone(), live);
         }
         Snapshot {
+            loaded: true,
             order: order::load(),
             projects,
             cache,
             unfiled,
+            suggested,
+            stale,
             since,
             journals,
             claude,
@@ -307,6 +322,7 @@ mod tests {
             wait,
             claude_sessions: Vec::new(),
             dismissed: Vec::new(),
+            waits_checked: None,
             layout: Vec::new(),
             items: Vec::<Entry>::new(),
         }

@@ -59,6 +59,13 @@ pub enum Condition {
     /// Any one of several conditions, such as activity on any open PR of the project. The list
     /// is fixed when the wait is set.
     Any { of: Vec<Condition> },
+    /// Any activity on any open PR or MR of the project. `of` holds a `Review` for each one ctx
+    /// watches now, with where it stood when ctx began to watch it. ctx adds the PRs and MRs the
+    /// project comes to hold and drops the ones it no longer holds: see `follow`.
+    OpenReviews {
+        #[serde(default)]
+        of: Vec<Condition>,
+    },
 }
 
 impl Condition {
@@ -74,15 +81,92 @@ impl Condition {
             | Condition::Until { .. }
             | Condition::Claude { .. }
             | Condition::Command { .. }
-            | Condition::Any { .. } => None,
+            | Condition::Any { .. }
+            | Condition::OpenReviews { .. } => None,
         }
     }
 
     /// Whether the condition watches the item with `key`, by itself or as one of several.
     pub fn watches(&self, key: &str) -> bool {
         match self {
-            Condition::Any { of } => of.iter().any(|c| c.watches(key)),
+            Condition::Any { of } | Condition::OpenReviews { of } => {
+                of.iter().any(|c| c.watches(key))
+            }
             _ => self.item() == Some(key),
+        }
+    }
+
+    /// Whether the condition names the item with `key`, so the project must keep the item for
+    /// the wait to be met. A wait on any open PR does not: it follows what the project holds.
+    pub fn requires(&self, key: &str) -> bool {
+        match self {
+            Condition::Any { of } => of.iter().any(|c| c.requires(key)),
+            Condition::OpenReviews { .. } => false,
+            _ => self.item() == Some(key),
+        }
+    }
+
+    /// Whether ctx can tell when the condition is met. It cannot for free text.
+    pub fn is_watched(&self) -> bool {
+        self.parts()
+            .iter()
+            .any(|c| !matches!(c, Condition::Manual { .. }))
+    }
+
+    /// Whether the condition holds a date, which ends the wait by itself.
+    pub fn has_date(&self) -> bool {
+        self.parts()
+            .iter()
+            .any(|c| matches!(c, Condition::Until { .. }))
+    }
+
+    /// Whether the condition holds a wait on any open PR or MR, which `follow` keeps current.
+    pub fn follows_reviews(&self) -> bool {
+        match self {
+            Condition::OpenReviews { .. } => true,
+            Condition::Any { of } => of.iter().any(Condition::follows_reviews),
+            _ => false,
+        }
+    }
+
+    /// Makes each wait on any open PR or MR in the condition watch what the project holds now:
+    /// `held` says whether the project still has an item, and `open` lists its open PRs and MRs
+    /// as keys and labels. One that is new starts from where it stands in `items`. Returns
+    /// whether anything changed.
+    pub fn follow(
+        &mut self,
+        held: &dyn Fn(&str) -> bool,
+        open: &[(String, String)],
+        items: &BTreeMap<String, ItemState>,
+    ) -> bool {
+        match self {
+            Condition::Any { of } => {
+                // Every part is followed, so this does not stop at the first that changed.
+                let mut changed = false;
+                for c in of.iter_mut() {
+                    changed |= c.follow(held, open, items);
+                }
+                changed
+            }
+            Condition::OpenReviews { of } => {
+                let before = of.len();
+                of.retain(|c| c.item().is_some_and(held));
+                let mut changed = of.len() != before;
+                for (item, label) in open {
+                    if !of.iter().any(|c| c.item() == Some(item.as_str())) {
+                        let new = Condition::Review {
+                            item: item.clone(),
+                            label: label.clone(),
+                            after: None,
+                            status: None,
+                        };
+                        of.push(new.starting_now(items));
+                        changed = true;
+                    }
+                }
+                changed
+            }
+            _ => false,
         }
     }
 
@@ -104,7 +188,18 @@ impl Condition {
     /// The conditions it takes one of to clear the wait: those it holds, or itself.
     pub fn parts(&self) -> Vec<&Condition> {
         match self {
-            Condition::Any { of } => of.iter().flat_map(Condition::parts).collect(),
+            Condition::Any { of } | Condition::OpenReviews { of } => {
+                of.iter().flat_map(Condition::parts).collect()
+            }
+            one => vec![one],
+        }
+    }
+
+    /// The alternatives the wait was set with, as the wait dialog lists them: those a wait on
+    /// several holds, or the condition itself. A wait on any open PR is one alternative.
+    pub fn alternatives(&self) -> Vec<&Condition> {
+        match self {
+            Condition::Any { of } => of.iter().flat_map(Condition::alternatives).collect(),
             one => vec![one],
         }
     }
@@ -132,7 +227,8 @@ impl Condition {
             (Until { .. }, Until { .. })
             | (Claude { .. }, Claude { .. })
             | (Command { .. }, Command { .. })
-            | (Any { .. }, Any { .. }) => true,
+            | (Any { .. }, Any { .. })
+            | (OpenReviews { .. }, OpenReviews { .. }) => true,
             (Any { of }, one) | (one, Any { of }) => of.iter().any(|c| c.same_kind(one)),
             (Review { .. } | Comment { .. }, Review { .. } | Comment { .. })
             | (Closed { .. }, Closed { .. })
@@ -165,6 +261,15 @@ impl Condition {
             Condition::Claude { .. } => "Claude".into(),
             Condition::Command { label } if label.is_empty() => "command".into(),
             Condition::Command { label } => label.clone(),
+            Condition::OpenReviews { of } => {
+                let merge = |c: &Condition| c.item().is_some_and(|k| k.starts_with("mr-"));
+                let kind = match (of.iter().any(merge), of.iter().all(merge)) {
+                    (true, true) if !of.is_empty() => "MR",
+                    (true, _) => "PR or MR",
+                    _ => "PR",
+                };
+                format!("activity on any open {kind}")
+            }
             Condition::Any { of } => {
                 let reviewed: Vec<&str> = of
                     .iter()
@@ -196,7 +301,7 @@ impl Condition {
 
 /// Free text of a wait without a lead-in such as `waits on`, which every place that shows a wait
 /// already says.
-fn waited_for(text: &str) -> &str {
+pub fn waited_for(text: &str) -> &str {
     let text = text.trim();
     ["waits on ", "waiting on ", "waiting for ", "blocked on "]
         .iter()
@@ -238,19 +343,32 @@ pub fn any_of(conditions: impl IntoIterator<Item = Condition>) -> Option<Conditi
     fn flat(condition: Condition, into: &mut Vec<Condition>) {
         match condition {
             Condition::Any { of } => of.into_iter().for_each(|c| flat(c, into)),
+            Condition::OpenReviews { .. }
+                if into
+                    .iter()
+                    .any(|c| matches!(c, Condition::OpenReviews { .. })) => {}
             one if into.contains(&one) => {}
             one => into.push(one),
         }
     }
     let mut of = Vec::new();
     conditions.into_iter().for_each(|c| flat(c, &mut of));
-    // Any activity on an item includes a comment on it and its close.
+    // Any activity on an item includes a comment on it and its close, and a wait on any open
+    // PR includes the activity on each one it holds.
+    let followed: Vec<String> = of
+        .iter()
+        .filter(|c| matches!(c, Condition::OpenReviews { .. }))
+        .flat_map(|c| c.parts())
+        .filter_map(|c| c.item().map(str::to_string))
+        .collect();
+    of.retain(|c| !matches!(c, Condition::Review { item, .. } if followed.contains(item)));
     let active: Vec<String> = of
         .iter()
         .filter_map(|c| match c {
             Condition::Review { item, .. } => Some(item.clone()),
             _ => None,
         })
+        .chain(followed)
         .collect();
     of.retain(|c| match c {
         Condition::Closed { item, .. } | Condition::Comment { item, .. } => !active.contains(item),
@@ -263,14 +381,20 @@ pub fn any_of(conditions: impl IntoIterator<Item = Condition>) -> Option<Conditi
     }
 }
 
-/// A wait for activity on any of `reviews`, each a key and a label.
-pub fn any_activity(reviews: Vec<(String, String)>) -> Option<Condition> {
-    any_of(reviews.into_iter().map(|(item, label)| Condition::Review {
-        item,
-        label,
-        after: None,
-        status: None,
-    }))
+/// A wait for activity on any open PR or MR of a project, which starts with `reviews`, each a
+/// key and a label, and then follows the project.
+pub fn open_reviews(reviews: Vec<(String, String)>) -> Condition {
+    Condition::OpenReviews {
+        of: reviews
+            .into_iter()
+            .map(|(item, label)| Condition::Review {
+                item,
+                label,
+                after: None,
+                status: None,
+            })
+            .collect(),
+    }
 }
 
 /// Whether the shell form of a wait asks for activity on any open PR or MR of the project:
@@ -302,7 +426,7 @@ impl Condition {
             Condition::Comment { item, after, .. } => {
                 *after = items.get(item.as_str()).map_or(0, |s| s.comments);
             }
-            Condition::Any { of } => {
+            Condition::Any { of } | Condition::OpenReviews { of } => {
                 *of = std::mem::take(of)
                     .into_iter()
                     .map(|c| c.starting_now(items))
@@ -418,7 +542,9 @@ fn met(
     let fresh = |key: &str| items.get(key).filter(|s| s.fetched > set);
     let after = |e: &&Event| e.time >= set;
     match condition {
-        Condition::Any { of } => of.iter().find_map(|c| met(c, set, items, events, now)),
+        Condition::Any { of } | Condition::OpenReviews { of } => {
+            of.iter().find_map(|c| met(c, set, items, events, now))
+        }
         Condition::Manual { .. } => None,
         Condition::Review {
             item,
@@ -509,10 +635,14 @@ pub fn parse_shell(
     resolve: impl Fn(&str) -> Option<(String, String)>,
 ) -> Result<Condition, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let item = |i: usize| -> Result<(String, String), String> {
-        let arg = words.get(i).ok_or("name the item to watch")?;
+    let find = |arg: &str| -> Result<(String, String), String> {
+        if arg.is_empty() {
+            return Err("name the item to watch".into());
+        }
         resolve(arg).ok_or_else(|| format!("no item in the project matches {arg}"))
     };
+    // An item may be written as its label, which can be two words, such as `PR 12`.
+    let item = |i: usize| find(&words.get(i..).unwrap_or_default().join(" "));
     match words.first().map(|w| w.to_lowercase()).as_deref() {
         None => Err("say what to wait on".into()),
         Some("claude") => Ok(Condition::Claude { terminal: None }),
@@ -532,7 +662,7 @@ pub fn parse_shell(
         }
         Some("ci") => item(1).map(|(item, label)| Condition::CiDone { item, label }),
         Some("state") => {
-            let (item, label) = item(1)?;
+            let (item, label) = find(words.get(1).copied().unwrap_or_default())?;
             let state = words[2..].join(" ");
             if state.is_empty() {
                 return Err("name the state to wait for".into());
@@ -1028,7 +1158,9 @@ mod tests {
     fn a_wait_on_several_is_described_by_what_it_holds() {
         let on = |n: usize| {
             let reviews = (1..=n).map(|i| (format!("pr-{i}"), format!("PR {i}")));
-            any_activity(reviews.collect()).unwrap().describe()
+            any_of(reviews.map(|(item, label)| activity(&item, &label)))
+                .unwrap()
+                .describe()
         };
         assert_eq!(on(1), "activity on PR 1");
         assert_eq!(on(2), "activity on PR 1 or PR 2");
@@ -1085,6 +1217,69 @@ mod tests {
             with_claude.is_session(),
             "it belongs to the project, as a wait on Claude does"
         );
+    }
+
+    #[test]
+    fn a_wait_on_any_open_pr_takes_in_new_prs_and_lets_go_of_removed_ones() {
+        let set = Utc::now() - chrono::Duration::hours(1);
+        let reviews = |ids: &[u32]| -> Vec<(String, String)> {
+            ids.iter()
+                .map(|i| (format!("pr-{i}"), format!("PR {i}")))
+                .collect()
+        };
+        let mut items = BTreeMap::new();
+        items.insert("pr-3".to_string(), state(Utc::now()));
+        let mut on = open_reviews(reviews(&[1, 2])).starting_now(&items);
+        assert_eq!(on.describe(), "activity on any open PR");
+        assert!(on.watches("pr-2"), "the panel marks each PR it watches");
+        assert!(!on.requires("pr-2"), "but the project may drop one");
+        assert!(!on.clone().follow(&|_| true, &reviews(&[1, 2]), &items));
+
+        let held = |key: &str| key != "pr-1";
+        assert!(on.follow(&held, &reviews(&[2, 3]), &items));
+        let watched: Vec<&str> = on.parts().iter().filter_map(|c| c.item()).collect();
+        assert_eq!(watched, ["pr-2", "pr-3"]);
+        // PR 3 had two comments when ctx began to watch it, so only a third counts.
+        assert_eq!(check(&wait(on.clone(), set), &items, &[], Utc::now()), None);
+        items.get_mut("pr-3").unwrap().comments = 3;
+        assert_eq!(
+            check(&wait(on.clone(), set), &items, &[], Utc::now()).as_deref(),
+            Some("new comment on PR 3")
+        );
+
+        let saved = toml::to_string(&Wait::new(on.clone())).unwrap();
+        let read: Wait = toml::from_str(&saved).unwrap();
+        assert_eq!(read.condition, on, "{saved}");
+        assert_eq!(
+            open_reviews(vec![("mr-g/p!1".into(), "p!1".into())]).describe(),
+            "activity on any open MR"
+        );
+    }
+
+    #[test]
+    fn a_wait_on_any_open_pr_is_held_once_and_takes_in_activity_on_one_of_them() {
+        let prs = || open_reviews(vec![("pr-1".into(), "PR 1".into())]);
+        let ci = Condition::CiDone {
+            item: "pr-1".into(),
+            label: "PR 1".into(),
+        };
+        let closed = Condition::Closed {
+            item: "pr-1".into(),
+            label: "PR 1".into(),
+        };
+        assert_eq!(
+            any_of([prs(), activity("pr-1", "PR 1"), closed, prs(), ci.clone()]),
+            Some(Condition::Any {
+                of: vec![prs(), ci]
+            })
+        );
+        let any = any_of([prs(), Condition::Claude { terminal: None }]).unwrap();
+        assert_eq!(
+            any.alternatives().len(),
+            2,
+            "the dialog lists it as one choice"
+        );
+        assert!(any.follows_reviews() && any.is_watched() && !any.has_date());
     }
 
     #[test]

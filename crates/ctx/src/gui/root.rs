@@ -53,6 +53,9 @@ const HOME_WIDTH: f32 = 900.0;
 /// The width of a project's name in the home view's rows.
 const HOME_NAME_WIDTH: f32 = 250.0;
 
+/// The most characters of a project's name the button that files an item in it shows.
+const FILE_NAME_CHARS: usize = 26;
+
 /// How long a message stays on screen.
 const TOAST_FOR: Duration = Duration::from_secs(6);
 
@@ -405,7 +408,13 @@ impl Root {
                 self.workspaces.remove(&slug);
                 self.sync(cx);
             }
-            Command::Message(text) => self.toast(text, cx),
+            Command::Message(text) => {
+                // A message shown only in a window nobody looks at would be missed.
+                if !window.is_window_active() {
+                    notify_system(&text);
+                }
+                self.toast(text, cx)
+            }
         }
         cx.notify();
     }
@@ -825,8 +834,9 @@ impl Root {
         self.show_dialog(dialog, window, cx);
     }
 
-    /// Sets the project to wait on what the active tab shows: its Claude session or its PR. A
-    /// shell or note tab has nothing of its own to wait on, so the wait dialog opens instead.
+    /// Adds what the active tab shows, its Claude session or its PR, to what the project waits
+    /// on, so the first of them to be met ends the wait. A shell or note tab has nothing of its
+    /// own to wait on, so the wait dialog opens instead.
     fn wait_on_tab(&mut self, slug: &str, window: &mut Window, cx: &mut Context<Self>) {
         let target = self
             .workspaces
@@ -838,8 +848,14 @@ impl Root {
         };
         let (s, bridge) = (slug.to_string(), self.bridge.clone());
         let task = cx.background_spawn(async move {
-            let step = ops::wait_on(&bridge, &s, Some(target.condition()))?;
-            ops::wait_note(&s, &target.describe(), step.as_ref())
+            let on = target.condition();
+            let (step, all) = ops::wait_also(&bridge, &s, on.clone())?;
+            // Alone, the tab's own words say more than the condition's: which Claude tab.
+            let what = match all == on {
+                true => target.describe(),
+                false => all.describe(),
+            };
+            ops::wait_note(&s, &what, step.as_ref())
         });
         self.finish_wait(task, window, cx);
     }
@@ -1504,6 +1520,10 @@ impl Root {
 
     /// What to do now: one project to take up next, then the rest, each on one line.
     fn home(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> impl IntoElement {
+        // Until the store is read there are no projects to show, which is not "nothing ready".
+        if !self.snapshot.loaded {
+            return div().id("home").flex_1();
+        }
         let ready = self.snapshot.section(Section::Ready);
         let needs_step = self.snapshot.section(Section::NeedsStep);
         let waiting = self.snapshot.section(Section::Waiting);
@@ -1568,6 +1588,9 @@ impl Root {
                 Section::Waiting.label(),
                 rows,
             ));
+        }
+        if !self.snapshot.stale.is_empty() {
+            page = page.child(self.home_stale(now, cx));
         }
         if !frozen.is_empty() {
             page = page.child(self.home_frozen(&frozen, now, cx));
@@ -1908,6 +1931,152 @@ impl Root {
         home_section_list(toggle, rows)
     }
 
+    /// Waits that have lasted long enough that nothing may ever end them, each with a way to
+    /// say it still stands or to clear it.
+    fn home_stale(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
+        let mut rows = Vec::new();
+        for (i, (slug, wait)) in self.snapshot.stale.iter().enumerate() {
+            let Some(p) = self.snapshot.project(slug) else {
+                continue;
+            };
+            let what = match &wait.step {
+                Some(step) => format!("{} · holds up {step}", wait.condition.describe()),
+                None => wait.condition.describe(),
+            };
+            let lasted = wait.since.map(|t| text::lasted(t, now)).unwrap_or_default();
+            let (open, keep, clear) = (slug.clone(), slug.clone(), slug.clone());
+            let plan = self.snapshot.plans.get(slug).map(|plan| plan.slug.clone());
+            let step = wait.step.clone();
+            let links = div()
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .child(
+                    link(
+                        ElementId::NamedInteger("home-stale-keep".into(), i as u64),
+                        "Still waiting",
+                    )
+                    .invisible()
+                    .group_hover("home-row", |s| s.visible())
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Keep the project's waits and ask again in a week")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        cx.stop_propagation();
+                        let slug = keep.clone();
+                        root.run_op("keep the wait", cx, move |_| ops::keep_waiting(&slug));
+                    })),
+                )
+                .child(
+                    link(
+                        ElementId::NamedInteger("home-stale-clear".into(), i as u64),
+                        "Clear",
+                    )
+                    .invisible()
+                    .group_hover("home-row", |s| s.visible())
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        cx.stop_propagation();
+                        match (&plan, &step) {
+                            (Some(plan), Some(step)) => {
+                                root.clear_step_wait(&clear, plan, step, cx)
+                            }
+                            _ => root.clear_wait(&clear, cx),
+                        }
+                    })),
+                )
+                .child(div().child(lasted));
+            rows.push(
+                div()
+                    .id(ElementId::NamedInteger("home-stale".into(), i as u64))
+                    .group("home-row")
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .px(px(16.0))
+                    .py(px(9.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(themed(RAISED)))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.select(Some(open.clone()), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .w(px(HOME_NAME_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(project_dot(p))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(p.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_color(themed(SECONDARY))
+                            .child(icon(icons::wait(&wait.condition), 14.0, WAIT))
+                            .child(div().min_w(px(0.0)).truncate().child(what)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(SIZE_SM))
+                            .text_color(themed(MUTED))
+                            .child(links),
+                    ),
+            );
+        }
+        let heading = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(icon_heading(icons::STALE, WAIT, "Check on these"))
+            .child(count_badge(rows.len()))
+            .child(
+                div()
+                    .text_size(px(SIZE_SM))
+                    .text_color(themed(MUTED))
+                    .child(format!("waiting {} days or more", ops::STALE_AFTER_DAYS)),
+            );
+        home_section_list(heading, rows)
+    }
+
+    /// Adds an unfiled item to the project ctx suggests for it, and stays on the home view.
+    fn file_suggested(&mut self, filed: Vec<(String, ItemRef)>, cx: &mut Context<Self>) {
+        let names: BTreeSet<String> = filed
+            .iter()
+            .filter_map(|(slug, _)| self.snapshot.project(slug).map(|p| p.name.clone()))
+            .collect();
+        let what = match filed.as_slice() {
+            [(_, item)] => item.describe(),
+            many => format!("{} items", many.len()),
+        };
+        let to = match names.len() {
+            1 => names.into_iter().next().unwrap_or_default(),
+            n => format!("{n} projects"),
+        };
+        let task = cx.background_spawn(async move { ops::add_items(filed) });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let note = match task.await {
+                Ok(_) => format!("Added {what} to {to}."),
+                Err(e) => format!("Could not add {what}: {e:#}"),
+            };
+            let _ = this.update(cx, |root, cx| root.toast(note, cx));
+        })
+        .detach();
+    }
+
     /// Your items that no project holds, folded to one line until you open it.
     fn home_unfiled(&self, now: DateTime<Utc>, cx: &mut Context<Self>) -> Div {
         let unfiled = &self.snapshot.unfiled;
@@ -1930,6 +2099,29 @@ impl Root {
         if !open {
             return section;
         }
+        // The items ctx can place, each with the project it points at.
+        let placed: Vec<(String, ItemRef)> = unfiled
+            .iter()
+            .filter_map(|item| {
+                let slug = self.snapshot.suggested.get(&item.key())?;
+                Some((slug.clone(), item.clone()))
+            })
+            .collect();
+        let section = section.when(placed.len() > 1, |s| {
+            let all = placed.clone();
+            s.child(
+                div().flex().child(
+                    button(
+                        "home-file-all",
+                        format!("Add the {} with a suggested project", placed.len()),
+                    )
+                    .text_size(px(SIZE_SM))
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        root.file_suggested(all.clone(), cx);
+                    })),
+                ),
+            )
+        });
         let mut rows = div()
             .flex()
             .flex_col()
@@ -1944,6 +2136,61 @@ impl Root {
             let commented = state.and_then(|s| text::last_comment(s, now));
             let url = state.and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
             let filed = (*item).clone();
+            let suggested = self
+                .snapshot
+                .suggested
+                .get(&item.key())
+                .and_then(|slug| self.snapshot.project(slug))
+                .map(|p| (p.slug.clone(), p.name.clone()));
+            let add = match suggested {
+                Some((slug, name)) => {
+                    let (item, other) = (filed.clone(), filed.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            link(
+                                SharedString::from(format!("home-file-other-{}", item.key())),
+                                "Other…",
+                            )
+                            .text_size(px(SIZE_SM))
+                            .on_click(cx.listener(
+                                move |root, _, window, cx| {
+                                    cx.stop_propagation();
+                                    root.file_item(other.clone(), window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            button(
+                                SharedString::from(format!("home-file-{}", item.key())),
+                                format!("Add to {}", text::shortened(&name, FILE_NAME_CHARS)),
+                            )
+                            .text_size(px(SIZE_SM))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("Add to {name}")).build(window, cx)
+                            })
+                            .on_click(cx.listener(
+                                move |root, _, _, cx| {
+                                    cx.stop_propagation();
+                                    root.file_suggested(vec![(slug.clone(), item.clone())], cx);
+                                },
+                            )),
+                        )
+                }
+                None => div().child(
+                    button(
+                        SharedString::from(format!("home-file-{}", item.key())),
+                        "Add to project…",
+                    )
+                    .text_size(px(SIZE_SM))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        cx.stop_propagation();
+                        root.file_item(filed.clone(), window, cx);
+                    })),
+                ),
+            };
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("home-unfiled-{}", item.key())))
@@ -1976,19 +2223,7 @@ impl Root {
                             })),
                     )
                     .child(pill(status, chip(tone)))
-                    .child(
-                        button(
-                            SharedString::from(format!("home-file-{}", item.key())),
-                            "Add to project…",
-                        )
-                        .text_size(px(SIZE_SM))
-                        .on_click(cx.listener(
-                            move |root, _, window, cx| {
-                                cx.stop_propagation();
-                                root.file_item(filed.clone(), window, cx);
-                            },
-                        )),
-                    ),
+                    .child(add),
             );
         }
         section.child(rows)
@@ -3407,6 +3642,30 @@ fn project_dot(project: &Project) -> Stateful<Div> {
         .justify_center()
         .child(shape)
         .tooltip(move |window, cx| Tooltip::new(text::dot_tip(group)).build(window, cx))
+}
+
+/// Shows `text` as a notification of the system, for a message that arrives while the window
+/// is in the background. Does nothing where ctx has no way to post one.
+fn notify_system(text: &str) {
+    let body = text.strip_prefix("ctx · ").unwrap_or(text);
+    if cfg!(target_os = "macos") {
+        // The text is passed as an argument, so nothing in it is read as script.
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title \"ctx\"",
+                "-e",
+                "end run",
+                "--",
+                body,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 /// What the home view says when no project is ready.

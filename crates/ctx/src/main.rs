@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use ctx_core::store::{Project, Window};
 use ctx_core::terminals::Terminals;
 use ctx_core::{
-    brief, cache, config, inbox, item, ops, refresh, respond, reviews, search, store, wait, watch,
+    brief, cache, config, inbox, item, ops, refresh, respond, reviews, search, store, watch,
 };
 
 use config::Config;
@@ -48,7 +48,7 @@ do the work:
 wait on something:
   ctx wait <condition>    set a wait condition; --clear removes it
         <item> | activity <item> | closed <item> | ci <item> | state <item> <state>
-        prs (activity on any open PR or MR of the project)
+        prs (activity on any open PR or MR of the project, and on those added later)
         until <30m|2h|3d|thu|2026-11-20> | claude | cmd [label] | <free text>
         <condition> or <condition>...   wait on several; the first one met ends the wait
                           --also keeps what the project waits on now and adds to it
@@ -420,15 +420,15 @@ fn cmd_wait(mut args: Vec<String>) -> Result<i32> {
     let condition = ops::parse_wait(&project, &args)
         .map_err(anyhow::Error::msg)?
         .in_terminal(Cli.current_terminal().filter(|_| !any_terminal));
-    let standing = project
-        .wait
-        .as_ref()
-        .filter(|w| also && w.is_waiting())
-        .map(|w| w.condition.clone());
-    let condition =
-        wait::any_of(standing.into_iter().chain([condition])).context("say what to wait on")?;
+    let (step, condition) = match also {
+        true => ops::wait_also(&Cli, &slug, condition)?,
+        false => (
+            ops::wait_on(&Cli, &slug, Some(condition.clone()))?,
+            condition,
+        ),
+    };
     let described = condition.describe();
-    match ops::wait_on(&Cli, &slug, Some(condition))? {
+    match step {
         Some(step) => println!(
             "step {step} of {slug}'s plan waits on {described}; ctx unblocks it when it is met"
         ),
