@@ -110,6 +110,7 @@ pub fn wait(condition: &Condition) -> IconName {
         Condition::Until { .. } => IconName::Calendar,
         Condition::Claude { .. } => IconName::Bot,
         Condition::Command { .. } => IconName::SquareTerminal,
+        Condition::Any { of } => of.first().map_or(IconName::Hourglass, wait),
     }
 }
 

@@ -2180,7 +2180,7 @@ impl Root {
             .wait
             .as_ref()
             .filter(|w| w.is_waiting())
-            .is_some_and(|w| w.condition.item() == Some(item.key().as_str()));
+            .is_some_and(|w| w.condition.watches(&item.key()));
         let wait = watchable.then(|| {
             let (slug, watched) = (p.slug.clone(), item.clone());
             small_button(

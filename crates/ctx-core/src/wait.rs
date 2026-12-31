@@ -56,6 +56,9 @@ pub enum Condition {
         #[serde(default)]
         label: String,
     },
+    /// Any one of several conditions, such as activity on any open PR of the project. The list
+    /// is fixed when the wait is set.
+    Any { of: Vec<Condition> },
 }
 
 impl Condition {
@@ -70,27 +73,67 @@ impl Condition {
             Condition::Manual { .. }
             | Condition::Until { .. }
             | Condition::Claude { .. }
-            | Condition::Command { .. } => None,
+            | Condition::Command { .. }
+            | Condition::Any { .. } => None,
+        }
+    }
+
+    /// Whether the condition watches the item with `key`, by itself or as one of several.
+    pub fn watches(&self, key: &str) -> bool {
+        match self {
+            Condition::Any { of } => of.iter().any(|c| c.watches(key)),
+            _ => self.item() == Some(key),
+        }
+    }
+
+    /// The condition with every wait on Claude in it set to watch `terminal`, or any terminal of
+    /// the project for `None`.
+    pub fn in_terminal(self, terminal: Option<String>) -> Self {
+        match self {
+            Condition::Claude { .. } => Condition::Claude { terminal },
+            Condition::Any { of } => Condition::Any {
+                of: of
+                    .into_iter()
+                    .map(|c| c.in_terminal(terminal.clone()))
+                    .collect(),
+            },
+            other => other,
+        }
+    }
+
+    /// The conditions it takes one of to clear the wait: those it holds, or itself.
+    pub fn parts(&self) -> Vec<&Condition> {
+        match self {
+            Condition::Any { of } => of.iter().flat_map(Condition::parts).collect(),
+            one => vec![one],
         }
     }
 
     /// Whether the condition is about something running in a terminal now, a Claude session or a
     /// command, rather than about the work. It belongs to the project even when a plan is active:
-    /// Claude working on a step does not block the step.
+    /// Claude working on a step does not block the step. A wait on several things is one when
+    /// any of them is.
     pub fn is_session(&self) -> bool {
-        matches!(self, Condition::Claude { .. } | Condition::Command { .. })
+        match self {
+            Condition::Claude { .. } | Condition::Command { .. } => true,
+            Condition::Any { of } => of.iter().any(Condition::is_session),
+            _ => false,
+        }
     }
 
     /// Whether a project waiting on both would wait on the same thing twice: two times, two
-    /// Claude or command waits, the same kind of wait on one item, or the same free text. A new
-    /// wait replaces one of the same kind.
+    /// Claude or command waits, the same kind of wait on one item, or the same free text. A wait
+    /// on any of several things is of the same kind as another such wait and as each of the
+    /// things it holds. A new wait replaces one of the same kind.
     pub fn same_kind(&self, other: &Condition) -> bool {
         use Condition::*;
         match (self, other) {
             (Manual { text: a }, Manual { text: b }) => a.trim().eq_ignore_ascii_case(b.trim()),
             (Until { .. }, Until { .. })
             | (Claude { .. }, Claude { .. })
-            | (Command { .. }, Command { .. }) => true,
+            | (Command { .. }, Command { .. })
+            | (Any { .. }, Any { .. }) => true,
+            (Any { of }, one) | (one, Any { of }) => of.iter().any(|c| c.same_kind(one)),
             (Review { .. } | Comment { .. }, Review { .. } | Comment { .. })
             | (Closed { .. }, Closed { .. })
             | (CiDone { .. }, CiDone { .. })
@@ -122,8 +165,90 @@ impl Condition {
             Condition::Claude { .. } => "Claude".into(),
             Condition::Command { label } if label.is_empty() => "command".into(),
             Condition::Command { label } => label.clone(),
+            Condition::Any { of } => {
+                let reviewed: Vec<&str> = of
+                    .iter()
+                    .filter_map(|c| match c {
+                        Condition::Review { label, .. } => Some(label.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let activity =
+                    (!reviewed.is_empty()).then(|| format!("activity on {}", one_of(&reviewed)));
+                let rest = of
+                    .iter()
+                    .filter(|c| !matches!(c, Condition::Review { .. }))
+                    .map(Condition::describe);
+                activity
+                    .into_iter()
+                    .chain(rest)
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            }
         }
     }
+}
+
+/// The most labels `one_of` names before it counts the rest.
+const NAMED: usize = 3;
+
+/// A list of alternatives in words, such as `PR 1, PR 2 or PR 3`, or `PR 1, PR 2 or 3 others`
+/// when it is long.
+fn one_of(labels: &[&str]) -> String {
+    match labels {
+        [] => String::new(),
+        [only] => only.to_string(),
+        _ if labels.len() > NAMED => {
+            let named = NAMED - 1;
+            format!(
+                "{} or {} others",
+                labels[..named].join(", "),
+                labels.len() - named
+            )
+        }
+        [first @ .., last] => format!("{} or {last}", first.join(", ")),
+    }
+}
+
+/// A wait that the first of `conditions` to be met clears: the only one when there is one, and
+/// `None` when there are none. Waits on any of several things are taken apart, so the result
+/// holds each condition once and none inside another.
+pub fn any_of(conditions: impl IntoIterator<Item = Condition>) -> Option<Condition> {
+    fn flat(condition: Condition, into: &mut Vec<Condition>) {
+        match condition {
+            Condition::Any { of } => of.into_iter().for_each(|c| flat(c, into)),
+            one if into.contains(&one) => {}
+            one => into.push(one),
+        }
+    }
+    let mut of = Vec::new();
+    conditions.into_iter().for_each(|c| flat(c, &mut of));
+    match of.len() {
+        0 => None,
+        1 => of.pop(),
+        _ => Some(Condition::Any { of }),
+    }
+}
+
+/// A wait for activity on any of `reviews`, each a key and a label.
+pub fn any_activity(reviews: Vec<(String, String)>) -> Option<Condition> {
+    any_of(reviews.into_iter().map(|(item, label)| Condition::Review {
+        item,
+        label,
+        after: None,
+        status: None,
+    }))
+}
+
+/// Whether the shell form of a wait asks for activity on any open PR or MR of the project:
+/// `prs`, `mrs` or `reviews`, alone or after `activity` or `any`.
+pub fn asks_any_review(args: &[String]) -> bool {
+    let words: Vec<String> = args.iter().map(|w| w.to_lowercase()).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    matches!(
+        words.as_slice(),
+        ["prs" | "mrs" | "reviews"] | ["activity" | "any", "prs" | "mrs" | "reviews"]
+    )
 }
 
 impl Condition {
@@ -143,6 +268,12 @@ impl Condition {
             }
             Condition::Comment { item, after, .. } => {
                 *after = items.get(item.as_str()).map_or(0, |s| s.comments);
+            }
+            Condition::Any { of } => {
+                *of = std::mem::take(of)
+                    .into_iter()
+                    .map(|c| c.starting_now(items))
+                    .collect();
             }
             _ => {}
         }
@@ -240,9 +371,21 @@ pub fn check(
     events: &[Event],
     now: DateTime<Utc>,
 ) -> Option<String> {
-    let fresh = |key: &str| items.get(key).filter(|s| s.fetched > wait.set);
-    let after = |e: &&Event| e.time >= wait.set;
-    match &wait.condition {
+    met(&wait.condition, wait.set, items, events, now)
+}
+
+/// The reason `condition`, waited on since `set`, is met.
+fn met(
+    condition: &Condition,
+    set: DateTime<Utc>,
+    items: &BTreeMap<String, ItemState>,
+    events: &[Event],
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let fresh = |key: &str| items.get(key).filter(|s| s.fetched > set);
+    let after = |e: &&Event| e.time >= set;
+    match condition {
+        Condition::Any { of } => of.iter().find_map(|c| met(c, set, items, events, now)),
         Condition::Manual { .. } => None,
         Condition::Review {
             item,
@@ -253,7 +396,7 @@ pub fn check(
             let voted = status.as_ref() != Some(&s.status);
             let commented = match count {
                 Some(count) => s.comments > *count,
-                None => s.last_comment.as_ref().is_some_and(|c| c.date > wait.set),
+                None => s.last_comment.as_ref().is_some_and(|c| c.date > set),
             };
             if !s.open {
                 Some(format!("{label} {}", s.status.to_lowercase()))
@@ -742,6 +885,166 @@ mod tests {
         s.status = "CI failing".into();
         let items = BTreeMap::from([("pr-1".to_string(), s)]);
         assert_eq!(check(&review(2, "Active", set), &items, &[], later), None);
+    }
+
+    fn activity(item: &str, label: &str) -> Condition {
+        Condition::Review {
+            item: item.into(),
+            label: label.into(),
+            after: Some(2),
+            status: Some("Active".into()),
+        }
+    }
+
+    #[test]
+    fn a_wait_on_any_of_several_clears_on_the_first_that_is_met_and_names_it() {
+        let set = Utc::now();
+        let later = set + Duration::minutes(1);
+        let any = wait(
+            Condition::Any {
+                of: vec![
+                    activity("pr-1", "PR 1"),
+                    Condition::CiDone {
+                        item: "pr-2".into(),
+                        label: "PR 2".into(),
+                    },
+                    Condition::Until {
+                        at: set + Duration::hours(1),
+                    },
+                ],
+            },
+            set,
+        );
+        let mut items = BTreeMap::from([
+            ("pr-1".to_string(), state(later)),
+            ("pr-2".to_string(), state(later)),
+        ]);
+        assert_eq!(check(&any, &items, &[], later), None, "nothing happened");
+
+        let mut green = state(later);
+        green.ci = Some(Ci::Passed);
+        items.insert("pr-2".into(), green);
+        assert_eq!(
+            check(&any, &items, &[], later).as_deref(),
+            Some("CI green on PR 2")
+        );
+
+        items.insert("pr-2".into(), state(later));
+        assert_eq!(
+            check(&any, &items, &[], set + Duration::hours(2)).as_deref(),
+            Some("date reached")
+        );
+    }
+
+    #[test]
+    fn any_of_holds_each_condition_once_and_is_the_condition_itself_for_one() {
+        let (one, two) = (activity("pr-1", "PR 1"), activity("pr-2", "PR 2"));
+        assert_eq!(any_of([]), None);
+        assert_eq!(any_of([one.clone(), one.clone()]), Some(one.clone()));
+        let both = Condition::Any {
+            of: vec![one.clone(), two.clone()],
+        };
+        assert_eq!(any_of([one.clone(), two.clone()]), Some(both.clone()));
+        let claude = Condition::Claude { terminal: None };
+        assert_eq!(
+            any_of([both, two.clone(), claude.clone()]),
+            Some(Condition::Any {
+                of: vec![one, two, claude]
+            }),
+            "a wait on several is taken apart"
+        );
+    }
+
+    #[test]
+    fn a_wait_on_several_is_described_by_what_it_holds() {
+        let on = |n: usize| {
+            let reviews = (1..=n).map(|i| (format!("pr-{i}"), format!("PR {i}")));
+            any_activity(reviews.collect()).unwrap().describe()
+        };
+        assert_eq!(on(1), "activity on PR 1");
+        assert_eq!(on(2), "activity on PR 1 or PR 2");
+        assert_eq!(on(3), "activity on PR 1, PR 2 or PR 3");
+        assert_eq!(on(5), "activity on PR 1, PR 2 or 3 others");
+        let mixed = any_of([
+            activity("pr-1", "PR 1"),
+            Condition::CiDone {
+                item: "pr-2".into(),
+                label: "PR 2".into(),
+            },
+        ]);
+        assert_eq!(mixed.unwrap().describe(), "activity on PR 1 or CI on PR 2");
+    }
+
+    #[test]
+    fn a_wait_on_several_starts_each_now_and_watches_each_item() {
+        let mut s = state(Utc::now());
+        s.comments = 4;
+        let items = BTreeMap::from([("pr-2".to_string(), s)]);
+        let fresh = |item: &str| Condition::Review {
+            item: item.into(),
+            label: item.into(),
+            after: None,
+            status: None,
+        };
+        let any = any_of([fresh("pr-1"), fresh("pr-2")]).unwrap();
+        assert!(any.watches("pr-2") && !any.watches("pr-3"));
+        assert_eq!(any.item(), None);
+        let Condition::Any { of } = any.starting_now(&items) else {
+            panic!("still a wait on several");
+        };
+        assert!(
+            matches!(&of[1], Condition::Review { after: Some(4), status: Some(s), .. } if s == "Active"),
+            "{of:?}"
+        );
+        assert!(matches!(&of[0], Condition::Review { after: Some(0), .. }));
+    }
+
+    #[test]
+    fn a_wait_on_several_is_of_the_kind_of_each_thing_it_holds() {
+        let any = any_of([
+            activity("pr-1", "PR 1"),
+            Condition::Until { at: Utc::now() },
+        ])
+        .unwrap();
+        assert!(any.same_kind(&activity("pr-1", "PR 1")));
+        assert!(Condition::Until { at: Utc::now() }.same_kind(&any));
+        assert!(any.same_kind(&any_of([activity("pr-8", ""), activity("pr-9", "")]).unwrap()));
+        assert!(!any.same_kind(&activity("pr-2", "PR 2")));
+        assert!(!any.is_session());
+        let with_claude = any_of([any, Condition::Claude { terminal: None }]).unwrap();
+        assert!(
+            with_claude.is_session(),
+            "it belongs to the project, as a wait on Claude does"
+        );
+    }
+
+    #[test]
+    fn a_wait_on_several_round_trips_through_toml_and_claude_takes_the_terminal() {
+        let any = any_of([
+            activity("pr-1", "PR 1"),
+            Condition::Claude { terminal: None },
+        ])
+        .unwrap()
+        .in_terminal(Some("t1".into()));
+        assert_eq!(
+            any.parts()[1],
+            &Condition::Claude {
+                terminal: Some("t1".into())
+            }
+        );
+        let saved = toml::to_string(&Wait::new(any.clone())).unwrap();
+        let read: Wait = toml::from_str(&saved).unwrap();
+        assert_eq!(read.condition, any, "{saved}");
+    }
+
+    #[test]
+    fn prs_alone_or_after_activity_asks_for_any_open_review() {
+        let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        for form in ["prs", "PRs", "mrs", "activity prs", "any pr", "any mrs"] {
+            assert_eq!(asks_any_review(&words(form)), form != "any pr", "{form}");
+        }
+        assert!(!asks_any_review(&words("prs from jdoe")));
+        assert!(!asks_any_review(&words("closed prs")));
     }
 
     #[test]

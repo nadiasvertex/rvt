@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use ctx_core::plan::{self, Plan, PlanStatus, Position, markdown, storage};
 use ctx_core::planning::{self, Detail};
 use ctx_core::terminals::Terminals;
-use ctx_core::{ops, store, wait};
+use ctx_core::{ops, store};
 
 use super::{Cli, flag_project, take_flag, take_value};
 
@@ -140,11 +140,9 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             let Some(step) = (!args.is_empty()).then(|| args.remove(0)) else {
                 bail!("usage: ctx plan block <step> <condition>, as ctx wait takes it");
             };
-            let mut condition = wait::parse_shell(&args, |arg| ops::find_item(&project, arg))
-                .map_err(anyhow::Error::msg)?;
-            if let wait::Condition::Claude { terminal } = &mut condition {
-                *terminal = Cli.current_terminal();
-            }
+            let condition = ops::parse_wait(&project, &args)
+                .map_err(anyhow::Error::msg)?
+                .in_terminal(Cli.current_terminal());
             let (plan, id, waits) =
                 ops::block_step(&Cli, &slug, &target()?, &step, condition, &stamp)?;
             report(&plan, &id, "blocked");

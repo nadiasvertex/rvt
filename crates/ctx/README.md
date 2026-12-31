@@ -139,9 +139,12 @@ sentence of the next step you wrote. It reads Now while a step is in progress.
 Notes from last time, under it, unfolds to what you or Claude wrote when you last left the
 project. Edit the handoff in the palette changes it without freezing the project.
 
-The wait dialog lists what ctx can watch: any activity, CI or a merge on each open PR or MR, any
-activity on or the end of each open work item, a Claude session stopping, and a few times. The
-last row takes any text in the form `ctx wait` takes. When ctx cannot check what you typed, the
+The wait dialog lists what ctx can watch: any activity on any open PR or MR when the project has
+several, any activity, CI or a merge on each open PR or MR, any activity on or the end of each
+open work item, a Claude session stopping, and a few times. Pick one or more: with several, the
+first to happen ends the wait, and the project shows what happened. What the project waits on now
+is already picked, so you add to a wait by picking more. The last row takes any text in the form
+`ctx wait` takes. When ctx cannot check what you typed, the
 dialog warns that no alarm will be set, and you remove the wait yourself. Setting a wait returns to the home view, where the
 project now shows under Waiting (Frozen, for a frozen project), and a note names what it waits on.
 
@@ -270,6 +273,12 @@ the exception: it makes the project wait and leaves the plan alone. It can be:
 - a work item reaching a state
 - a date passing
 - free text that ctx shows but cannot check
+- any activity on any open PR or MR of the project (`ctx wait prs`). ctx watches the PRs and MRs
+  that are open when you set the wait; set it again after you add one
+- several of these at once, with `or` between them, such as
+  `ctx wait ci pr:4711 or closed wi:99 or until 2d`. The first one met ends the wait, and the
+  project moves to Ready with what happened. `ctx wait --also <condition>` keeps what the project
+  waits on now and adds to it
 
 `ctx wait claude` in a terminal of the ctx app waits on the Claude session in that terminal, and
 `--any` waits on any Claude session in the project.

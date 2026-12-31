@@ -48,7 +48,10 @@ do the work:
 wait on something:
   ctx wait <condition>    set a wait condition; --clear removes it
         <item> | activity <item> | closed <item> | ci <item> | state <item> <state>
+        prs (activity on any open PR or MR of the project)
         until <30m|2h|3d|thu|2026-11-20> | claude | cmd [label] | <free text>
+        <condition> or <condition>...   wait on several; the first one met ends the wait
+                          --also keeps what the project waits on now and adds to it
   ctx run -- <command>    run a command and wait on it [--no-wait]
 
 find your place:
@@ -407,18 +410,23 @@ fn cmd_wait(mut args: Vec<String>) -> Result<i32> {
         }
         return Ok(0);
     }
+    let also = take_flag(&mut args, "--also");
+    let any_terminal = take_flag(&mut args, "--any");
     // A mistyped option would otherwise become a free-text wait.
     if let Some(option) = args.first().filter(|a| a.starts_with('-')) {
         bail!("unknown option {option}; ctx --help lists the wait conditions");
     }
     let project = store::load(&slug)?;
-    let mut condition = wait::parse_shell(&args, |arg| ops::find_item(&project, arg))
-        .map_err(anyhow::Error::msg)?;
-    if let wait::Condition::Claude { terminal } = &mut condition {
-        *terminal = Cli
-            .current_terminal()
-            .filter(|_| !take_flag(&mut args, "--any"));
-    }
+    let condition = ops::parse_wait(&project, &args)
+        .map_err(anyhow::Error::msg)?
+        .in_terminal(Cli.current_terminal().filter(|_| !any_terminal));
+    let standing = project
+        .wait
+        .as_ref()
+        .filter(|w| also && w.is_waiting())
+        .map(|w| w.condition.clone());
+    let condition =
+        wait::any_of(standing.into_iter().chain([condition])).context("say what to wait on")?;
     let described = condition.describe();
     match ops::wait_on(&Cli, &slug, Some(condition))? {
         Some(step) => println!(

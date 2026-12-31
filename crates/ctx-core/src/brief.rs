@@ -391,7 +391,7 @@ pub fn draft_handoff(cfg: &Config, slug: &str, stage: &dyn Fn(Stage)) -> Result<
         "The user is setting this project aside and needs a handoff for when they come back. \
          Using only the facts below: {what} If the project is clearly waiting on something, \
          suggest a wait condition in one of these forms, using an item label from the list: \
-         `activity <item>` (any comment, vote or change of state), `closed <item>`, `ci <item>`, `state <item> <state>`, `until <30m, 2h, \
+         `activity <item>` (any comment, vote or change of state), `closed <item>`, `ci <item>`, `state <item> <state>`, `prs` (activity on any open PR or MR), `until <30m, 2h, \
          3d, a weekday or YYYY-MM-DD>`, or a short free-text description. Otherwise leave wait \
          empty. Do not invent details.\n\n{}\nRecent journal:\n{}\n{}",
         context(&project, None),
@@ -433,7 +433,7 @@ fn checked_wait(project: &Project, text: &str) -> Option<String> {
         return None;
     }
     let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
-    crate::wait::parse_shell(&words, |arg| ops::find_item(project, arg))
+    ops::parse_wait(project, &words)
         .ok()
         .map(|_| text.to_string())
 }

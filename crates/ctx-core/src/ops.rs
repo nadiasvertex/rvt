@@ -766,7 +766,7 @@ pub fn remove_item(slug: &str, key: &str) -> Result<ItemRef> {
     let Some(item) = project.refs().find(|r| r.key() == key).cloned() else {
         bail!("{slug} does not hold {key}");
     };
-    let on_item = |c: &Condition| c.item() == Some(key);
+    let on_item = |c: &Condition| c.watches(key);
     if let Some(plan) = crate::planning::active(slug)
         && let Some((step, _, _)) = plan.blocked().find(|(_, on, _)| on_item(on))
     {
@@ -1108,6 +1108,51 @@ pub fn suggestions(
     found
 }
 
+/// The project's open PRs and MRs, each as its key and label. One that ctx has not fetched yet
+/// counts as open.
+pub fn open_reviews(
+    project: &Project,
+    items: &std::collections::BTreeMap<String, crate::item::ItemState>,
+) -> Vec<(String, String)> {
+    project
+        .refs()
+        .filter(|r| r.is_review() && items.get(&r.key()).is_none_or(|s| s.open))
+        .map(|r| (r.key(), r.label()))
+        .collect()
+}
+
+/// Reads the shell form of a wait for `project`: one or more conditions with `or` between them,
+/// the first of which to be met clears the wait. Each is what `wait::parse_shell` takes, with
+/// items named as `find_item` takes them, or `prs` for activity on any open PR or MR of the
+/// project. Free text keeps its `or`.
+pub fn parse_wait(project: &Project, args: &[String]) -> Result<Condition, String> {
+    let alternatives: Vec<&[String]> = args.split(|word| word.eq_ignore_ascii_case("or")).collect();
+    if alternatives.len() < 2 || alternatives.iter().any(|words| words.is_empty()) {
+        return parse_one_wait(project, args);
+    }
+    let conditions = alternatives
+        .into_iter()
+        .map(|words| parse_one_wait(project, words))
+        .collect::<Result<Vec<_>, _>>()?;
+    if conditions
+        .iter()
+        .all(|c| matches!(c, Condition::Manual { .. }))
+    {
+        return Ok(Condition::Manual {
+            text: args.join(" "),
+        });
+    }
+    wait::any_of(conditions).ok_or_else(|| "say what to wait on".to_string())
+}
+
+fn parse_one_wait(project: &Project, args: &[String]) -> Result<Condition, String> {
+    if wait::asks_any_review(args) {
+        return wait::any_activity(open_reviews(project, &cache::load().items))
+            .ok_or_else(|| format!("{} has no open PR or MR to watch", project.name));
+    }
+    wait::parse_shell(args, |arg| find_item(project, arg))
+}
+
 /// Finds a project item by any form `ctx link` takes without a repository, such as `pr:123` or
 /// its URL, or by its label, key, or the number in it, and returns its key and
 /// label.
@@ -1428,6 +1473,22 @@ mod tests {
         set_wait(&terminals, "work", Some(claude)).unwrap();
         crate::planning::create("work", plan_of_two(), &user()).unwrap();
         assert_eq!(step_status("work", 0), StepStatus::Todo);
+    }
+
+    #[test]
+    fn a_wait_on_several_with_claude_among_them_leaves_the_plan_alone() {
+        let _home = TempHome::new("ops-wait-several-session");
+        let terminals = Quiet::default();
+        store::create("Work", None).unwrap();
+        crate::planning::create("work", plan_of_two(), &user()).unwrap();
+        let several = wait::any_of([claude_stops(), manual("jdoe")]).unwrap();
+        assert_eq!(wait_on(&terminals, "work", Some(several)).unwrap(), None);
+        assert_eq!(step_status("work", 0), StepStatus::Todo);
+        assert!(store::load("work").unwrap().waiting());
+
+        let without = wait::any_of([manual("kim"), manual("jdoe")]).unwrap();
+        let blocked = wait_on(&terminals, "work", Some(without)).unwrap();
+        assert_eq!(blocked.map(|s| s.to_string()).as_deref(), Some("s1"));
     }
 
     #[test]
@@ -2003,6 +2064,57 @@ mod tests {
         let refused = remove_item(&slug, "pr-12").unwrap_err().to_string();
         assert!(refused.contains("unblock the step first"), "{refused}");
         assert!(store::load(&slug).unwrap().has(&pr(12)));
+    }
+
+    #[test]
+    fn a_typed_wait_takes_several_conditions_and_every_open_pr() {
+        let _home = TempHome::new("parse-wait-several");
+        let slug = store::create("Tables", None).unwrap().slug;
+        for id in [12, 13, 14] {
+            add_item(&slug, pr(id)).unwrap();
+        }
+        let merged: crate::item::ItemState = serde_json::from_value(serde_json::json!({
+            "title": "t", "status": "Completed", "open": false, "fetched": "2026-12-01T00:00:00Z",
+        }))
+        .unwrap();
+        cache::merge(vec![("pr-14".into(), Ok(merged))]).unwrap();
+        let project = store::load(&slug).unwrap();
+        let parse = |text: &str| {
+            let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+            parse_wait(&project, &words).map(|c| c.describe())
+        };
+        assert_eq!(
+            parse("prs").as_deref(),
+            Ok("activity on PR 12 or PR 13"),
+            "the merged PR is left out"
+        );
+        assert_eq!(
+            parse("ci 12 or closed 13 or answer from jdoe").as_deref(),
+            Ok("CI on PR 12 or PR 13 to close or answer from jdoe")
+        );
+        assert_eq!(
+            parse("prs or ci 12").as_deref(),
+            Ok("activity on PR 12 or PR 13 or CI on PR 12")
+        );
+        assert_eq!(
+            parse_wait(&project, &["jdoe".into(), "or".into(), "bob".into()]),
+            Ok(manual("jdoe or bob")),
+            "free text keeps its or"
+        );
+        assert!(parse("ci 12 or closed 99").is_err());
+
+        let any = parse_wait(&project, &["prs".to_string()]).unwrap();
+        store::update(&slug, |p| p.wait = Some(Wait::new(any))).unwrap();
+        let refused = remove_item(&slug, "pr-13").unwrap_err().to_string();
+        assert!(refused.contains("remove the wait first"), "{refused}");
+    }
+
+    #[test]
+    fn a_project_without_an_open_pr_cannot_wait_on_its_prs() {
+        let _home = TempHome::new("parse-wait-no-prs");
+        let project = store::create("Tables", None).unwrap();
+        let refused = parse_wait(&project, &["prs".to_string()]).unwrap_err();
+        assert!(refused.contains("no open PR or MR"), "{refused}");
     }
 
     #[test]

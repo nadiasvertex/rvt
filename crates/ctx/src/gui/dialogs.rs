@@ -2,7 +2,7 @@
 //! editing its handoff and picking from a list.
 //! Each runs its ctx operation on a background thread and closes when it succeeds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +47,7 @@ pub fn parse_wait(project: &Project, text: &str) -> Result<Option<Condition>, St
     if words.is_empty() {
         return Ok(None);
     }
-    wait::parse_shell(&words, |arg| ops::find_item(project, arg)).map(Some)
+    ops::parse_wait(project, &words).map(Some)
 }
 
 /// Runs a ctx operation on a background thread.
@@ -344,6 +344,7 @@ pub fn choice_title(condition: &Condition) -> String {
         }
         Condition::Claude { .. } => "Claude to stop or ask for input".into(),
         Condition::Command { .. } => "A command started with ctx run to finish".into(),
+        Condition::Any { .. } => format!("Any {}", condition.describe()),
     }
 }
 
@@ -355,6 +356,15 @@ pub fn wait_choices(
     now: DateTime<Utc>,
 ) -> Vec<Choice> {
     let mut choices = Vec::new();
+    // Offered only with several to watch: with one, its own activity choice says the same.
+    if let Some(condition @ Condition::Any { .. }) =
+        wait::any_activity(ops::open_reviews(project, items))
+    {
+        choices.push(Choice {
+            condition,
+            detail: "Whichever open PR or MR moves first.".into(),
+        });
+    }
     for item in project.refs() {
         let state = items.get(&item.key());
         if state.is_some_and(|s| !s.open) {
@@ -439,8 +449,29 @@ fn mark(on: bool) -> Div {
         })
 }
 
-/// A row of a list to pick from: a round mark, the title, and a second line.
+/// The square mark of a choice in a list that takes several, filled when picked.
+fn check_mark(on: bool) -> Div {
+    div()
+        .size(px(12.0))
+        .flex_none()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(themed(if on { ACCENT } else { MUTED }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(on, |d| {
+            d.child(div().size(px(6.0)).rounded(px(1.0)).bg(themed(ACCENT)))
+        })
+}
+
+/// A row of a list to pick one from: a round mark, the title, and a second line.
 fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<Div> {
+    marked_row(id, mark(on), on, title, detail)
+}
+
+/// A row of a list to pick from: its mark, the title, and a second line.
+fn marked_row(id: ElementId, mark: Div, on: bool, title: String, detail: &str) -> Stateful<Div> {
     div()
         .id(id)
         .px(px(10.0))
@@ -451,7 +482,7 @@ fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<
         .cursor_pointer()
         .when(on, |d| d.bg(themed(SELECTED)))
         .when(!on, |d| d.hover(|s| s.bg(themed(RAISED))))
-        .child(mark(on).mt(px(3.0)))
+        .child(mark.mt(px(3.0)))
         .child(
             div()
                 .flex()
@@ -470,21 +501,36 @@ fn choice_row(id: ElementId, on: bool, title: String, detail: &str) -> Stateful<
         )
 }
 
-/// What the wait dialog has selected.
-#[derive(Clone, Copy, PartialEq)]
-enum Picked {
-    Nothing,
-    Choice(usize),
-    Typed,
+/// Which of `choices` the project waits on now. What it waits on that the list lacks is added
+/// to the list, so saving the dialog keeps it unless the user takes it out.
+fn standing_choices(choices: &mut Vec<Choice>, standing: Option<&Condition>) -> BTreeSet<usize> {
+    let parts = standing.map(Condition::parts).unwrap_or_default();
+    parts
+        .into_iter()
+        .map(|part| {
+            let said = part.describe();
+            let listed = choices.iter().position(|c| c.condition.describe() == said);
+            listed.unwrap_or_else(|| {
+                choices.push(Choice {
+                    condition: part.clone(),
+                    detail: String::new(),
+                });
+                choices.len() - 1
+            })
+        })
+        .collect()
 }
 
-/// Sets or removes the project's wait condition, picked from a list or typed.
+/// Sets or removes the project's wait, picked from a list or typed. With several picked, the
+/// first to be met ends the wait.
 pub struct WaitDialog {
     project: Project,
     title: String,
     bridge: Bridge,
     choices: Vec<Choice>,
-    picked: Picked,
+    picked: BTreeSet<usize>,
+    /// Whether what the user typed counts as picked too.
+    typed: bool,
     input: Entity<InputState>,
     error: Option<String>,
     busy: bool,
@@ -497,39 +543,32 @@ impl WaitDialog {
     pub fn new(
         project: Project,
         title: String,
-        choices: Vec<Choice>,
+        mut choices: Vec<Choice>,
         bridge: Bridge,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Something else, such as an answer from jdoe or until thu")
+            InputState::new(window, cx).placeholder("Something else, such as ci 4711 or until thu")
         });
-        let events = cx.subscribe_in(&input, window, |d, _, event, _, cx| match event {
+        let events = cx.subscribe_in(&input, window, |d, input, event, _, cx| match event {
             InputEvent::Change => {
-                d.picked = Picked::Typed;
+                d.typed = !input.read(cx).value().trim().is_empty();
                 d.error = None;
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => d.save(cx),
             _ => {}
         });
-        // Start on the current wait when the list offers it.
-        let current = project
-            .wait
-            .as_ref()
-            .filter(|w| w.is_waiting())
-            .map(|w| w.condition.describe());
-        let picked = current
-            .and_then(|c| choices.iter().position(|ch| ch.condition.describe() == c))
-            .map_or(Picked::Nothing, Picked::Choice);
+        let standing = project.wait.as_ref().filter(|w| w.is_waiting());
+        let picked = standing_choices(&mut choices, standing.map(|w| &w.condition));
         WaitDialog {
             project,
             title,
             bridge,
             choices,
             picked,
+            typed: false,
             input,
             error: None,
             busy: false,
@@ -539,15 +578,15 @@ impl WaitDialog {
 
     /// The condition the dialog would save, or why it cannot.
     fn condition(&self, cx: &App) -> Result<Condition, String> {
-        match self.picked {
-            Picked::Nothing => Err("Pick what the project waits on.".into()),
-            Picked::Choice(i) => Ok(self.choices[i].condition.clone()),
-            Picked::Typed => match parse_wait(&self.project, &self.input.read(cx).value()) {
-                Ok(Some(condition)) => Ok(condition),
-                Ok(None) => Err("Type what the project waits on.".into()),
-                Err(e) => Err(e),
-            },
-        }
+        let picked = self
+            .picked
+            .iter()
+            .map(|&i| self.choices[i].condition.clone());
+        let typed = match self.typed {
+            true => parse_wait(&self.project, &self.input.read(cx).value())?,
+            false => None,
+        };
+        wait::any_of(picked.chain(typed)).ok_or_else(|| "Pick what the project waits on.".into())
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -601,23 +640,26 @@ impl Render for WaitDialog {
             .flex_col()
             .gap(px(2.0));
         for (i, choice) in self.choices.iter().enumerate() {
-            let on = self.picked == Picked::Choice(i);
+            let on = self.picked.contains(&i);
             list = list.child(
-                choice_row(
+                marked_row(
                     ElementId::NamedInteger("wait-choice".into(), i as u64),
+                    check_mark(on),
                     on,
                     choice_title(&choice.condition),
                     &choice.detail,
                 )
                 .on_click(cx.listener(move |d, _, _, cx| {
-                    d.picked = Picked::Choice(i);
+                    if !d.picked.remove(&i) {
+                        d.picked.insert(i);
+                    }
                     d.error = None;
                     cx.notify();
                 })),
             );
         }
         // Something else: the mark sits beside the input, and typing picks it.
-        let typed = self.picked == Picked::Typed;
+        let typed = self.typed;
         let typed_row = div()
             .id("wait-typed")
             .px(px(10.0))
@@ -628,12 +670,11 @@ impl Render for WaitDialog {
             .gap(px(10.0))
             .when(typed, |d| d.bg(themed(SELECTED)))
             .on_click(cx.listener(|d, _, window, cx| {
-                d.picked = Picked::Typed;
                 d.error = None;
                 d.input.update(cx, |i, cx| i.focus(window, cx));
                 cx.notify();
             }))
-            .child(mark(typed))
+            .child(check_mark(typed))
             .child(div().flex_1().child(Input::new(&self.input)));
         // What a typed wait comes to, so the user knows whether ctx can check it.
         let typed_note = typed
@@ -655,6 +696,9 @@ impl Render for WaitDialog {
                     .filter(|w| w.is_waiting())
                     .map(|w| label(&format!("Now waiting on {}.", w.condition.describe()))),
             )
+            .child(label(
+                "Pick one or more. The first to happen ends the wait.",
+            ))
             .child(list)
             .child(typed_row)
             .children(typed_note.flatten().map(|n| n.pl(px(32.0))))
@@ -1909,7 +1953,9 @@ pub fn load(slug: &str) -> Result<Project> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{choice_title, item_wait_choices, parse_wait, wait_choices};
+    use super::{
+        Choice, choice_title, item_wait_choices, parse_wait, standing_choices, wait_choices,
+    };
     use ctx_core::item::ItemRef;
     use ctx_core::item::ItemState;
     use ctx_core::store::{Entry, Project, State};
@@ -2024,5 +2070,42 @@ mod tests {
             titles(ItemRef::WorkItem { id: 99 }),
             ["Any activity on #99", "#99 to be done or closed"]
         );
+    }
+    #[test]
+    fn the_wait_list_starts_with_any_open_pr_and_marks_what_the_project_waits_on() {
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "name": "p", "state": "live", "created": "2026-12-01T00:00:00Z", "session": "p",
+            "items": [
+                {"added": "2026-12-01T00:00:00Z", "item": ItemRef::AdoPr { id: 1 }},
+                {"added": "2026-12-01T00:00:00Z", "item": ItemRef::AdoPr { id: 2 }},
+            ],
+        }))
+        .unwrap();
+        let mut choices = wait_choices(&project, &BTreeMap::new(), chrono::Utc::now());
+        assert_eq!(
+            choice_title(&choices[0].condition),
+            "Any activity on PR 1 or PR 2"
+        );
+        assert_eq!(choice_title(&choices[1].condition), "Any activity on PR 1");
+
+        let title = |c: &Choice| choice_title(&c.condition);
+        let ci = choices
+            .iter()
+            .position(|c| title(c) == "CI to finish on PR 2");
+        let listed = choices.len();
+        let standing = ctx_core::wait::any_of([
+            choices[ci.unwrap()].condition.clone(),
+            Condition::Manual {
+                text: "answer from jdoe".into(),
+            },
+        ]);
+        let picked = standing_choices(&mut choices, standing.as_ref());
+        assert_eq!(
+            picked.into_iter().collect::<Vec<_>>(),
+            [ci.unwrap(), listed],
+            "what the list lacks is added to it"
+        );
+        assert_eq!(title(&choices[listed]), "answer from jdoe");
+        assert!(standing_choices(&mut choices, None).is_empty());
     }
 }

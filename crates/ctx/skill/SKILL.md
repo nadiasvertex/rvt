@@ -226,7 +226,14 @@ Run these when the user asks for them or the task calls for them:
 - `ctx wait <condition>` sets what the project waits on, or with an active plan what its current
   step waits on: `activity <item>` (any comment, vote or
   change of state), `closed <item>`, `ci <item>`, `state <item> <state>`,
-  `until <30m|2h|3d|thu|YYYY-MM-DD>`, `claude`, or free text. `ctx wait --clear` removes it.
+  `until <30m|2h|3d|thu|YYYY-MM-DD>`, `claude`, or free text. `prs` waits on any activity on
+  any open PR or MR of the project. Put `or` between conditions to wait on several at once, such
+  as `ctx wait ci pr:4711 or closed wi:98123 or until 2d`: the first one met ends the wait.
+  `ctx wait --also <condition>` adds to what the project waits on now, where plain `ctx wait`
+  replaces it. `ctx wait --clear` removes it.
+
+  When work waits on more than one thing, set them all in one wait rather than the likeliest
+  one, so the user does not have to check the others by hand.
 - `ctx run -- <command>` runs a long command and makes the project wait until it exits.
 - `ctx respond post <item>` posts the checked replies saved for a PR or MR and resolves the
   threads marked to resolve. Run it after you push the fixes the app handed you.
