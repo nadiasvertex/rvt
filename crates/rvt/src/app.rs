@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::model::{
-    Details, Diagnosis, Discussion, DiscussionNote, Feed, Item, Review, Severity, Source, Status,
+    Details, Diagnosis, Discussion, DiscussionNote, Feed, Item, Resolution, Review, Severity,
+    Source, Status, ThreadStatus,
 };
 
 /// The feeds a board shows before its config is read: one of each forge configured once.
@@ -41,6 +42,24 @@ pub enum Approval {
     Running,
     Done,
     Failed(String),
+}
+
+/// The list of an item's unresolved threads, open for picking the ones to resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvePick {
+    /// The key of the item whose threads are listed.
+    pub item: String,
+    pub cursor: usize,
+    /// The IDs of the threads to resolve.
+    pub checked: BTreeSet<String>,
+}
+
+/// How resolving threads went, kept until the next key press once it has finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolving {
+    Running(usize),
+    /// How many threads were resolved, and the first error when some were not.
+    Done(usize, Option<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +145,12 @@ pub enum Command {
         picks: Vec<usize>,
     },
     Approve(Box<Item>),
+    /// Resolves the threads with these IDs on the item's PR.
+    ResolveThreads {
+        item: Box<Item>,
+        threads: Vec<String>,
+        resolution: Resolution,
+    },
 }
 
 pub struct App {
@@ -162,6 +187,9 @@ pub struct App {
     /// The item that waits for `y` before it is approved.
     pub confirm_approve: Option<String>,
     pub approval: Option<(String, Approval)>,
+    /// The thread list that is open for resolving threads.
+    pub resolve_pick: Option<ResolvePick>,
+    pub resolving: Option<(String, Resolving)>,
     /// The head commit of each item approved here that its forge does not list as approved yet.
     my_approvals: HashMap<String, Option<String>>,
     /// How many notes you had on each item when you posted findings to it, until someone answers.
@@ -223,6 +251,8 @@ impl App {
             confirm_post: None,
             confirm_approve: None,
             approval: None,
+            resolve_pick: None,
+            resolving: None,
             my_approvals: HashMap::new(),
             my_posts: HashMap::new(),
             finding_cursor: 0,
@@ -380,10 +410,22 @@ impl App {
         result: Result<Vec<Discussion>, String>,
     ) -> Vec<Command> {
         self.discussions_loading.remove(&key);
-        if let Ok(discussions) = result {
-            self.discussions.insert(key.clone(), discussions);
-            self.settle_post(&key);
-            self.rebuild();
+        match result {
+            Ok(discussions) => {
+                self.discussions.insert(key.clone(), discussions);
+                self.settle_post(&key);
+                self.rebuild();
+            }
+            // A thread list that waits for these threads would wait for ever.
+            Err(e) => {
+                let waits = |p: &ResolvePick| p.item == key;
+                if self.resolve_pick.as_ref().is_some_and(waits)
+                    && !self.discussions.contains_key(&key)
+                {
+                    self.resolve_pick = None;
+                    self.resolving = Some((key, Resolving::Done(0, Some(e))));
+                }
+            }
         }
         self.dispatch_discussions()
     }
@@ -693,6 +735,174 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// The threads on the item with `key` that can be resolved: the open ones, oldest first.
+    /// `None` until the item's threads have loaded. A plain comment is not a thread.
+    pub fn unresolved(&self, key: &str) -> Option<Vec<&Discussion>> {
+        let open = |d: &&Discussion| !d.is_resolved() && d.status != ThreadStatus::Plain;
+        Some(self.discussions.get(key)?.iter().filter(open).collect())
+    }
+
+    /// Opens the list of unresolved threads of the open item, or of the selected one on the
+    /// board. On a thread that waits for your reply, that thread starts checked. The threads are
+    /// fetched first when the board does not watch the item.
+    fn request_resolve(&mut self) -> Vec<Command> {
+        if matches!(self.resolving, Some((_, Resolving::Running(_)))) {
+            return Vec::new();
+        }
+        let item = match self.focus {
+            Pane::Detail => self.open_item(),
+            Pane::Board => self.selected_item(),
+        };
+        let Some(item) = item.cloned() else {
+            return Vec::new();
+        };
+        let key = item.key();
+        if item.source == Source::Forgejo {
+            // Saying so now is kinder than after the threads were picked.
+            let why = "Forgejo's API cannot resolve a conversation. Resolve it on the PR's page.";
+            self.resolving = Some((key, Resolving::Done(0, Some(why.into()))));
+            return Vec::new();
+        }
+        let on_thread = match (self.focus, self.rows.get(self.cursor)) {
+            (Pane::Board, Some(Row::Thread { discussion, .. })) => Some(discussion.clone()),
+            _ => None,
+        };
+        let cursor = on_thread
+            .as_ref()
+            .and_then(|id| self.unresolved(&key)?.iter().position(|d| d.id == *id))
+            .unwrap_or(0);
+        self.resolve_pick = Some(ResolvePick {
+            item: key.clone(),
+            cursor,
+            checked: on_thread.into_iter().collect(),
+        });
+        if self.discussions.contains_key(&key) || !self.discussions_loading.insert(key) {
+            return Vec::new();
+        }
+        vec![Command::LoadDiscussions(Box::new(item))]
+    }
+
+    /// Takes a key for the open thread list. Returns `None` when no list is open.
+    fn handle_resolve_key(&mut self, code: KeyCode) -> Option<Vec<Command>> {
+        let mut pick = self.resolve_pick.take()?;
+        let ids: Vec<String> = self
+            .unresolved(&pick.item)
+            .unwrap_or_default()
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        pick.cursor = pick.cursor.min(ids.len().saturating_sub(1));
+        let ado = self
+            .items
+            .iter()
+            .any(|i| i.key() == pick.item && i.source == Source::Ado);
+        let resolution = match code {
+            KeyCode::Enter | KeyCode::Char('y') => Some(Resolution::Fixed),
+            // Only Azure DevOps tells a thread that will not be fixed from a fixed one.
+            KeyCode::Char('w') if ado => Some(Resolution::WontFix),
+            _ => None,
+        };
+        if resolution.is_some() && !self.discussions.contains_key(&pick.item) {
+            // The threads are still loading, so there is nothing to resolve yet.
+            self.resolve_pick = Some(pick);
+            return Some(Vec::new());
+        }
+        if let Some(resolution) = resolution {
+            // With nothing checked, the thread under the cursor is the one meant.
+            let chosen: Vec<String> = match pick.checked.is_empty() {
+                true => ids.get(pick.cursor).cloned().into_iter().collect(),
+                false => ids
+                    .into_iter()
+                    .filter(|id| pick.checked.contains(id))
+                    .collect(),
+            };
+            return Some(self.start_resolve(pick.item, chosen, resolution));
+        }
+        match code {
+            KeyCode::Esc | KeyCode::Char('q' | 'x') => return Some(Vec::new()),
+            KeyCode::Char('j') | KeyCode::Down => {
+                pick.cursor = (pick.cursor + 1).min(ids.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => pick.cursor = pick.cursor.saturating_sub(1),
+            KeyCode::Char(' ') => {
+                if let Some(id) = ids.get(pick.cursor)
+                    && !pick.checked.remove(id)
+                {
+                    pick.checked.insert(id.clone());
+                }
+            }
+            KeyCode::Char('a') => {
+                let all = ids.iter().all(|id| pick.checked.contains(id));
+                pick.checked = match all {
+                    true => BTreeSet::new(),
+                    false => ids.into_iter().collect(),
+                };
+            }
+            _ => {}
+        }
+        self.resolve_pick = Some(pick);
+        Some(Vec::new())
+    }
+
+    fn start_resolve(
+        &mut self,
+        key: String,
+        threads: Vec<String>,
+        resolution: Resolution,
+    ) -> Vec<Command> {
+        let item = self.items.iter().find(|i| i.key() == key).cloned();
+        let (Some(item), false) = (item, threads.is_empty()) else {
+            return Vec::new();
+        };
+        self.resolving = Some((key, Resolving::Running(threads.len())));
+        vec![Command::ResolveThreads {
+            item: Box::new(item),
+            threads,
+            resolution,
+        }]
+    }
+
+    /// Marks the threads that were resolved, so the board and the list show them at once, and
+    /// loads the item's threads and details again to show what the forge now has.
+    pub fn resolve_finished(
+        &mut self,
+        key: String,
+        resolution: Resolution,
+        results: Vec<(String, Result<(), String>)>,
+    ) -> Vec<Command> {
+        let status = match resolution {
+            Resolution::Fixed => ThreadStatus::Resolved,
+            Resolution::WontFix => ThreadStatus::WontFix,
+        };
+        let done: HashSet<&str> = results
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        for d in self.discussions.get_mut(&key).into_iter().flatten() {
+            if done.contains(d.id.as_str()) {
+                d.status = status;
+            }
+        }
+        let error = results.iter().find_map(|(_, r)| r.clone().err());
+        self.resolving = Some((key.clone(), Resolving::Done(done.len(), error)));
+        self.rebuild();
+        let Some(item) = self.items.iter().find(|i| i.key() == key).cloned() else {
+            return Vec::new();
+        };
+        if done.is_empty() {
+            return Vec::new();
+        }
+        let mut cmds = Vec::new();
+        if self.discussions_loading.insert(key.clone()) {
+            cmds.push(Command::LoadDiscussions(Box::new(item.clone())));
+        }
+        if self.details.contains_key(&key) {
+            cmds.push(Command::LoadDetails(Box::new(item)));
+        }
+        cmds
     }
 
     pub fn selected_item(&self) -> Option<&Item> {
@@ -1112,6 +1322,7 @@ impl App {
         if self.focus != Pane::Board
             || self.confirm_approve.is_some()
             || self.confirm_post.is_some()
+            || self.resolve_pick.is_some()
         {
             return Vec::new();
         }
@@ -1143,6 +1354,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if !matches!(self.approval, Some((_, Approval::Running))) {
             self.approval = None;
+        }
+        if !matches!(self.resolving, Some((_, Resolving::Running(_)))) {
+            self.resolving = None;
+        }
+        if let Some(cmds) = self.handle_resolve_key(key.code) {
+            return cmds;
         }
         if let Some(approve_key) = self.confirm_approve.take() {
             return match key.code {
@@ -1247,6 +1464,7 @@ impl App {
             }
             KeyCode::Char('R') => return self.refresh(),
             KeyCode::Char('A') => self.request_approve(),
+            KeyCode::Char('x') => return self.request_resolve(),
             KeyCode::Char('r') => {
                 let mut cmds = Vec::new();
                 if self.focus == Pane::Board {
@@ -1766,6 +1984,172 @@ mod tests {
             press(&mut app, "A").is_empty() && app.confirm_approve.is_none(),
             "an approval already running is left alone"
         );
+    }
+
+    /// An app with `open` open threads on the first Azure DevOps PR, which the cursor is on.
+    fn app_with_threads(open: &[&str]) -> (App, String) {
+        let mut app = sample();
+        select(&mut app, 10);
+        let key = app.selected_item().unwrap().key();
+        let mut threads: Vec<Discussion> = open
+            .iter()
+            .enumerate()
+            .map(|(hour, id)| discussion(id, &["pat"], hour as u32))
+            .collect();
+        let mut resolved = discussion("done", &["pat"], 9);
+        resolved.status = ThreadStatus::Resolved;
+        let mut plain = discussion("plain", &["pat"], 10);
+        plain.status = ThreadStatus::Plain;
+        threads.extend([resolved, plain]);
+        app.discussions.insert(key.clone(), threads);
+        (app, key)
+    }
+
+    fn resolved_threads(cmds: &[Command]) -> Option<(Vec<String>, Resolution)> {
+        cmds.iter().find_map(|c| match c {
+            Command::ResolveThreads {
+                threads,
+                resolution,
+                ..
+            } => Some((threads.clone(), *resolution)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn x_lists_only_the_unresolved_threads_and_enter_resolves_the_checked_ones() {
+        let (mut app, key) = app_with_threads(&["t1", "t2", "t3"]);
+        assert!(press(&mut app, "x").is_empty(), "the threads are loaded");
+        let listed: Vec<&str> = app
+            .unresolved(&key)
+            .unwrap()
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(
+            listed,
+            ["t1", "t2", "t3"],
+            "no resolved thread or plain comment"
+        );
+
+        // Check the second and third, then uncheck the third.
+        press(&mut app, "j j  ");
+        let cmds = press(&mut app, "\n");
+        assert_eq!(
+            resolved_threads(&cmds),
+            Some((vec!["t2".to_string()], Resolution::Fixed))
+        );
+        assert!(app.resolve_pick.is_none());
+        assert_eq!(app.resolving, Some((key, Resolving::Running(1))));
+    }
+
+    #[test]
+    fn with_nothing_checked_enter_resolves_the_thread_under_the_cursor_and_a_checks_all() {
+        let (mut app, _) = app_with_threads(&["t1", "t2"]);
+        let cmds = press(&mut app, "xj\n");
+        assert_eq!(resolved_threads(&cmds).unwrap().0, ["t2"]);
+
+        let (mut app, _) = app_with_threads(&["t1", "t2"]);
+        let cmds = press(&mut app, "xaw");
+        assert_eq!(
+            resolved_threads(&cmds),
+            Some((
+                vec!["t1".to_string(), "t2".to_string()],
+                Resolution::WontFix
+            )),
+            "w closes an Azure DevOps thread as won't fix"
+        );
+
+        let (mut app, _) = app_with_threads(&["t1", "t2"]);
+        assert!(
+            press(&mut app, "xaa\x1b").is_empty(),
+            "a twice unchecks, and esc closes"
+        );
+        assert!(app.resolve_pick.is_none() && app.resolving.is_none());
+        assert!(press(&mut app, "xq").is_empty());
+        assert!(!app.quit, "q closes the list and does not quit");
+    }
+
+    #[test]
+    fn w_resolves_nothing_where_the_forge_has_no_wont_fix() {
+        let mut app = sample();
+        select(&mut app, 1405);
+        let key = app.selected_item().unwrap().key();
+        app.discussions
+            .insert(key, vec![discussion("t1", &["pat"], 1)]);
+        assert!(press(&mut app, "xw").is_empty());
+        assert!(app.resolve_pick.is_some(), "the list stays open");
+        assert!(
+            resolved_threads(&press(&mut app, "y")).is_some(),
+            "y resolves as Enter does"
+        );
+    }
+
+    #[test]
+    fn x_fetches_the_threads_of_an_item_the_board_does_not_watch() {
+        let mut app = sample();
+        select(&mut app, 10);
+        let key = app.selected_item().unwrap().key();
+        let cmds = press(&mut app, "x");
+        assert!(matches!(cmds.as_slice(), [Command::LoadDiscussions(i)] if i.key() == key));
+        assert_eq!(app.unresolved(&key), None, "the list says it is loading");
+        assert!(press(&mut app, "\n").is_empty());
+        assert!(app.resolve_pick.is_some(), "Enter waits for the threads");
+
+        app.discussions_loaded(key.clone(), Err("no network".into()));
+        assert!(app.resolve_pick.is_none());
+        assert_eq!(
+            app.resolving,
+            Some((key, Resolving::Done(0, Some("no network".into()))))
+        );
+    }
+
+    #[test]
+    fn resolved_threads_leave_the_list_at_once_and_the_item_is_loaded_again() {
+        let (mut app, key) = app_with_threads(&["t1", "t2", "t3"]);
+        press(&mut app, "\n");
+        press(&mut app, "xa\n");
+        let results = vec![
+            ("t1".to_string(), Ok(())),
+            ("t2".to_string(), Err("denied".to_string())),
+            ("t3".to_string(), Ok(())),
+        ];
+        let cmds = app.resolve_finished(key.clone(), Resolution::Fixed, results);
+        let left: Vec<&str> = app
+            .unresolved(&key)
+            .unwrap()
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(left, ["t2"]);
+        assert_eq!(
+            app.resolving,
+            Some((key.clone(), Resolving::Done(2, Some("denied".into()))))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::LoadDiscussions(_)))
+        );
+        assert!(cmds.iter().any(|c| matches!(c, Command::LoadDetails(_))));
+        press(&mut app, "j");
+        assert_eq!(app.resolving, None, "the result clears on the next key");
+
+        let failed = vec![("t2".to_string(), Err("denied".to_string()))];
+        assert!(
+            app.resolve_finished(key, Resolution::Fixed, failed)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn x_on_a_forgejo_pr_says_its_threads_cannot_be_resolved() {
+        let mut app = App::new(vec![item(Source::Forgejo, "repo", 7, "pat", 1)]);
+        app.open = Some(app.items[0].key());
+        app.focus = Pane::Detail;
+        assert!(press(&mut app, "x").is_empty());
+        assert!(app.resolve_pick.is_none());
+        let said = format!("{:?}", app.resolving);
+        assert!(said.contains("cannot resolve a conversation"), "{said}");
     }
 
     #[test]

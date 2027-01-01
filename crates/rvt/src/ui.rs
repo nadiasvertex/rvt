@@ -7,8 +7,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Approval, DetailState, Job, Mode, Pane, Row, View};
-use crate::model::{Cause, Diagnosis, Item, Review, Severity, Status, age, short_title};
+use crate::app::{App, Approval, DetailState, Job, Mode, Pane, ResolvePick, Resolving, Row, View};
+use crate::model::{Cause, Diagnosis, Item, Review, Severity, Source, Status, age, short_title};
 use view::conversation::{self, Viewer};
 use view::markdown;
 use view::text::{fit, rule};
@@ -75,12 +75,16 @@ fn review_badge(app: &App, item: &Item, tick: usize) -> Span<'static> {
     }
 }
 
-/// The first line of a comment, with runs of whitespace collapsed.
+/// The first line of a comment, with runs of whitespace collapsed. Azure DevOps writes a mention
+/// as `@<id>`, which says nothing to a reader, so mentions are left out.
 fn snippet(body: &str) -> String {
+    let mention =
+        |w: &&str| w.starts_with("@<") && w.trim_end_matches([',', '.', ':']).ends_with('>');
     body.lines()
         .find(|l| !l.trim().is_empty())
         .unwrap_or_default()
         .split_whitespace()
+        .filter(|w| !mention(w))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -112,6 +116,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, tick: usize) {
         .and_then(|key| app.items.iter().find(|i| &i.key() == key))
     {
         draw_approve_dialog(frame, item);
+    }
+    if let Some(pick) = &app.resolve_pick {
+        draw_resolve_dialog(frame, app, pick);
     }
     if app.show_help {
         draw_help(frame);
@@ -885,7 +892,52 @@ fn approval_line(app: &App, key: &str, approval: &Approval, tick: usize) -> Line
     }
 }
 
+fn resolving_line(app: &App, key: &str, resolving: &Resolving, tick: usize) -> Line<'static> {
+    let reference = app
+        .items
+        .iter()
+        .find(|i| i.key() == key)
+        .map(Item::reference)
+        .unwrap_or_default();
+    let threads = |n: usize| match n {
+        1 => "1 thread".to_string(),
+        n => format!("{n} threads"),
+    };
+    match resolving {
+        Resolving::Running(n) => Line::styled(
+            format!(
+                " {} Resolving {} on {reference}",
+                SPINNER[tick % SPINNER.len()],
+                threads(*n)
+            ),
+            Style::new().fg(ACCENT),
+        ),
+        Resolving::Done(n, None) => Line::styled(
+            format!(" Resolved {} on {reference}.", threads(*n)),
+            Style::new().fg(Color::Green),
+        ),
+        Resolving::Done(0, Some(err)) => Line::styled(
+            format!(" Could not resolve threads on {reference}: {err}"),
+            Style::new().fg(Color::Red),
+        ),
+        Resolving::Done(n, Some(err)) => Line::styled(
+            format!(
+                " Resolved {} on {reference}, but not all: {err}",
+                threads(*n)
+            ),
+            Style::new().fg(Color::Red),
+        ),
+    }
+}
+
 fn draw_hints(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
+    if let Some((key, resolving)) = &app.resolving {
+        frame.render_widget(
+            Paragraph::new(resolving_line(app, key, resolving, tick)),
+            area,
+        );
+        return;
+    }
     if let Some(key) = &app.confirm_post {
         frame.render_widget(Paragraph::new(confirm_line(app, key)), area);
         return;
@@ -915,6 +967,7 @@ fn draw_hints(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
         (_, Pane::Detail) => hint_spans(&[
             ("j/k", "scroll"),
             ("u", resolved),
+            ("x", "resolve"),
             ("f", "findings"),
             ("A", "approve"),
             ("h", "board"),
@@ -926,6 +979,7 @@ fn draw_hints(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
             ("/", "filter"),
             ("r", "review"),
             ("A", "approve"),
+            ("x", "resolve"),
             ("?", "help"),
         ]),
     };
@@ -952,6 +1006,7 @@ const HELP: &[(&str, &str)] = &[
     ("Space  a  1/2/3", "Toggle one, all, or a severity"),
     ("p", "Post checked findings to the PR"),
     ("A", "Approve, after y confirms"),
+    ("x", "Pick unresolved threads to resolve"),
     ("o", "Open in browser"),
     ("R", "Refresh"),
     ("q", "Quit"),
@@ -1031,6 +1086,98 @@ fn draw_approve_dialog(frame: &mut Frame, item: &Item) {
         height,
     };
     let block = pane_block(Line::from(" Approve ").bold(), border::ROUNDED, true).style(PANEL);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(block), rect);
+}
+
+const RESOLVE_WIDTH: u16 = 84;
+/// The most threads the list shows at once. It scrolls to keep the cursor in view.
+const RESOLVE_ROWS: usize = 12;
+
+/// Lists the unresolved threads of an item, to pick the ones to resolve.
+fn draw_resolve_dialog(frame: &mut Frame, app: &App, pick: &ResolvePick) {
+    let area = frame.area();
+    let width = RESOLVE_WIDTH.min(area.width);
+    let text_width = usize::from(width.saturating_sub(4));
+    let item = app.items.iter().find(|i| i.key() == pick.item);
+    let heading = match item {
+        Some(item) => format!(
+            " Unresolved threads on {} in {}",
+            item.reference(),
+            item.repo
+        ),
+        None => " Unresolved threads".to_string(),
+    };
+    let mut lines = vec![Line::raw(""), Line::from(heading).bold(), Line::raw("")];
+    let threads = app.unresolved(&pick.item);
+    let mut keys: Vec<(&str, &str)> = vec![("esc", "close")];
+    match &threads {
+        None => lines.push(Line::styled(" Loading the threads…", DIM)),
+        Some(threads) if threads.is_empty() => {
+            lines.push(Line::styled(" Every thread is resolved.", DIM));
+        }
+        Some(threads) => {
+            let cursor = pick.cursor.min(threads.len() - 1);
+            let first = cursor.saturating_sub(RESOLVE_ROWS - 1);
+            let rest = text_width.saturating_sub(5 + AUTHOR_WIDTH + 1 + 1 + AGE_WIDTH);
+            let place_width = rest / 3;
+            for (i, d) in threads.iter().enumerate().skip(first).take(RESOLVE_ROWS) {
+                // The thread is known by what started it, and dated by its last note.
+                let (Some(opening), Some(last)) = (d.notes.first(), d.last()) else {
+                    continue;
+                };
+                let who = match opening.login.is_empty() {
+                    true => &opening.author,
+                    false => &opening.login,
+                };
+                let mark = match pick.checked.contains(&d.id) {
+                    true => "[x] ",
+                    false => "[ ] ",
+                };
+                let place = d.location.as_deref().unwrap_or("on the PR");
+                let mut line = Line::from(vec![
+                    Span::raw(" "),
+                    Span::raw(mark),
+                    Span::styled(fit(who, AUTHOR_WIDTH), Style::new().bold()),
+                    Span::raw(" "),
+                    Span::styled(fit(place, place_width), DIM),
+                    Span::raw(" "),
+                    Span::raw(fit(&snippet(&opening.body), rest - place_width - 1)),
+                    Span::styled(format!("{:>AGE_WIDTH$}", age(last.date, Utc::now())), DIM),
+                ]);
+                if i == cursor {
+                    line = line.style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+                lines.push(line);
+            }
+            if threads.len() > RESOLVE_ROWS {
+                lines.push(Line::styled(
+                    format!(" {} of {}", cursor + 1, threads.len()),
+                    DIM,
+                ));
+            }
+            keys = vec![
+                ("j/k", "move"),
+                ("space", "check"),
+                ("a", "all"),
+                ("⏎", "resolve"),
+            ];
+            if item.is_some_and(|i| i.source == Source::Ado) {
+                keys.push(("w", "won't fix"));
+            }
+            keys.push(("esc", "cancel"));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(hint_spans(&keys));
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let block = pane_block(Line::from(" Resolve ").bold(), border::ROUNDED, true).style(PANEL);
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).block(block), rect);
 }
@@ -1192,6 +1339,88 @@ mod tests {
         for text in ["Approve !1405 in parser?", "Fix the parser", "y approves"] {
             assert!(screen.contains(text), "missing {text:?}:\n{screen}");
         }
+    }
+
+    #[test]
+    fn a_snippet_is_the_first_line_without_mention_ids() {
+        let body = "\n@<7DBFFCF4-D672-6544-85A7-6F92BFF3D00D>, is   this `a<b>` right?\nMore";
+        assert_eq!(snippet(body), "is this `a<b>` right?");
+        assert_eq!(snippet("mail me @ <home>"), "mail me @ <home>");
+    }
+
+    #[test]
+    fn the_resolve_dialog_lists_threads_with_their_marks_and_the_keys() {
+        use crate::model::{Discussion, DiscussionNote, ThreadStatus};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let item: Item = serde_json::from_value(serde_json::json!({
+            "source": "Ado", "id": 4711, "project_id": null, "repo": "parser",
+            "group": "core", "title": "Fix the parser", "author": "jdoe", "author_name": "J Doe",
+            "reviewers": [], "status": "Active", "source_branch": "b", "target_branch": "master",
+            "description": "", "web_url": "https://example/4711", "head_sha": null,
+            "created": "2026-10-30T00:00:00Z"
+        }))
+        .unwrap();
+        let key = item.key();
+        let thread = |id: &str, place: Option<&str>, body: &str| Discussion {
+            id: id.into(),
+            location: place.map(str::to_string),
+            status: ThreadStatus::Open,
+            notes: vec![DiscussionNote {
+                login: "asmith".into(),
+                author: "A Smith".into(),
+                date: Utc::now(),
+                body: body.into(),
+            }],
+        };
+        let mut app = App::new(vec![item]);
+        let screen = |app: &App, pick: &ResolvePick| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal
+                .draw(|frame| draw_resolve_dialog(frame, app, pick))
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..24)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut pick = ResolvePick {
+            item: key.clone(),
+            cursor: 0,
+            checked: std::collections::BTreeSet::new(),
+        };
+        assert!(screen(&app, &pick).contains("Loading the threads"));
+
+        app.discussions.insert(
+            key.clone(),
+            vec![
+                thread("t1", Some("src/lex.rs:12"), "Rename this"),
+                thread("t2", None, "Why not a table?"),
+            ],
+        );
+        pick.checked.insert("t2".into());
+        let shown = screen(&app, &pick);
+        for text in [
+            "Unresolved threads on PR 4711 in parser",
+            "[ ] asmith",
+            "src/lex.rs:12",
+            "Rename this",
+            "[x] asmith",
+            "on the PR",
+            "Why not a table?",
+            "won't fix",
+        ] {
+            assert!(shown.contains(text), "missing {text:?}:\n{shown}");
+        }
+
+        app.discussions.insert(key, Vec::new());
+        assert!(screen(&app, &pick).contains("Every thread is resolved"));
     }
 
     #[test]

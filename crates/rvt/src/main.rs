@@ -47,6 +47,11 @@ enum Msg {
     PostProgress(String, String),
     Posted(String, chrono::DateTime<chrono::Utc>, post::Outcome),
     Approved(String, Result<(), String>),
+    Resolved(
+        String,
+        forge::model::Resolution,
+        Vec<(String, Result<(), String>)>,
+    ),
 }
 
 fn board_cache() -> PathBuf {
@@ -193,6 +198,27 @@ fn execute(cfg: &Arc<Config>, tx: &Sender<Msg>, command: Command) {
                 let _ = tx.send(Msg::Posted(key, review.created, outcome));
             });
         }
+        Command::ResolveThreads {
+            item,
+            threads,
+            resolution,
+        } => {
+            let (cfg, tx) = (Arc::clone(cfg), tx.clone());
+            thread::spawn(move || {
+                let forge = cfg.forge(&item.feed());
+                let results = threads
+                    .into_iter()
+                    .map(|id| {
+                        let result = match &forge {
+                            Ok(f) => f.resolve(&item, &id, resolution),
+                            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                        };
+                        (id, result.map_err(|e| format!("{e:#}")))
+                    })
+                    .collect();
+                let _ = tx.send(Msg::Resolved(item.key(), resolution, results));
+            });
+        }
         Command::Approve(item) => {
             let (cfg, tx) = (Arc::clone(cfg), tx.clone());
             thread::spawn(move || {
@@ -232,6 +258,9 @@ fn apply(app: &mut App, msg: Msg) -> Vec<Command> {
         Msg::PostProgress(key, stage) => app.post_progress(&key, &stage),
         Msg::Posted(key, created, outcome) => return app.post_finished(key, created, outcome),
         Msg::Approved(key, result) => return app.approve_finished(key, result),
+        Msg::Resolved(key, resolution, results) => {
+            return app.resolve_finished(key, resolution, results);
+        }
         Msg::Input(_) | Msg::InputFailed(_) => {}
     }
     Vec::new()

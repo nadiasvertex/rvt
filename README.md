@@ -88,6 +88,8 @@ Press `?` in rvt for the full list and a legend of the review badge at the end o
 | Space, `a`, `1` `2` `3` | In findings: toggle one, all, or one severity |
 | `p` | In findings: post the checked findings, after `y` confirms |
 | `A` | Approve the open or selected PR or MR, after `y` confirms |
+| `x` | List the unresolved threads of the open or selected PR or MR, to resolve some |
+| Space, `a`, `Enter`, `w` | In the thread list: check one, check all, resolve, or close as won't fix on Azure DevOps |
 | `o` | Open in browser |
 | `R` | Refresh |
 | `q` | Quit |
