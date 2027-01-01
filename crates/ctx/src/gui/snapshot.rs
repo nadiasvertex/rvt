@@ -63,6 +63,9 @@ pub struct Snapshot {
     pub hooks_lacking: Vec<PathBuf>,
     /// Claude's installed ctx skill, when it is not the one this ctx has.
     pub old_skill: Option<PathBuf>,
+    /// The release newer than this ctx that the last check found. The check itself runs apart
+    /// from the snapshot, which only reads its answer.
+    pub newer: Option<String>,
 }
 
 impl Snapshot {
@@ -149,6 +152,10 @@ impl Snapshot {
             old_skill: cfg
                 .map(|c| c.claude.skill_path())
                 .filter(|path| skill_is_old(path)),
+            newer: cfg
+                .filter(|c| c.updates.check)
+                .and_then(|_| ctx_core::update::known())
+                .map(|v| v.to_string()),
         }
     }
 

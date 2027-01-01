@@ -47,6 +47,8 @@ enum Msg {
     PostProgress(String, String),
     Posted(String, chrono::DateTime<chrono::Utc>, post::Outcome),
     Approved(String, Result<(), String>),
+    /// A release newer than this build is out.
+    Newer(String),
     Resolved(
         String,
         forge::model::Resolution,
@@ -97,6 +99,19 @@ fn spawn_input(tx: &Sender<Msg>) {
             if tx.send(msg).is_err() || failed {
                 break;
             }
+        }
+    });
+}
+
+/// Looks for a newer release in the background, so a slow or absent network holds nothing up.
+fn spawn_update_check(cfg: &Config, tx: &Sender<Msg>) {
+    if !cfg.updates.check {
+        return;
+    }
+    let tx = tx.clone();
+    thread::spawn(move || {
+        if let Some(version) = forge::update::newer() {
+            let _ = tx.send(Msg::Newer(version.to_string()));
         }
     });
 }
@@ -258,6 +273,7 @@ fn apply(app: &mut App, msg: Msg) -> Vec<Command> {
         Msg::PostProgress(key, stage) => app.post_progress(&key, &stage),
         Msg::Posted(key, created, outcome) => return app.post_finished(key, created, outcome),
         Msg::Approved(key, result) => return app.approve_finished(key, result),
+        Msg::Newer(version) => app.newer = Some(version),
         Msg::Resolved(key, resolution, results) => {
             return app.resolve_finished(key, resolution, results);
         }
@@ -288,6 +304,7 @@ fn run(cfg: Arc<Config>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<()> {
         execute(&cfg, &tx, command);
     }
     spawn_me(&cfg, &tx);
+    spawn_update_check(&cfg, &tx);
 
     let mut terminal = ratatui::init();
     spawn_input(&tx);
@@ -353,7 +370,34 @@ fn run(cfg: Arc<Config>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<()> {
     result
 }
 
+const USAGE: &str = "rvt: a board of the open PRs and MRs you write or review
+
+rvt               open the board; press ? there for its keys
+rvt --version     print the version and check GitHub for a newer one
+rvt --help        print this";
+
+/// Answers `--version` and `--help`. Returns `None` when the board should open.
+fn answer(args: &[String]) -> Option<String> {
+    match args.first().map(String::as_str) {
+        Some("--version" | "-V" | "version") => {
+            let checked = forge::update::check_now();
+            Some(format!(
+                "rvt {}\n{}",
+                forge::update::CURRENT,
+                forge::update::report("rvt", &checked)
+            ))
+        }
+        Some("--help" | "-h" | "help") => Some(USAGE.to_string()),
+        _ => None,
+    }
+}
+
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = answer(&args) {
+        println!("{text}");
+        return Ok(());
+    }
     let cfg = Arc::new(config::load()?);
     let (tx, rx) = mpsc::channel();
     run(cfg, tx, rx)
@@ -377,6 +421,29 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn the_header_names_a_newer_release_only_once_one_is_found() {
+        let mut app = App::new(Vec::new());
+        assert!(!snapshot(&mut app, 120, 12).contains("available"));
+        apply(&mut app, Msg::Newer("0.23.0".into()));
+        let screen = snapshot(&mut app, 120, 12);
+        assert!(
+            screen.lines().next().unwrap().contains("0.23.0 available"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn only_version_and_help_answer_without_opening_the_board() {
+        let args =
+            |text: &str| -> Vec<String> { text.split_whitespace().map(String::from).collect() };
+        assert_eq!(answer(&args("")), None);
+        assert_eq!(answer(&args("board")), None);
+        for help in ["--help", "-h", "help"] {
+            assert!(answer(&args(help)).unwrap().contains("rvt --version"));
+        }
     }
 
     #[test]

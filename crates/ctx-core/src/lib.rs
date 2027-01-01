@@ -2,6 +2,8 @@
 //! Claude summaries and review responses. Front ends such as the ctx app build on this crate and
 //! give it their terminals through [`terminals::Terminals`].
 
+pub use forge::update;
+
 pub mod brief;
 pub mod cache;
 pub mod changes;

@@ -246,6 +246,11 @@ To let Claude read your projects and record its finished work in their journals,
 `ctx-update` skill that earlier versions installed. Run it again after you upgrade ctx; the home
 view says when the installed skill is from another version.
 
+The app asks GitHub once a day whether a newer ctx is out, and Home says so when one is. The
+request reads the repository's public tags and carries nothing about you. To update, pull the
+repository and run `just install`. Set `check = false` under `[updates]` in the config to turn the
+check off. rvt shares the answer, so the two ask once a day between them.
+
 ## Commands
 
 `ctx --help` lists every command. Most take `--project <name>`. In a terminal of the ctx app they
@@ -267,6 +272,7 @@ default to that terminal's project, which the app names in `CTX_PROJECT`.
 - `ctx search <words>` searches notes, handoffs, the journal and item text in the current
   project, or in all projects with `--all`.
 - `ctx refresh` fetches the items of every project, or of one, and clears the waits that are met.
+- `ctx version` prints your version and asks GitHub at once whether a newer one is out.
 - `ctx run -- <command>` runs a command and makes the project wait until it exits.
 - `ctx respond post <item>` posts the checked replies saved for a PR or MR in the project and
   resolves the threads marked to resolve. Claude runs it after it pushes fixes the app handed it.

@@ -12,5 +12,6 @@ pub mod github;
 pub mod gitlab;
 pub mod host;
 pub mod model;
+pub mod update;
 
 pub use host::{Forge, PostTarget};

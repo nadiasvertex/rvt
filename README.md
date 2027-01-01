@@ -39,6 +39,11 @@ board at once and refresh it in the background. The board also refreshes itself 
 minutes. Set `refresh_minutes` under `[board]` in the config to change the interval, or set it to
 `0` to turn the timed refresh off.
 
+rvt asks GitHub once a day whether a newer version is out, and names it in the header when one
+is. The request reads this repository's public tags and carries nothing about you. `rvt --version`
+prints your version and checks at once. To update, pull this repository and run `just install`.
+Set `check = false` under `[updates]` to turn the daily check off.
+
 ## Configuration
 
 The config file is `~/.config/rvt/config.toml`. `RVT_CONFIG_HOME` points rvt at another directory.
@@ -65,6 +70,7 @@ Only the forge sections have no defaults.
 | `review.claude_command` | The program that runs Claude. `claude` by default. |
 | `review.claude_config_dir` | The `CLAUDE_CONFIG_DIR` for reviews and diagnoses. Empty keeps your environment's. |
 | `repo_areas` | Places a repository's PRs in an area when no linked work item names one. |
+| `updates.check` | Whether rvt asks GitHub once a day for a newer version. `true` by default. |
 
 The other settings are described in the template that the first run writes.
 

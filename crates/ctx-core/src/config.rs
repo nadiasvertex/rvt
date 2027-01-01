@@ -59,6 +59,10 @@ switch_message = true
 # Minutes between refreshes of the items in projects that are not done.
 interval_minutes = 3
 
+[updates]
+# Ask GitHub once a day whether a newer ctx is out, and say so on Home.
+check = true
+
 [live]
 # The live group is highlighted when it holds more projects than this.
 soft_limit = 5
@@ -120,6 +124,8 @@ pub struct Config {
     pub claude: ClaudeConfig,
     #[serde(default)]
     pub import: ImportConfig,
+    #[serde(default)]
+    pub updates: forge::update::UpdatesConfig,
     /// The file this config was read from, for error messages.
     #[serde(skip)]
     pub path: PathBuf,

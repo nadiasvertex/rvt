@@ -73,6 +73,7 @@ setup and upkeep:
         [--write]         install it, replacing the ctx-update skill
   ctx refresh [project]   fetch items now
   ctx reindex             rebuild the search index
+  ctx version             print the version and check GitHub for a newer one
 
 Most commands take --project <name>; in a terminal of the ctx app they default to its project.";
 
@@ -185,6 +186,12 @@ fn run(mut args: Vec<String>) -> Result<i32> {
     }
     if matches!(command.as_deref(), Some("-h" | "--help" | "help")) || wants_help(&args) {
         println!("{USAGE}");
+        return Ok(0);
+    }
+    if matches!(command.as_deref(), Some("-V" | "--version" | "version")) {
+        let checked = ctx_core::update::check_now();
+        println!("ctx {}", ctx_core::update::CURRENT);
+        println!("{}", ctx_core::update::report("ctx", &checked));
         return Ok(0);
     }
     if command.as_deref() == Some("event") {

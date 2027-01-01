@@ -72,6 +72,10 @@ triage_model = "haiku"
 # Explains a test failure and suggests a fix.
 fix_model = "sonnet"
 
+[updates]
+# Ask GitHub once a day whether a newer rvt is out, and say so in the header.
+check = true
+
 # Place a repository's PRs in an area when no linked work item names one.
 # Example: "billing-service" = 'YourProject\Your Team\Billing'
 [repo_areas]
@@ -97,6 +101,8 @@ pub struct Config {
     pub diagnose: DiagnoseConfig,
     #[serde(default)]
     pub repo_areas: HashMap<String, String>,
+    #[serde(default)]
+    pub updates: forge::update::UpdatesConfig,
     /// The file this config was read from, for error messages.
     #[serde(skip)]
     pub path: PathBuf,

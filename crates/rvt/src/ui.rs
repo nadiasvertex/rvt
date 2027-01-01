@@ -177,6 +177,13 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect, tick: usize) {
         }
         Mode::Normal => {}
     }
+    if let Some(version) = &app.newer {
+        right.push(Span::raw("   "));
+        right.push(Span::styled(
+            format!("{version} available"),
+            Style::new().fg(ACCENT),
+        ));
+    }
     right.push(Span::raw("   "));
     right.push(Span::styled(
         match app.refreshed {

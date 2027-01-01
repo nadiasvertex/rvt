@@ -61,6 +61,8 @@ const TOAST_FOR: Duration = Duration::from_secs(6);
 
 /// How often the app reads Claude's session registry when nothing in the store changed.
 const CLAUDE_EVERY: Duration = Duration::from_secs(5);
+/// How often the app looks for a newer release. Most looks read the last answer and ask nothing.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// What a confirmation dialog runs once the user confirms.
 type OnConfirm = Box<dyn FnOnce(&mut Root, &mut Window, &mut Context<Root>)>;
@@ -158,6 +160,8 @@ pub struct Root {
     hooks_hidden: bool,
     /// Whether the user hid the warning that Claude has an older ctx skill.
     skill_hidden: bool,
+    /// The newer release whose notice the user hid. A later release shows the notice again.
+    newer_hidden: Option<String>,
     drop_at: Option<DropAt>,
     /// Each project's workspace, opened the first time the project is shown.
     workspaces: HashMap<String, Entity<Workspace>>,
@@ -190,6 +194,16 @@ impl Root {
         let (bridge, commands) = Bridge::new();
         // The watcher refreshes items and clears wait conditions while the app runs, unless
         // ctx 0.3.0's watcher already does.
+        if config.as_ref().as_ref().is_some_and(|c| c.updates.check) {
+            // GitHub is asked at most once a day, however often this looks; the snapshot shows
+            // the answer.
+            std::thread::spawn(|| {
+                loop {
+                    let _ = ctx_core::update::newer();
+                    std::thread::sleep(UPDATE_CHECK_EVERY);
+                }
+            });
+        }
         if let Some(cfg) = config.as_ref().clone() {
             let terminals = bridge.clone();
             std::thread::spawn(move || {
@@ -322,6 +336,7 @@ impl Root {
             home_frozen_open: false,
             hooks_hidden: false,
             skill_hidden: false,
+            newer_hidden: None,
             drop_at: None,
             workspaces: HashMap::new(),
             claude,
@@ -1502,6 +1517,22 @@ impl Root {
         )
     }
 
+    fn newer_notice(&self, version: &str, cx: &mut Context<Self>) -> Div {
+        let text = format!(
+            "You have {}. Pull the repository and run just install, then ctx skill --write.",
+            ctx_core::update::CURRENT
+        );
+        let hidden = version.to_string();
+        warning(
+            "A newer ctx is available",
+            format!("ctx {version} is out. {text}"),
+            link("newer-hide", "Hide").on_click(cx.listener(move |root, _, _, cx| {
+                root.newer_hidden = Some(hidden.clone());
+                cx.notify();
+            })),
+        )
+    }
+
     fn skill_warning(&self, path: &std::path::Path, cx: &mut Context<Self>) -> Div {
         let text = format!(
             "{} is from another version of ctx, so Claude may not follow your plans and waits \
@@ -1542,6 +1573,11 @@ impl Root {
             && !self.skill_hidden
         {
             page = page.child(self.skill_warning(path, cx));
+        }
+        if let Some(version) = &self.snapshot.newer
+            && self.newer_hidden.as_ref() != Some(version)
+        {
+            page = page.child(self.newer_notice(version, cx));
         }
         let first = ready.first();
         let top = div()

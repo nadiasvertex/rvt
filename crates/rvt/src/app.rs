@@ -205,6 +205,8 @@ pub struct App {
     pub refresh_interval: Option<Duration>,
     refresh_started: Option<Instant>,
     pub show_help: bool,
+    /// The release newer than this build, once a check has found one.
+    pub newer: Option<String>,
     pub quit: bool,
     pub page: usize,
     pub board_offset: usize,
@@ -264,6 +266,7 @@ impl App {
             refresh_interval: None,
             refresh_started: None,
             show_help: false,
+            newer: None,
             quit: false,
             page: 10,
             board_offset: 0,
