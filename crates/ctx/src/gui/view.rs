@@ -29,6 +29,19 @@ pub enum TerminalEvent {
     Foreground,
 }
 
+actions!(terminal, [SendTab, SendBackTab]);
+
+const KEY_CONTEXT: &str = "Terminal";
+
+/// Binds Tab inside a terminal, where it goes to the program. The window's root binds it to
+/// moving the focus, and a binding runs before a key reaches the terminal.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", SendBackTab, Some(KEY_CONTEXT)),
+    ]);
+}
+
 const FONT_FAMILY: &str = "Menlo";
 const FONT_SIZE: f32 = 13.0;
 const LINE_HEIGHT: f32 = 1.3;
@@ -270,7 +283,10 @@ impl TerminalView {
             match keystroke.key.as_str() {
                 "c" => self.copy(cx),
                 "v" => self.paste(cx),
-                _ => return,
+                key => match keys::command(key) {
+                    Some(bytes) => self.send(bytes.to_vec(), cx),
+                    None => return,
+                },
             }
             cx.stop_propagation();
             return;
@@ -292,6 +308,16 @@ impl TerminalView {
         };
         cx.stop_propagation();
         self.send(bytes, cx);
+    }
+
+    fn send_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
+        let mods = Mods {
+            shift,
+            ..Mods::default()
+        };
+        if let Some(bytes) = keys::encode(key, None, mods, false) {
+            self.send(bytes, cx);
+        }
     }
 
     /// Writes typed bytes to the program, clearing the selection and scrolling to the bottom.
@@ -460,6 +486,9 @@ impl Render for TerminalView {
             .p(px(PADDING))
             .bg(hsla(palette::background()))
             .track_focus(&self.focus)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|view, _: &SendTab, _, cx| view.send_key("tab", false, cx)))
+            .on_action(cx.listener(|view, _: &SendBackTab, _, cx| view.send_key("tab", true, cx)))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -878,5 +907,103 @@ impl InputHandler for TerminalInput {
     // With an input method such as Japanese on, it sees text keys before the terminal does.
     fn prefers_ime_for_printable_keys(&mut self, _: &mut Window, _: &mut App) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's glob brings its own `test` attribute.
+    use super::super::pty::{GridSize, Launch, Pty, screen_text};
+    use super::TerminalView;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use std::time::{Duration, Instant};
+
+    /// Opens a focused terminal that runs `cat` inside the window's root, as the app does. The
+    /// view hears nothing from its program: the terminal's reader thread would otherwise wake
+    /// the view, and GPUI fails a test that another thread wakes.
+    fn open(cx: &mut TestAppContext) -> (Entity<TerminalView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            super::init(cx);
+        });
+        let mut terminal = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let launch = Launch {
+                command: vec!["/bin/cat".into()],
+                ..Launch::default()
+            };
+            let size = GridSize {
+                columns: 100,
+                lines: 30,
+            };
+            let (pty, _) = Pty::spawn(&launch, size, (8, 17)).unwrap();
+            let (_, quiet) = async_channel::unbounded();
+            let view = cx.new(|cx| TerminalView::new(pty, quiet, window, cx));
+            terminal = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = terminal.unwrap();
+        view.update_in(cx, |view, window, cx| view.focus.focus(window, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        cx.update(|window, cx| window.press(key, cx));
+    }
+
+    /// Waits for the terminal's first line. The PTY echoes what is typed, with control
+    /// characters in caret notation, such as `^A` for control-a and `^[` for escape.
+    fn expect_echo(view: &Entity<TerminalView>, cx: &mut VisualTestContext, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let line = view.read_with(cx, |view, _| {
+                screen_text(&view.pty.borrow().term.lock())[0].clone()
+            });
+            if line == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the terminal echoed {line:?}, not {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_goes_to_the_program_and_keeps_the_focus(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        press(cx, "tab");
+        press(cx, "escape");
+        // The tab moved the cursor to the next tab stop, eight columns along.
+        expect_echo(&view, cx, "\t       ^[");
+        view.update_in(cx, |view, window, _| {
+            assert!(view.focus.is_focused(window));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn shift_tab_goes_to_the_program(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        press(cx, "shift-tab");
+        expect_echo(&view, cx, "^[[Z");
+    }
+
+    #[gpui_kit::test]
+    fn command_arrows_move_to_the_ends_of_the_line(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        press(cx, "cmd-left");
+        press(cx, "cmd-right");
+        expect_echo(&view, cx, "^A^E");
+    }
+
+    #[gpui_kit::test]
+    fn option_arrows_move_by_a_word(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx);
+        press(cx, "alt-left");
+        press(cx, "alt-right");
+        expect_echo(&view, cx, "^[b^[f");
     }
 }

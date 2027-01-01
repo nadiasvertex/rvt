@@ -64,6 +64,10 @@ pub fn encode(key: &str, typed: Option<&str>, mods: Mods, app_cursor: bool) -> O
         "backspace" if mods.control => alt_prefix(vec![0x08]),
         "backspace" => alt_prefix(vec![0x7f]),
         "escape" => alt_prefix(vec![0x1b]),
+        // Option with left or right moves by a word, as Meta-b and Meta-f, which shells bind
+        // where they leave xterm's modified arrows unbound.
+        "left" if mods == WORD => esc("b"),
+        "right" if mods == WORD => esc("f"),
         "up" => cursor('A'),
         "down" => cursor('B'),
         "right" => cursor('C'),
@@ -100,6 +104,24 @@ pub fn encode(key: &str, typed: Option<&str>, mods: Mods, app_cursor: bool) -> O
         }
     };
     Some(bytes)
+}
+
+/// Option alone, which moves by a word with the arrow keys.
+const WORD: Mods = Mods {
+    shift: false,
+    alt: true,
+    control: false,
+};
+
+/// The bytes for Command with a key, for the line editing a Mac user expects: the start and end
+/// of the line, and deleting back to its start. `None` for keys the app keeps for itself.
+pub fn command(key: &str) -> Option<&'static [u8]> {
+    match key {
+        "left" => Some(b"\x01"),
+        "right" => Some(b"\x05"),
+        "backspace" => Some(b"\x15"),
+        _ => None,
+    }
 }
 
 /// The control character for control and a key, such as 0x03 for control-c.
@@ -277,6 +299,29 @@ mod tests {
             ..NONE
         };
         assert_eq!(key("right", None, control_alt), b"\x1b[1;7C");
+    }
+
+    #[test]
+    fn option_arrows_move_by_a_word() {
+        let alt = Mods { alt: true, ..NONE };
+        assert_eq!(key("left", None, alt), b"\x1bb");
+        assert_eq!(key("right", None, alt), b"\x1bf");
+        assert_eq!(encode("left", None, alt, true).unwrap(), b"\x1bb");
+        let shift_alt = Mods {
+            shift: true,
+            alt: true,
+            ..NONE
+        };
+        assert_eq!(key("left", None, shift_alt), b"\x1b[1;4D");
+        assert_eq!(key("up", None, alt), b"\x1b[1;3A");
+    }
+
+    #[test]
+    fn command_keys_edit_the_line() {
+        assert_eq!(command("left"), Some(b"\x01".as_slice()));
+        assert_eq!(command("right"), Some(b"\x05".as_slice()));
+        assert_eq!(command("backspace"), Some(b"\x15".as_slice()));
+        assert_eq!(command("t"), None);
     }
 
     #[test]

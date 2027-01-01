@@ -45,6 +45,7 @@ pub fn run() -> Result<i32> {
         .with_assets(icons::AppAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            view::init(cx);
             set_dock_icon();
             // Programs in the terminals and the watcher keep running at full speed while the window
             // is hidden. The Mac may still sleep when idle. The activity lasts until the app quits.
